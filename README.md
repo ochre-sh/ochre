@@ -76,10 +76,16 @@ Measured on [examples/bench_fib.och](examples/bench_fib.och) (`fib(35) = 9,227,4
 
 ## Install
 
-### Option 1: One-line installer (Linux & macOS)
+### Option 1: One-line installer
 
+**Linux & macOS:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)
