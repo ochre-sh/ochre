@@ -1,0 +1,15 @@
+// fibonacci.och — Recursion, loops, and ranges
+
+fn fib(n: Int) -> Int {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    println("First 12 Fibonacci numbers:")
+    for i in 0..12 {
+        println("  fib({i}) = {fib(i)}")
+    }
+}

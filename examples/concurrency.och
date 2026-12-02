@@ -1,0 +1,31 @@
+// concurrency.och — Colorless parallel tasks (`spawn`/`join`) and typed channels
+
+fn work(id: Int, ms: Int) -> Int {
+    sleep(ms)
+    println("[worker {id}] finished in {ms}ms")
+    return id * 10
+}
+
+fn main() {
+    let ch = channel()
+
+    let t1 = spawn {
+        let r = work(1, 30)
+        send(ch, r)
+        return r
+    }
+
+    let t2 = spawn {
+        let r = work(2, 10)
+        send(ch, r)
+        return r
+    }
+
+    let a = recv(ch) ?? 0
+    let b = recv(ch) ?? 0
+    let r1 = join(t1)
+    let r2 = join(t2)
+
+    println("received from channel: {a}, {b}")
+    println("joined results: {r1}, {r2} (sum = {r1 + r2})")
+}

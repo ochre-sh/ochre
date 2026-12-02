@@ -1,0 +1,5 @@
+// math_lib.och — Reusable module imported by closures_and_methods.och
+
+fn square(x: Int) -> Int {
+    return x * x
+}

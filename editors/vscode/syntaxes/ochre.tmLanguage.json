@@ -1,0 +1,97 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Ochre",
+  "scopeName": "source.ochre",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.ochre", "match": "//.*$" },
+        { "name": "comment.block.ochre", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.raw.ochre",
+          "begin": "'",
+          "end": "'"
+        },
+        {
+          "name": "string.quoted.double.ochre",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.ochre", "match": "\\\\." },
+            {
+              "name": "meta.interpolation.ochre",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [{ "include": "$self" }]
+            }
+          ]
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ochre",
+          "match": "\\b(if|else|match|while|for|in|return|break|continue|spawn|import)\\b"
+        },
+        {
+          "name": "keyword.declaration.ochre",
+          "match": "\\b(fn|let|var|struct|enum|impl)\\b"
+        },
+        {
+          "name": "constant.language.ochre",
+          "match": "\\b(true|false|Some|None|Ok|Err|self)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.ochre",
+          "match": "\\b(Int|Float|Bool|Str|Void|List|Map|Task|Channel)\\b"
+        },
+        {
+          "name": "entity.name.type.ochre",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.ochre",
+          "match": "\\b[0-9][0-9_]*(\\.[0-9][0-9_]*)?\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.ochre",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.ochre",
+          "match": "(=>|->|\\?\\?|\\.\\.|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%=<>!?])"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,25 @@
+// json_and_tests.och — JSON stdlib + built-in `ochre test` runner
+// Run with: ochre test examples/json_and_tests.och
+
+fn parse_user_name(raw: Str) -> Str!Str {
+    let data = json_parse(raw)?
+    let name = data["name"] ?? "anonymous"
+    return Ok(str(name))
+}
+
+fn test_json_parse_ok() {
+    let res = parse_user_name('{"name": "Ada", "role": "admin"}') ?? "fail"
+    assert(res == "Ada")
+}
+
+fn test_json_stringify_map() {
+    let out = json_stringify(#{"lang": "Ochre", "stage": "phase2"})
+    assert(contains(out, "\"lang\":\"Ochre\""))
+    assert(contains(out, "\"stage\":\"phase2\""))
+}
+
+fn test_string_helpers() {
+    let parts = split(trim("  a,b,c  "), ",")
+    assert(len(parts) == 3)
+    assert(parts[1] == "b")
+}

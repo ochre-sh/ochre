@@ -1,0 +1,1048 @@
+use crate::bytecode::{Chunk, CompiledFn, CompiledProgram, Op};
+use crate::stdlib::{call_native, BUILTIN_NAMES};
+use crate::value::{EnumVal, StructVal, TaskHandle, Value};
+use ochre_diagnostics::{Diagnostic, Span};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+
+struct CallFrame {
+    /// `None` for top-level script, `Some(fn_id)` for a compiled function.
+    fn_id: Option<usize>,
+    ip: usize,
+    locals: Vec<Value>,
+}
+
+pub struct Vm {
+    pub globals: HashMap<String, Value>,
+    functions: Vec<CompiledFn>,
+    stack: Vec<Value>,
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        let mut globals = HashMap::new();
+        for &name in BUILTIN_NAMES {
+            globals.insert(name.to_string(), Value::NativeFn(name.to_string()));
+        }
+        Self {
+            globals,
+            functions: Vec::new(),
+            stack: Vec::with_capacity(256),
+        }
+    }
+
+    fn spawn_child(&self) -> Self {
+        Self {
+            globals: self.globals.clone(),
+            functions: self.functions.clone(),
+            stack: Vec::with_capacity(64),
+        }
+    }
+
+    /// Execute a compiled program, writing `print`/`println` output to `stdout`.
+    pub fn run(
+        &mut self,
+        program: CompiledProgram,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        let base_fn_id = self.functions.len();
+        for (name, local_id) in &program.fn_indices {
+            self.globals
+                .insert(name.clone(), Value::Fn(base_fn_id + local_id));
+        }
+        self.functions.extend(program.functions);
+
+        let frames = vec![CallFrame {
+            fn_id: None,
+            ip: 0,
+            locals: vec![Value::Void; program.script_locals],
+        }];
+        self.exec_loop(&program.script, base_fn_id, frames, stdout)
+    }
+
+    /// Call a registered global Ochre function by name (used by `ochre test`).
+    pub fn call_by_name(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        let fn_id = match self.globals.get(name) {
+            Some(Value::Fn(id)) => *id,
+            _ => {
+                return Err(Diagnostic::error(
+                    format!("function `{name}` not found"),
+                    Span::default(),
+                ))
+            }
+        };
+        self.call_fn_id(fn_id, args, stdout)
+    }
+
+    /// Call a compiled function by its global function ID.
+    pub fn call_fn_id(
+        &mut self,
+        fn_id: usize,
+        args: Vec<Value>,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        let f = &self.functions[fn_id];
+        if f.arity != args.len() {
+            return Err(Diagnostic::error(
+                format!(
+                    "function `{}` expects {} argument(s), got {}",
+                    f.name,
+                    f.arity,
+                    args.len()
+                ),
+                Span::default(),
+            ));
+        }
+        let mut locals = vec![Value::Void; f.num_locals];
+        for (i, a) in args.into_iter().enumerate() {
+            locals[i] = a;
+        }
+        let frames = vec![CallFrame {
+            fn_id: Some(fn_id),
+            ip: 0,
+            locals,
+        }];
+        let empty = Chunk::default();
+        self.exec_loop(&empty, 0, frames, stdout)
+    }
+
+    fn exec_loop(
+        &mut self,
+        script_chunk: &Chunk,
+        base_fn_id: usize,
+        mut frames: Vec<CallFrame>,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        loop {
+            let (op, span) = {
+                let frame = frames.last_mut().unwrap();
+                let chunk = match frame.fn_id {
+                    None => script_chunk,
+                    Some(id) => &self.functions[id].chunk,
+                };
+                if frame.ip >= chunk.code.len() {
+                    return Ok(self.stack.pop().unwrap_or(Value::Void));
+                }
+                let ip = frame.ip;
+                frame.ip += 1;
+                (chunk.code[ip].clone(), chunk.spans[ip])
+            };
+
+            match op {
+                Op::Const(idx) => {
+                    let frame = frames.last().unwrap();
+                    let chunk = match frame.fn_id {
+                        None => script_chunk,
+                        Some(id) => &self.functions[id].chunk,
+                    };
+                    self.stack.push(chunk.constants[idx].clone());
+                }
+                Op::Void => self.stack.push(Value::Void),
+                Op::Pop => {
+                    self.stack.pop();
+                }
+                Op::Dup => {
+                    let top = self.stack.last().cloned().unwrap_or(Value::Void);
+                    self.stack.push(top);
+                }
+                Op::GetLocal(slot) => {
+                    let v = frames.last().unwrap().locals[slot].clone();
+                    self.stack.push(v);
+                }
+                Op::SetLocal(slot) => {
+                    let v = self.pop(span)?;
+                    frames.last_mut().unwrap().locals[slot] = v;
+                }
+                Op::GetGlobal(name) => {
+                    let v = self
+                        .globals
+                        .get(&name)
+                        .cloned()
+                        .ok_or_else(|| {
+                            Diagnostic::error(format!("undefined variable `{name}`"), span)
+                        })?;
+                    self.stack.push(v);
+                }
+                Op::SetGlobal(name) => {
+                    let v = self.pop(span)?;
+                    self.globals.insert(name, v);
+                }
+                Op::Add => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    let res = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_add(y)),
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
+                        (Value::Str(x), Value::Str(y)) => Value::Str(Arc::new(format!("{x}{y}"))),
+                        (x, y) => {
+                            return Err(Diagnostic::error(
+                                format!("cannot add `{}` and `{}`", x.type_name(), y.type_name()),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Sub => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    let res = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(y)),
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x - y),
+                        (x, y) => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot subtract `{}` and `{}`",
+                                    x.type_name(),
+                                    y.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Mul => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    let res = match (a, b) {
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_mul(y)),
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x * y),
+                        (x, y) => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot multiply `{}` and `{}`",
+                                    x.type_name(),
+                                    y.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Div => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    let res = match (a, b) {
+                        (Value::Int(_), Value::Int(0)) => {
+                            return Err(Diagnostic::error("integer division by zero", span))
+                        }
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x / y),
+                        (Value::Float(_), Value::Float(y)) if y == 0.0 => {
+                            return Err(Diagnostic::error("float division by zero", span))
+                        }
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x / y),
+                        (x, y) => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot divide `{}` and `{}`",
+                                    x.type_name(),
+                                    y.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Mod => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    let res = match (a, b) {
+                        (Value::Int(_), Value::Int(0)) => {
+                            return Err(Diagnostic::error("modulo by zero", span))
+                        }
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x % y),
+                        (Value::Float(x), Value::Float(y)) => Value::Float(x % y),
+                        (x, y) => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot apply `%` to `{}` and `{}`",
+                                    x.type_name(),
+                                    y.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Neg => {
+                    let v = self.pop(span)?;
+                    let res = match v {
+                        Value::Int(x) => Value::Int(-x),
+                        Value::Float(x) => Value::Float(-x),
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("cannot negate `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    };
+                    self.stack.push(res);
+                }
+                Op::Not => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::Bool(b) => self.stack.push(Value::Bool(!b)),
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("cannot apply `!` to `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::Eq => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    self.stack.push(Value::Bool(a == b));
+                }
+                Op::Neq => {
+                    let b = self.pop(span)?;
+                    let a = self.pop(span)?;
+                    self.stack.push(Value::Bool(a != b));
+                }
+                Op::Lt => self.compare(span, |o| o.is_lt())?,
+                Op::LtEq => self.compare(span, |o| o.is_le())?,
+                Op::Gt => self.compare(span, |o| o.is_gt())?,
+                Op::GtEq => self.compare(span, |o| o.is_ge())?,
+                Op::Concat(n) => {
+                    let start = self.stack.len().saturating_sub(n);
+                    let mut out = String::new();
+                    for v in self.stack.drain(start..) {
+                        out.push_str(&v.to_string());
+                    }
+                    self.stack.push(Value::Str(Arc::new(out)));
+                }
+                Op::MakeRange => {
+                    let end = self.pop(span)?;
+                    let start = self.pop(span)?;
+                    match (start, end) {
+                        (Value::Int(a), Value::Int(b)) => self.stack.push(Value::Range(a, b)),
+                        _ => return Err(Diagnostic::error("range bounds must be Int", span)),
+                    }
+                }
+                Op::MakeList(n) => {
+                    let start = self.stack.len().saturating_sub(n);
+                    let elems: Vec<Value> = self.stack.drain(start..).collect();
+                    self.stack.push(Value::List(Arc::new(elems)));
+                }
+                Op::MakeMap(n) => {
+                    let start = self.stack.len().saturating_sub(n * 2);
+                    let flat: Vec<Value> = self.stack.drain(start..).collect();
+                    let mut map = BTreeMap::new();
+                    for pair in flat.chunks_exact(2) {
+                        let k = pair[0]
+                            .as_key()
+                            .map_err(|m| Diagnostic::error(m, span))?;
+                        map.insert(k, pair[1].clone());
+                    }
+                    self.stack.push(Value::Map(Arc::new(map)));
+                }
+                Op::MakeStruct(name, field_names) => {
+                    let start = self.stack.len().saturating_sub(field_names.len());
+                    let vals: Vec<Value> = self.stack.drain(start..).collect();
+                    let mut fields = BTreeMap::new();
+                    for (k, v) in field_names.into_iter().zip(vals.into_iter()) {
+                        fields.insert(k, v);
+                    }
+                    self.stack
+                        .push(Value::Struct(Arc::new(StructVal { name, fields })));
+                }
+                Op::MakeEnum(enum_name, variant, arity) => {
+                    let start = self.stack.len().saturating_sub(arity);
+                    let fields: Vec<Value> = self.stack.drain(start..).collect();
+                    self.stack.push(Value::Enum(Arc::new(EnumVal {
+                        enum_name,
+                        variant,
+                        fields,
+                    })));
+                }
+                Op::MakeSome => {
+                    let v = self.pop(span)?;
+                    self.stack.push(Value::Option(Some(Box::new(v))));
+                }
+                Op::MakeNone => self.stack.push(Value::Option(None)),
+                Op::MakeOk => {
+                    let v = self.pop(span)?;
+                    self.stack.push(Value::Result(Ok(Box::new(v))));
+                }
+                Op::MakeErr => {
+                    let v = self.pop(span)?;
+                    self.stack.push(Value::Result(Err(Box::new(v))));
+                }
+                Op::GetField(field) => {
+                    let obj = self.pop(span)?;
+                    match obj {
+                        Value::Struct(s) => {
+                            let v = s.fields.get(&field).cloned().ok_or_else(|| {
+                                Diagnostic::error(
+                                    format!("struct `{}` has no field `{field}`", s.name),
+                                    span,
+                                )
+                            })?;
+                            self.stack.push(v);
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot access field `{field}` on `{}`",
+                                    other.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::SetField(field) => {
+                    let val = self.pop(span)?;
+                    let obj = self.pop(span)?;
+                    match obj {
+                        Value::Struct(mut s) => {
+                            Arc::make_mut(&mut s).fields.insert(field, val);
+                            self.stack.push(Value::Struct(s));
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("cannot set field `{field}` on `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::GetIndex => {
+                    let idx = self.pop(span)?;
+                    let obj = self.pop(span)?;
+                    match (obj, idx) {
+                        (Value::List(l), Value::Int(i)) => {
+                            let v = l.get(i as usize).cloned().ok_or_else(|| {
+                                Diagnostic::error(
+                                    format!("list index {i} out of bounds (len {})", l.len()),
+                                    span,
+                                )
+                            })?;
+                            self.stack.push(v);
+                        }
+                        (Value::Map(m), k) => {
+                            let key = k.as_key().map_err(|e| Diagnostic::error(e, span))?;
+                            let opt = m.get(&key).cloned().map(Box::new);
+                            self.stack.push(Value::Option(opt));
+                        }
+                        (o, _) => {
+                            return Err(Diagnostic::error(
+                                format!("cannot index into `{}`", o.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::SetIndex => {
+                    let val = self.pop(span)?;
+                    let idx = self.pop(span)?;
+                    let obj = self.pop(span)?;
+                    match (obj, idx) {
+                        (Value::List(mut l), Value::Int(i)) => {
+                            let list = Arc::make_mut(&mut l);
+                            if i < 0 || (i as usize) >= list.len() {
+                                return Err(Diagnostic::error(
+                                    format!("list index {i} out of bounds (len {})", list.len()),
+                                    span,
+                                ));
+                            }
+                            list[i as usize] = val;
+                            self.stack.push(Value::List(l));
+                        }
+                        (Value::Map(mut m), k) => {
+                            let key = k.as_key().map_err(|e| Diagnostic::error(e, span))?;
+                            Arc::make_mut(&mut m).insert(key, val);
+                            self.stack.push(Value::Map(m));
+                        }
+                        (o, _) => {
+                            return Err(Diagnostic::error(
+                                format!("cannot index-assign into `{}`", o.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::TryUnwrap => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::Option(Some(inner)) | Value::Result(Ok(inner)) => {
+                            self.stack.push(*inner);
+                        }
+                        err @ (Value::Option(None) | Value::Result(Err(_))) => {
+                            frames.pop();
+                            if frames.is_empty() {
+                                return Ok(err);
+                            }
+                            self.stack.push(err);
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "`?` requires Option or Result, found `{}`",
+                                    other.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::CoalesceJump(target) => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::Option(Some(inner)) | Value::Result(Ok(inner)) => {
+                            self.stack.push(*inner);
+                            frames.last_mut().unwrap().ip = target;
+                        }
+                        Value::Option(None) | Value::Result(Err(_)) => {}
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "`??` requires Option or Result, found `{}`",
+                                    other.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::MatchNone => {
+                    let v = self.pop(span)?;
+                    self.stack
+                        .push(Value::Bool(matches!(v, Value::Option(None))));
+                }
+                Op::MatchSome => {
+                    let v = self.pop(span)?;
+                    if let Value::Option(Some(inner)) = v {
+                        self.stack.push(*inner);
+                        self.stack.push(Value::Bool(true));
+                    } else {
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Op::MatchOk => {
+                    let v = self.pop(span)?;
+                    if let Value::Result(Ok(inner)) = v {
+                        self.stack.push(*inner);
+                        self.stack.push(Value::Bool(true));
+                    } else {
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Op::MatchErr => {
+                    let v = self.pop(span)?;
+                    if let Value::Result(Err(inner)) = v {
+                        self.stack.push(*inner);
+                        self.stack.push(Value::Bool(true));
+                    } else {
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Op::MatchEnum(ename, variant, arity) => {
+                    let v = self.pop(span)?;
+                    if let Value::Enum(e) = v {
+                        if e.enum_name == ename && e.variant == variant && e.fields.len() == arity {
+                            for f in &e.fields {
+                                self.stack.push(f.clone());
+                            }
+                            self.stack.push(Value::Bool(true));
+                        } else {
+                            self.stack.push(Value::Bool(false));
+                        }
+                    } else {
+                        self.stack.push(Value::Bool(false));
+                    }
+                }
+                Op::IterIntoList => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::List(_) => self.stack.push(v),
+                        Value::Range(a, b) => {
+                            let elems: Vec<Value> = (a..b).map(Value::Int).collect();
+                            self.stack.push(Value::List(Arc::new(elems)));
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("cannot iterate over `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::ListLen => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::List(l) => self.stack.push(Value::Int(l.len() as i64)),
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("expected List, found `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::Jump(target) => {
+                    frames.last_mut().unwrap().ip = target;
+                }
+                Op::JumpIfFalse(target) => {
+                    let v = self.pop(span)?;
+                    match v {
+                        Value::Bool(false) => frames.last_mut().unwrap().ip = target,
+                        Value::Bool(true) => {}
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("condition must be Bool, found `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::MakeClosure(local_fn_id, capture_count) => {
+                    let start = self.stack.len().saturating_sub(capture_count);
+                    let captures: Vec<Value> = self.stack.drain(start..).collect();
+                    self.stack.push(Value::Closure {
+                        fn_id: base_fn_id + local_fn_id,
+                        captures: Arc::new(captures),
+                    });
+                }
+                Op::CallMethod(method_name, argc) => {
+                    let args_start = self.stack.len().saturating_sub(argc);
+                    let mut args: Vec<Value> = self.stack.drain(args_start..).collect();
+                    let receiver = self.pop(span)?;
+                    match &receiver {
+                        Value::Struct(s) => {
+                            let mangled = format!("{}::{method_name}", s.name);
+                            let fn_id = match self.globals.get(&mangled) {
+                                Some(Value::Fn(id)) => *id,
+                                _ => {
+                                    return Err(Diagnostic::error(
+                                        format!("struct `{}` has no method `{method_name}`", s.name),
+                                        span,
+                                    ))
+                                }
+                            };
+                            args.insert(0, receiver);
+                            let f = &self.functions[fn_id];
+                            if f.arity != args.len() {
+                                return Err(Diagnostic::error(
+                                    format!(
+                                        "method `{mangled}` expects {} argument(s), got {}",
+                                        f.arity.saturating_sub(1),
+                                        args.len().saturating_sub(1)
+                                    ),
+                                    span,
+                                ));
+                            }
+                            let mut locals = vec![Value::Void; f.num_locals];
+                            for (i, a) in args.into_iter().enumerate() {
+                                locals[i] = a;
+                            }
+                            frames.push(CallFrame {
+                                fn_id: Some(fn_id),
+                                ip: 0,
+                                locals,
+                            });
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!(
+                                    "cannot call method `{method_name}` on `{}`",
+                                    other.type_name()
+                                ),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::Spawn(local_fn_id, argc) => {
+                    let args_start = self.stack.len().saturating_sub(argc);
+                    let args: Vec<Value> = self.stack.drain(args_start..).collect();
+                    let mut child_vm = self.spawn_child();
+                    let target_fn_id = base_fn_id + local_fn_id;
+                    let handle = std::thread::spawn(move || {
+                        let mut out = std::io::stdout();
+                        child_vm.call_fn_id(target_fn_id, args, &mut out)
+                    });
+                    self.stack.push(Value::Task(TaskHandle::new(handle)));
+                }
+                Op::Call(argc) => {
+                    let args_start = self.stack.len().saturating_sub(argc);
+                    let args: Vec<Value> = self.stack.drain(args_start..).collect();
+                    let callee = self.pop(span)?;
+                    match callee {
+                        Value::Fn(fn_id) => {
+                            let f = &self.functions[fn_id];
+                            if f.arity != argc {
+                                return Err(Diagnostic::error(
+                                    format!(
+                                        "function `{}` expects {} argument(s), got {argc}",
+                                        f.name, f.arity
+                                    ),
+                                    span,
+                                ));
+                            }
+                            let mut locals = vec![Value::Void; f.num_locals];
+                            for (i, a) in args.into_iter().enumerate() {
+                                locals[i] = a;
+                            }
+                            frames.push(CallFrame {
+                                fn_id: Some(fn_id),
+                                ip: 0,
+                                locals,
+                            });
+                        }
+                        Value::Closure { fn_id, captures } => {
+                            let f = &self.functions[fn_id];
+                            let total_args = captures.len() + argc;
+                            if f.arity != total_args {
+                                return Err(Diagnostic::error(
+                                    format!(
+                                        "closure expects {} argument(s), got {argc}",
+                                        f.arity.saturating_sub(captures.len())
+                                    ),
+                                    span,
+                                ));
+                            }
+                            let mut locals = vec![Value::Void; f.num_locals];
+                            for (i, c) in captures.iter().enumerate() {
+                                locals[i] = c.clone();
+                            }
+                            for (i, a) in args.into_iter().enumerate() {
+                                locals[captures.len() + i] = a;
+                            }
+                            frames.push(CallFrame {
+                                fn_id: Some(fn_id),
+                                ip: 0,
+                                locals,
+                            });
+                        }
+                        Value::NativeFn(ref name) if name == "http_serve" => {
+                            let res = self.run_http_serve(args, span)?;
+                            self.stack.push(res);
+                        }
+                        Value::NativeFn(ref name) if name == "map" => {
+                            let res = self.run_map(args, span, stdout)?;
+                            self.stack.push(res);
+                        }
+                        Value::NativeFn(ref name) if name == "filter" => {
+                            let res = self.run_filter(args, span, stdout)?;
+                            self.stack.push(res);
+                        }
+                        Value::NativeFn(ref name) if name == "reduce" => {
+                            let res = self.run_reduce(args, span, stdout)?;
+                            self.stack.push(res);
+                        }
+                        Value::NativeFn(name) => {
+                            let res = call_native(&name, args, stdout)
+                                .map_err(|m| Diagnostic::error(m, span))?;
+                            self.stack.push(res);
+                        }
+                        other => {
+                            return Err(Diagnostic::error(
+                                format!("cannot call value of type `{}`", other.type_name()),
+                                span,
+                            ))
+                        }
+                    }
+                }
+                Op::Return => {
+                    let ret = self.pop(span)?;
+                    frames.pop();
+                    if frames.is_empty() {
+                        return Ok(ret);
+                    }
+                    self.stack.push(ret);
+                }
+            }
+        }
+    }
+
+    fn run_http_serve(&self, args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
+        let port = match args.first() {
+            Some(Value::Int(p)) if *p > 0 && *p <= 65535 => *p as u16,
+            _ => {
+                return Err(Diagnostic::error(
+                    "`http_serve` expects a valid port Int (1..65535)",
+                    span,
+                ))
+            }
+        };
+        let handler_id = match args.get(1) {
+            Some(Value::Fn(id)) => *id,
+            _ => {
+                return Err(Diagnostic::error(
+                    "`http_serve` expects a handler function as its second argument",
+                    span,
+                ))
+            }
+        };
+
+        let listener = match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                return Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                    e.to_string(),
+                ))))))
+            }
+        };
+
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
+            let mut child_vm = self.spawn_child();
+            std::thread::spawn(move || {
+                handle_http_connection(stream, &mut child_vm, handler_id);
+            });
+        }
+
+        Ok(Value::Result(Ok(Box::new(Value::Void))))
+    }
+
+    fn call_callable(
+        &mut self,
+        callee: &Value,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        match callee {
+            Value::Fn(fn_id) => self.call_fn_id(*fn_id, args, stdout),
+            Value::Closure { fn_id, captures } => {
+                let mut full_args = Vec::with_capacity(captures.len() + args.len());
+                full_args.extend(captures.iter().cloned());
+                full_args.extend(args);
+                self.call_fn_id(*fn_id, full_args, stdout)
+            }
+            Value::NativeFn(name) => {
+                call_native(name, args, stdout).map_err(|m| Diagnostic::error(m, span))
+            }
+            other => Err(Diagnostic::error(
+                format!("expected callable, found `{}`", other.type_name()),
+                span,
+            )),
+        }
+    }
+
+    fn run_map(
+        &mut self,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        if args.len() != 2 {
+            return Err(Diagnostic::error("`map` expects (List, Fn)", span));
+        }
+        let list = match &args[0] {
+            Value::List(l) => l.clone(),
+            other => {
+                return Err(Diagnostic::error(
+                    format!("`map` expects List, found `{}`", other.type_name()),
+                    span,
+                ))
+            }
+        };
+        let func = args[1].clone();
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            out.push(self.call_callable(&func, vec![item.clone()], span, stdout)?);
+        }
+        Ok(Value::List(Arc::new(out)))
+    }
+
+    fn run_filter(
+        &mut self,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        if args.len() != 2 {
+            return Err(Diagnostic::error("`filter` expects (List, Fn)", span));
+        }
+        let list = match &args[0] {
+            Value::List(l) => l.clone(),
+            other => {
+                return Err(Diagnostic::error(
+                    format!("`filter` expects List, found `{}`", other.type_name()),
+                    span,
+                ))
+            }
+        };
+        let func = args[1].clone();
+        let mut out = Vec::new();
+        for item in list.iter() {
+            let keep = self.call_callable(&func, vec![item.clone()], span, stdout)?;
+            match keep {
+                Value::Bool(true) => out.push(item.clone()),
+                Value::Bool(false) => {}
+                other => {
+                    return Err(Diagnostic::error(
+                        format!("`filter` predicate must return Bool, found `{}`", other.type_name()),
+                        span,
+                    ))
+                }
+            }
+        }
+        Ok(Value::List(Arc::new(out)))
+    }
+
+    fn run_reduce(
+        &mut self,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, Diagnostic> {
+        if args.len() != 3 {
+            return Err(Diagnostic::error("`reduce` expects (List, init, Fn)", span));
+        }
+        let list = match &args[0] {
+            Value::List(l) => l.clone(),
+            other => {
+                return Err(Diagnostic::error(
+                    format!("`reduce` expects List, found `{}`", other.type_name()),
+                    span,
+                ))
+            }
+        };
+        let mut acc = args[1].clone();
+        let func = args[2].clone();
+        for item in list.iter() {
+            acc = self.call_callable(&func, vec![acc, item.clone()], span, stdout)?;
+        }
+        Ok(acc)
+    }
+
+    fn pop(&mut self, span: Span) -> Result<Value, Diagnostic> {
+        self.stack
+            .pop()
+            .ok_or_else(|| Diagnostic::error("VM stack underflow", span))
+    }
+
+    fn compare(
+        &mut self,
+        span: Span,
+        pred: impl FnOnce(std::cmp::Ordering) -> bool,
+    ) -> Result<(), Diagnostic> {
+        let b = self.pop(span)?;
+        let a = self.pop(span)?;
+        let ord = match (a, b) {
+            (Value::Int(x), Value::Int(y)) => x.cmp(&y),
+            (Value::Float(x), Value::Float(y)) => x
+                .partial_cmp(&y)
+                .ok_or_else(|| Diagnostic::error("cannot compare NaN", span))?,
+            (Value::Str(x), Value::Str(y)) => x.cmp(&y),
+            (x, y) => {
+                return Err(Diagnostic::error(
+                    format!("cannot compare `{}` and `{}`", x.type_name(), y.type_name()),
+                    span,
+                ))
+            }
+        };
+        self.stack.push(Value::Bool(pred(ord)));
+        Ok(())
+    }
+}
+
+fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler_id: usize) {
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.first().copied().unwrap_or("GET").to_string();
+    let path = parts.get(1).copied().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = String::new();
+    if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        if reader.read_exact(&mut buf).is_ok() {
+            body = String::from_utf8_lossy(&buf).into_owned();
+        }
+    }
+
+    let mut req_map = BTreeMap::new();
+    req_map.insert("method".into(), Value::Str(Arc::new(method)));
+    req_map.insert("path".into(), Value::Str(Arc::new(path)));
+    req_map.insert("body".into(), Value::Str(Arc::new(body)));
+
+    let mut out = std::io::stdout();
+    let (status, content_type, resp_body) =
+        match vm.call_fn_id(handler_id, vec![Value::Map(Arc::new(req_map))], &mut out) {
+            Ok(Value::Map(m)) => {
+                let st = match m.get("status") {
+                    Some(Value::Int(code)) => *code,
+                    _ => 200,
+                };
+                let ct = match m.get("content_type") {
+                    Some(Value::Str(s)) => (**s).clone(),
+                    _ => "text/plain; charset=utf-8".to_string(),
+                };
+                let b = match m.get("body") {
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                (st, ct, b)
+            }
+            Ok(val) => (200, "text/plain; charset=utf-8".to_string(), val.to_string()),
+            Err(diag) => (
+                500,
+                "text/plain; charset=utf-8".to_string(),
+                format!("Internal Server Error: {}", diag.message),
+            ),
+        };
+
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}

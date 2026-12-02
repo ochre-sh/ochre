@@ -1,0 +1,14 @@
+// hello.och — Welcome to Ochre!
+
+fn main() {
+    let lang = "Ochre"
+    let version = 1
+    println("Hello from {lang} v0.{version}!")
+
+    // Copy-on-Write value semantics: mutating `nums` does not affect `snapshot`
+    var nums = [10, 20, 30]
+    let snapshot = nums
+    nums[1] = 99
+    println("nums     = {nums}")
+    println("snapshot = {snapshot}")
+}

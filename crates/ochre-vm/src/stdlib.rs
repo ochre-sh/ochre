@@ -1,0 +1,294 @@
+use crate::value::{ChannelHandle, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn call_native(
+    name: &str,
+    args: Vec<Value>,
+    stdout: &mut dyn std::io::Write,
+) -> Result<Value, String> {
+    match name {
+        "print" => {
+            if let Some(v) = args.first() {
+                write!(stdout, "{v}").map_err(|e| e.to_string())?;
+            }
+            Ok(Value::Void)
+        }
+        "println" => {
+            if let Some(v) = args.first() {
+                writeln!(stdout, "{v}").map_err(|e| e.to_string())?;
+            } else {
+                writeln!(stdout).map_err(|e| e.to_string())?;
+            }
+            Ok(Value::Void)
+        }
+        "len" => match args.first() {
+            Some(Value::Str(s)) => Ok(Value::Int(s.chars().count() as i64)),
+            Some(Value::List(l)) => Ok(Value::Int(l.len() as i64)),
+            Some(Value::Map(m)) => Ok(Value::Int(m.len() as i64)),
+            Some(other) => Err(format!("`len` not supported for `{}`", other.type_name())),
+            None => Err("`len` expects 1 argument".into()),
+        },
+        "str" => match args.first() {
+            Some(v) => Ok(Value::Str(Arc::new(v.to_string()))),
+            None => Err("`str` expects 1 argument".into()),
+        },
+        "int" => match args.first() {
+            Some(Value::Int(i)) => Ok(Value::Int(*i)),
+            Some(Value::Float(f)) => Ok(Value::Int(*f as i64)),
+            Some(Value::Str(s)) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| format!("cannot parse `{s}` as Int")),
+            Some(Value::Bool(b)) => Ok(Value::Int(if *b { 1 } else { 0 })),
+            Some(other) => Err(format!("cannot convert `{}` to Int", other.type_name())),
+            None => Err("`int` expects 1 argument".into()),
+        },
+        "float" => match args.first() {
+            Some(Value::Float(f)) => Ok(Value::Float(*f)),
+            Some(Value::Int(i)) => Ok(Value::Float(*i as f64)),
+            Some(Value::Str(s)) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| format!("cannot parse `{s}` as Float")),
+            Some(other) => Err(format!("cannot convert `{}` to Float", other.type_name())),
+            None => Err("`float` expects 1 argument".into()),
+        },
+        "type_of" => match args.first() {
+            Some(v) => Ok(Value::Str(Arc::new(v.type_name().to_string()))),
+            None => Err("`type_of` expects 1 argument".into()),
+        },
+        "assert" => match args.first() {
+            Some(Value::Bool(true)) => Ok(Value::Void),
+            Some(Value::Bool(false)) => Err("assertion failed".into()),
+            Some(other) => Err(format!("`assert` expects Bool, found `{}`", other.type_name())),
+            None => Err("`assert` expects 1 argument".into()),
+        },
+        "clock" => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            Ok(Value::Float(secs))
+        }
+        "push" => {
+            if args.len() != 2 {
+                return Err("`push` expects 2 arguments (list, value)".into());
+            }
+            let mut list = match &args[0] {
+                Value::List(l) => l.clone(),
+                other => return Err(format!("`push` expects List, found `{}`", other.type_name())),
+            };
+            Arc::make_mut(&mut list).push(args[1].clone());
+            Ok(Value::List(list))
+        }
+        "read_file" => match args.first() {
+            Some(Value::Str(path)) => match std::fs::read_to_string(path.as_str()) {
+                Ok(content) => Ok(Value::Result(Ok(Box::new(Value::Str(Arc::new(content)))))),
+                Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                    e.to_string(),
+                )))))),
+            },
+            _ => Err("`read_file` expects a Str path".into()),
+        },
+        "write_file" => match (args.first(), args.get(1)) {
+            (Some(Value::Str(path)), Some(Value::Str(content))) => {
+                match std::fs::write(path.as_str(), content.as_str()) {
+                    Ok(()) => Ok(Value::Result(Ok(Box::new(Value::Void)))),
+                    Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                        e.to_string(),
+                    )))))),
+                }
+            }
+            _ => Err("`write_file` expects (Str, Str)".into()),
+        },
+        // Phase 2: Concurrency
+        "join" => match args.first() {
+            Some(Value::Task(handle)) => handle.join(),
+            Some(other) => Err(format!("`join` expects Task, found `{}`", other.type_name())),
+            None => Err("`join` expects 1 argument".into()),
+        },
+        "channel" => Ok(Value::Channel(ChannelHandle::new())),
+        "send" => match (args.first(), args.get(1)) {
+            (Some(Value::Channel(ch)), Some(val)) => {
+                ch.send(val.clone())?;
+                Ok(Value::Void)
+            }
+            _ => Err("`send` expects (Channel, value)".into()),
+        },
+        "recv" => match args.first() {
+            Some(Value::Channel(ch)) => {
+                let opt = ch.recv()?.map(Box::new);
+                Ok(Value::Option(opt))
+            }
+            _ => Err("`recv` expects 1 Channel argument".into()),
+        },
+        "close" => match args.first() {
+            Some(Value::Channel(ch)) => {
+                ch.close()?;
+                Ok(Value::Void)
+            }
+            _ => Err("`close` expects 1 Channel argument".into()),
+        },
+        "sleep" => match args.first() {
+            Some(Value::Int(ms)) => {
+                if *ms > 0 {
+                    std::thread::sleep(Duration::from_millis(*ms as u64));
+                }
+                Ok(Value::Void)
+            }
+            _ => Err("`sleep` expects Int milliseconds".into()),
+        },
+        // Phase 2: JSON & Backend helpers
+        "json_parse" => match args.first() {
+            Some(Value::Str(s)) => match serde_json::from_str::<serde_json::Value>(s.as_str()) {
+                Ok(jv) => Ok(Value::Result(Ok(Box::new(json_to_ochre(jv))))),
+                Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                    e.to_string(),
+                )))))),
+            },
+            _ => Err("`json_parse` expects a Str".into()),
+        },
+        "json_stringify" => match args.first() {
+            Some(v) => {
+                let jv = ochre_to_json(v);
+                Ok(Value::Str(Arc::new(jv.to_string())))
+            }
+            None => Err("`json_stringify` expects 1 argument".into()),
+        },
+        "split" => match (args.first(), args.get(1)) {
+            (Some(Value::Str(s)), Some(Value::Str(sep))) => {
+                let parts: Vec<Value> = s
+                    .split(sep.as_str())
+                    .map(|p| Value::Str(Arc::new(p.to_string())))
+                    .collect();
+                Ok(Value::List(Arc::new(parts)))
+            }
+            _ => Err("`split` expects (Str, Str)".into()),
+        },
+        "trim" => match args.first() {
+            Some(Value::Str(s)) => Ok(Value::Str(Arc::new(s.trim().to_string()))),
+            _ => Err("`trim` expects Str".into()),
+        },
+        "contains" => match (args.first(), args.get(1)) {
+            (Some(Value::Str(hay)), Some(Value::Str(needle))) => {
+                Ok(Value::Bool(hay.contains(needle.as_str())))
+            }
+            (Some(Value::List(list)), Some(val)) => Ok(Value::Bool(list.contains(val))),
+            (Some(Value::Map(map)), Some(key)) => {
+                let k = key.as_key()?;
+                Ok(Value::Bool(map.contains_key(&k)))
+            }
+            _ => Err("`contains` expects (Str/List/Map, item)".into()),
+        },
+        "keys" => match args.first() {
+            Some(Value::Map(map)) => {
+                let ks: Vec<Value> = map
+                    .keys()
+                    .map(|k| Value::Str(Arc::new(k.clone())))
+                    .collect();
+                Ok(Value::List(Arc::new(ks)))
+            }
+            _ => Err("`keys` expects a Map".into()),
+        },
+        "env" => match args.first() {
+            Some(Value::Str(key)) => match std::env::var(key.as_str()) {
+                Ok(v) => Ok(Value::Option(Some(Box::new(Value::Str(Arc::new(v)))))),
+                Err(_) => Ok(Value::Option(None)),
+            },
+            _ => Err("`env` expects a Str key".into()),
+        },
+        _ => Err(format!("unknown native function `{name}`")),
+    }
+}
+
+pub fn json_to_ochre(jv: serde_json::Value) -> Value {
+    match jv {
+        serde_json::Value::Null => Value::Option(None),
+        serde_json::Value::Bool(b) => Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Int(i)
+            } else {
+                Value::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => Value::Str(Arc::new(s)),
+        serde_json::Value::Array(arr) => {
+            let items: Vec<Value> = arr.into_iter().map(json_to_ochre).collect();
+            Value::List(Arc::new(items))
+        }
+        serde_json::Value::Object(obj) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in obj {
+                map.insert(k, json_to_ochre(v));
+            }
+            Value::Map(Arc::new(map))
+        }
+    }
+}
+
+pub fn ochre_to_json(val: &Value) -> serde_json::Value {
+    match val {
+        Value::Void | Value::Option(None) => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::json!(*i),
+        Value::Float(f) => serde_json::json!(*f),
+        Value::Str(s) => serde_json::Value::String((**s).clone()),
+        Value::List(items) => {
+            serde_json::Value::Array(items.iter().map(ochre_to_json).collect())
+        }
+        Value::Map(entries) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in entries.iter() {
+                obj.insert(k.clone(), ochre_to_json(v));
+            }
+            serde_json::Value::Object(obj)
+        }
+        Value::Struct(s) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in &s.fields {
+                obj.insert(k.clone(), ochre_to_json(v));
+            }
+            serde_json::Value::Object(obj)
+        }
+        Value::Option(Some(v)) | Value::Result(Ok(v)) => ochre_to_json(v),
+        Value::Result(Err(e)) => serde_json::json!({ "error": ochre_to_json(e) }),
+        other => serde_json::Value::String(other.to_string()),
+    }
+}
+
+pub const BUILTIN_NAMES: &[&str] = &[
+    "print",
+    "println",
+    "len",
+    "str",
+    "int",
+    "float",
+    "type_of",
+    "assert",
+    "clock",
+    "push",
+    "read_file",
+    "write_file",
+    "join",
+    "channel",
+    "send",
+    "recv",
+    "close",
+    "sleep",
+    "json_parse",
+    "json_stringify",
+    "http_serve",
+    "split",
+    "trim",
+    "contains",
+    "keys",
+    "env",
+    "map",
+    "filter",
+    "reduce",
+];

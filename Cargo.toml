@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ochre-diagnostics",
+    "crates/ochre-syntax",
+    "crates/ochre-types",
+    "crates/ochre-vm",
+    "crates/ochre-codegen",
+    "crates/ochre-lsp",
+    "crates/ochre-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Ochre — a fast, safe, ergonomic general-purpose programming language written in Rust"
+
+[workspace.dependencies]
+ariadne = "0.5"
+clap = { version = "4", features = ["derive"] }
+rustyline = "15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cranelift-codegen = "0.116"
+cranelift-frontend = "0.116"
+cranelift-module = "0.116"
+cranelift-object = "0.116"
+target-lexicon = "0.13"
+lsp-server = "0.7"
+lsp-types = "0.97"
+ochre-diagnostics = { path = "crates/ochre-diagnostics" }
+ochre-syntax = { path = "crates/ochre-syntax" }
+ochre-types = { path = "crates/ochre-types" }
+ochre-vm = { path = "crates/ochre-vm" }
+ochre-codegen = { path = "crates/ochre-codegen" }
+ochre-lsp = { path = "crates/ochre-lsp" }

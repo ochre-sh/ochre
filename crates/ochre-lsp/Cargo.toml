@@ -1,0 +1,13 @@
+[package]
+name = "ochre-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lsp-server.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ochre-diagnostics.workspace = true
+ochre-syntax.workspace = true
+ochre-types.workspace = true

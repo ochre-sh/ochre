@@ -1,0 +1,13 @@
+// bench_fib.och — Compare VM (`ochre examples/bench_fib.och`) vs Native Cranelift (`ochre build`)
+
+fn fib(n: Int) -> Int {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    println("Computing fib(35)...")
+    println(fib(35))
+}

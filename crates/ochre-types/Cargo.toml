@@ -1,0 +1,8 @@
+[package]
+name = "ochre-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ochre-diagnostics.workspace = true
+ochre-syntax.workspace = true

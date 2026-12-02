@@ -1,0 +1,18 @@
+[package]
+name = "ochre-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ochre"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+rustyline.workspace = true
+ochre-diagnostics.workspace = true
+ochre-syntax.workspace = true
+ochre-types.workspace = true
+ochre-vm.workspace = true
+ochre-codegen.workspace = true
+ochre-lsp.workspace = true

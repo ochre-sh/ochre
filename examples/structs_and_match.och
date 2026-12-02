@@ -1,0 +1,29 @@
+// structs_and_match.och — Structs, Enums, and exhaustive `match`
+
+struct User {
+    name: Str,
+    age: Int,
+}
+
+enum Role {
+    Admin,
+    Member(Int),
+    Guest,
+}
+
+fn greet(user: User, role: Role) -> Str {
+    let badge = match role {
+        Role.Admin => "admin",
+        Role.Member(lvl) => "member(lv.{lvl})",
+        Role.Guest => "guest",
+    }
+    return "Hello, {user.name} (age {user.age}) [{badge}]!"
+}
+
+fn main() {
+    let ada = User { name: "Ada", age: 28 }
+    let grace = User { name: "Grace", age: 35 }
+
+    println(greet(ada, Role.Member(3)))
+    println(greet(grace, Role.Admin))
+}

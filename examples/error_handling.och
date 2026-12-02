@@ -1,0 +1,36 @@
+// error_handling.och — First-class Result (T!E), Option (T?), `?`, and `??`
+
+fn divide(a: Float, b: Float) -> Float!Str {
+    if b == 0.0 {
+        return Err("division by zero")
+    }
+    return Ok(a / b)
+}
+
+fn ratio_plus_one(a: Float, b: Float) -> Float!Str {
+    let q = divide(a, b)?
+    return Ok(q + 1.0)
+}
+
+fn find_port(env: Str) -> Int? {
+    let ports = #{"dev": 3000, "prod": 8080}
+    return ports[env]
+}
+
+fn main() {
+    let ok_val = ratio_plus_one(10.0, 2.0) ?? 0.0
+    let fallback = ratio_plus_one(10.0, 0.0) ?? -1.0
+    println("ratio_plus_one(10, 2) = {ok_val}")
+    println("ratio_plus_one(10, 0) = {fallback}")
+
+    let dev_port = find_port("dev") ?? 8000
+    let staging_port = find_port("staging") ?? 8000
+    println("dev port     = {dev_port}")
+    println("staging port = {staging_port}")
+
+    let detail = match ratio_plus_one(10.0, 0.0) {
+        Ok(v) => "success: {v}",
+        Err(msg) => "handled error: {msg}",
+    }
+    println(detail)
+}

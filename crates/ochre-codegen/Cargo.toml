@@ -1,0 +1,14 @@
+[package]
+name = "ochre-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object.workspace = true
+target-lexicon.workspace = true
+ochre-diagnostics.workspace = true
+ochre-syntax.workspace = true
+ochre-types.workspace = true

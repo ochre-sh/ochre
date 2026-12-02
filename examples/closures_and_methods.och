@@ -1,0 +1,34 @@
+// closures_and_methods.och — Multi-file import, `impl` methods, TypeScript-style closures & HOFs
+import "./math_lib.och"
+
+struct Vec2 {
+    x: Int,
+    y: Int,
+}
+
+impl Vec2 {
+    fn mag_sq(self) -> Int {
+        return square(self.x) + square(self.y)
+    }
+
+    fn scale(self, k: Int) -> Vec2 {
+        return Vec2 { x: self.x * k, y: self.y * k }
+    }
+}
+
+fn main() {
+    let v = Vec2 { x: 3, y: 4 }
+    let v2 = v.scale(2)
+    println("v.mag_sq()  = {v.mag_sq()}")
+    println("v2.mag_sq() = {v2.mag_sq()}")
+
+    let factor = 3
+    let nums = [1, 2, 3, 4, 5, 6]
+    let scaled = map(nums, (n: Int) => n * factor)
+    let evens = filter(scaled, (n: Int) => n % 2 == 0)
+    let total = reduce(evens, 0, (acc: Int, n: Int) => acc + n)
+
+    println("scaled = {scaled}")
+    println("evens  = {evens}")
+    println("total  = {total}")
+}

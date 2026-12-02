@@ -1,0 +1,39 @@
+// http_server.och — Concurrent HTTP/1.1 JSON API server written in Ochre
+// Run with: ochre examples/http_server.och
+// Then test: curl http://127.0.0.1:8080/health
+
+fn handle(req: Map<Str, Str>) -> Map<Str, Str> {
+    let path = req["path"] ?? "/"
+    let method = req["method"] ?? "GET"
+    println("{method} {path}")
+
+    if path == "/health" {
+        return #{
+            "content_type": "application/json",
+            "body": json_stringify(#{"status": "ok", "lang": "Ochre"}),
+        }
+    }
+
+    if path == "/hello" {
+        return #{
+            "content_type": "application/json",
+            "body": json_stringify(#{"message": "Hello from Ochre HTTP server!"}),
+        }
+    }
+
+    return #{
+        "content_type": "application/json",
+        "body": json_stringify(#{"error": "not found", "path": path}),
+    }
+}
+
+fn main() {
+    let port = 8080
+    println("Ochre server listening on http://127.0.0.1:{port}")
+    println("Try: curl http://127.0.0.1:{port}/health")
+    let res = http_serve(port, handle)
+    match res {
+        Ok(_) => println("server stopped"),
+        Err(msg) => println("server error: {msg}"),
+    }
+}
