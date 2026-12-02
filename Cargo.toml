@@ -7,6 +7,7 @@ members = [
     "crates/ochre-vm",
     "crates/ochre-codegen",
     "crates/ochre-lsp",
+    "crates/ochre-wasm",
     "crates/ochre-cli",
 ]
 

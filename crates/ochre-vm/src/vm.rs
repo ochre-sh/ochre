@@ -666,15 +666,26 @@ impl Vm {
                     }
                 }
                 Op::Spawn(local_fn_id, argc) => {
-                    let args_start = self.stack.len().saturating_sub(argc);
-                    let args: Vec<Value> = self.stack.drain(args_start..).collect();
-                    let mut child_vm = self.spawn_child();
-                    let target_fn_id = base_fn_id + local_fn_id;
-                    let handle = std::thread::spawn(move || {
-                        let mut out = std::io::stdout();
-                        child_vm.call_fn_id(target_fn_id, args, &mut out)
-                    });
-                    self.stack.push(Value::Task(TaskHandle::new(handle)));
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = (local_fn_id, argc);
+                        return Err(Diagnostic::error(
+                            "`spawn` requires native threads (install the Ochre CLI to run parallel tasks)",
+                            span,
+                        ));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let args_start = self.stack.len().saturating_sub(argc);
+                        let args: Vec<Value> = self.stack.drain(args_start..).collect();
+                        let mut child_vm = self.spawn_child();
+                        let target_fn_id = base_fn_id + local_fn_id;
+                        let handle = std::thread::spawn(move || {
+                            let mut out = std::io::stdout();
+                            child_vm.call_fn_id(target_fn_id, args, &mut out)
+                        });
+                        self.stack.push(Value::Task(TaskHandle::new(handle)));
+                    }
                 }
                 Op::Call(argc) => {
                     let args_start = self.stack.len().saturating_sub(argc);
@@ -769,7 +780,17 @@ impl Vm {
     }
 
     fn run_http_serve(&self, args: Vec<Value>, span: Span) -> Result<Value, Diagnostic> {
-        let port = match args.first() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = args;
+            return Err(Diagnostic::error(
+                "`http_serve` requires a native socket (install the Ochre CLI to run HTTP servers)",
+                span,
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let port = match args.first() {
             Some(Value::Int(p)) if *p > 0 && *p <= 65535 => *p as u16,
             _ => {
                 return Err(Diagnostic::error(
@@ -808,6 +829,7 @@ impl Vm {
         }
 
         Ok(Value::Result(Ok(Box::new(Value::Void))))
+        }
     }
 
     fn call_callable(

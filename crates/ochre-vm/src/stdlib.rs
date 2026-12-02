@@ -68,11 +68,18 @@ pub fn call_native(
             None => Err("`assert` expects 1 argument".into()),
         },
         "clock" => {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            Ok(Value::Float(secs))
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                Ok(Value::Float(secs))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Ok(Value::Float(0.0))
+            }
         }
         "push" => {
             if args.len() != 2 {
@@ -135,9 +142,12 @@ pub fn call_native(
         },
         "sleep" => match args.first() {
             Some(Value::Int(ms)) => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if *ms > 0 {
                     std::thread::sleep(Duration::from_millis(*ms as u64));
                 }
+                #[cfg(target_arch = "wasm32")]
+                let _ = ms;
                 Ok(Value::Void)
             }
             _ => Err("`sleep` expects Int milliseconds".into()),
