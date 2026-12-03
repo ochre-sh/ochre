@@ -1,0 +1,16 @@
+id = "ochre"
+name = "Ochre"
+version = "0.1.0"
+schema_version = 1
+authors = ["Ochre Contributors <https://github.com/ochre-sh>"]
+description = "Syntax highlighting and ochre lsp support for the Ochre (.och) programming language"
+repository = "https://github.com/ochre-sh/ochre"
+
+[grammars.ochre]
+repository = "https://github.com/ochre-sh/ochre"
+commit = "ad3fd16e61ed7c592a08f8ea5466f37e6d313a58"
+path = "editors/tree-sitter-ochre"
+
+[language_servers.ochre-lsp]
+name = "Ochre LSP"
+languages = ["Ochre"]
