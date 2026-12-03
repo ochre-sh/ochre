@@ -1,0 +1,41 @@
+{
+  "$schema": "https://zed.dev/schema/icon_themes/v0.3.0.json",
+  "name": "Ochre Icons",
+  "author": "Ochre Contributors",
+  "themes": [
+    {
+      "name": "Ochre Icons Dark",
+      "appearance": "dark",
+      "directory_icons": {},
+      "chevron_icons": {},
+      "file_stems": {
+        "ochre.toml": "ochre"
+      },
+      "file_suffixes": {
+        "och": "ochre"
+      },
+      "file_icons": {
+        "ochre": {
+          "path": "./icons/ochre.svg"
+        }
+      }
+    },
+    {
+      "name": "Ochre Icons Light",
+      "appearance": "light",
+      "directory_icons": {},
+      "chevron_icons": {},
+      "file_stems": {
+        "ochre.toml": "ochre"
+      },
+      "file_suffixes": {
+        "och": "ochre"
+      },
+      "file_icons": {
+        "ochre": {
+          "path": "./icons/ochre.svg"
+        }
+      }
+    }
+  ]
+}

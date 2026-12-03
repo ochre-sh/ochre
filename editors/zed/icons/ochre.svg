@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="ochre-outer" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="48%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#b45309" />
+    </linearGradient>
+    <linearGradient id="ochre-core" x1="8" y1="7" x2="16" y2="17" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef3c7" />
+      <stop offset="100%" stop-color="#d97706" />
+    </linearGradient>
+  </defs>
+  <!-- Forged octagonal/diamond ochre emblem -->
+  <path
+    d="M12 2L20.5 7V17L12 22L3.5 17V7L12 2Z"
+    stroke="url(#ochre-outer)"
+    stroke-width="2.1"
+    stroke-linejoin="round"
+    fill="rgba(245, 158, 11, 0.14)"
+  />
+  <!-- Molten inner ingot core -->
+  <path
+    d="M12 7.2L16.2 12L12 16.8L7.8 12L12 7.2Z"
+    fill="url(#ochre-core)"
+  />
+</svg>

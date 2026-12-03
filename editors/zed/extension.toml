@@ -3,8 +3,9 @@ name = "Ochre"
 version = "0.1.0"
 schema_version = 1
 authors = ["Ochre Contributors <https://github.com/ochre-sh>"]
-description = "Syntax highlighting and ochre lsp support for the Ochre (.och) programming language"
+description = "Syntax highlighting, file icons, and ochre lsp support for the Ochre (.och) programming language"
 repository = "https://github.com/ochre-sh/ochre"
+icon_themes = ["icon_themes/ochre-icons.json"]
 
 [grammars.ochre]
 repository = "https://github.com/ochre-sh/ochre"

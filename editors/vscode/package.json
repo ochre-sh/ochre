@@ -21,6 +21,10 @@
         "extensions": [
           ".och"
         ],
+        "icon": {
+          "light": "./icons/ochre.svg",
+          "dark": "./icons/ochre.svg"
+        },
         "configuration": "./language-configuration.json"
       }
     ],
