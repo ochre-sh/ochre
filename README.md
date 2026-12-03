@@ -107,6 +107,7 @@ ochre check examples/structs_and_match.och # Type-check without executing
 ochre init my-app                        # Scaffold `ochre.toml` + `src/main.och`
 ochre repl                               # Start interactive REPL
 ochre lsp                                # Start Language Server over stdio
+ochre upgrade                            # Upgrade to the latest release
 ```
 
 ---
