@@ -1,6 +1,6 @@
 # Ochre
 
-> **Status: `v0.1.0-alpha` (Developer Preview)** — Fast, safe, ergonomic general-purpose scripting & backend language written in Rust.
+> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha` (Developer Preview)
 
 **Ochre** (`.och`) combines the clean ergonomics of TypeScript and Go with Rust-grade safety, colorless concurrency, and pure-Rust Cranelift native compilation — all inside a single binary.
 
