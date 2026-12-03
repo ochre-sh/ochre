@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "ochre",
+      "camelcase": "Ochre",
+      "scope": "source.ochre",
+      "file-types": ["och"],
+      "injection-regex": "^ochre$"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for Ochre (.och)"
+  }
+}

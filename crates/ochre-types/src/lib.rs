@@ -222,6 +222,10 @@ impl TypeChecker {
             "env".into(),
             (vec![Type::Str], Type::Option(Box::new(Type::Str))),
         );
+        self.functions
+            .insert("input".into(), (vec![Type::Str], Type::Str));
+        self.functions
+            .insert("args".into(), (vec![], Type::List(Box::new(Type::Str))));
         // Phase 3: Higher-order collection functions
         self.functions.insert(
             "map".into(),

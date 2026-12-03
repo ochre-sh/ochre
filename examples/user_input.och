@@ -1,0 +1,10 @@
+// user_input.och — Interactive CLI input and computation
+
+fn main() {
+    let name = input("What is your name? ")
+    let raw_age = input("How old are you? ")
+    let age = int(raw_age)
+
+    println("Hello, {name}!")
+    println("In 10 years you will be {age + 10} years old.")
+}

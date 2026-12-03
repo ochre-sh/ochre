@@ -211,6 +211,33 @@ pub fn call_native(
             },
             _ => Err("`env` expects a Str key".into()),
         },
+        "input" => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = args;
+                return Err("`input` requires a terminal (use the native Ochre CLI)".into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(prompt) = args.first() {
+                    write!(stdout, "{prompt}").map_err(|e| e.to_string())?;
+                    stdout.flush().map_err(|e| e.to_string())?;
+                }
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|e| e.to_string())?;
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                Ok(Value::Str(Arc::new(trimmed)))
+            }
+        }
+        "args" => {
+            let cli_args: Vec<Value> = std::env::args()
+                .skip(2)
+                .map(|a| Value::Str(Arc::new(a)))
+                .collect();
+            Ok(Value::List(Arc::new(cli_args)))
+        }
         _ => Err(format!("unknown native function `{name}`")),
     }
 }
@@ -298,6 +325,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "contains",
     "keys",
     "env",
+    "input",
+    "args",
     "map",
     "filter",
     "reduce",

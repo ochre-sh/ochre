@@ -1,0 +1,7 @@
+{
+  "name": "tree-sitter-ochre",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Ochre programming language",
+  "license": "MIT",
+  "main": "bindings/node"
+}
