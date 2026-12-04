@@ -18,10 +18,15 @@ pub struct Vm {
     pub globals: HashMap<String, Value>,
     functions: Vec<CompiledFn>,
     stack: Vec<Value>,
+    script_args: Vec<String>,
 }
 
 impl Vm {
     pub fn new() -> Self {
+        Self::with_args(Vec::new())
+    }
+
+    pub fn with_args(script_args: Vec<String>) -> Self {
         let mut globals = HashMap::new();
         for &name in BUILTIN_NAMES {
             globals.insert(name.to_string(), Value::NativeFn(name.to_string()));
@@ -30,6 +35,7 @@ impl Vm {
             globals,
             functions: Vec::new(),
             stack: Vec::with_capacity(256),
+            script_args,
         }
     }
 
@@ -38,6 +44,7 @@ impl Vm {
             globals: self.globals.clone(),
             functions: self.functions.clone(),
             stack: Vec::with_capacity(64),
+            script_args: self.script_args.clone(),
         }
     }
 
@@ -738,6 +745,20 @@ impl Vm {
                                 locals,
                             });
                         }
+                        Value::NativeFn(ref name) if name == "args" => {
+                            if !args.is_empty() {
+                                return Err(Diagnostic::error(
+                                    format!("`args` expects 0 arguments, got {}", args.len()),
+                                    span,
+                                ));
+                            }
+                            let list = self
+                                .script_args
+                                .iter()
+                                .map(|s| Value::Str(Arc::new(s.clone())))
+                                .collect();
+                            self.stack.push(Value::List(Arc::new(list)));
+                        }
                         Value::NativeFn(ref name) if name == "http_serve" => {
                             let res = self.run_http_serve(args, span)?;
                             self.stack.push(res);
@@ -791,44 +812,68 @@ impl Vm {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let port = match args.first() {
-            Some(Value::Int(p)) if *p > 0 && *p <= 65535 => *p as u16,
-            _ => {
-                return Err(Diagnostic::error(
-                    "`http_serve` expects a valid port Int (1..65535)",
-                    span,
-                ))
-            }
-        };
-        let handler_id = match args.get(1) {
-            Some(Value::Fn(id)) => *id,
-            _ => {
-                return Err(Diagnostic::error(
-                    "`http_serve` expects a handler function as its second argument",
-                    span,
-                ))
-            }
-        };
-
-        let listener = match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(l) => l,
-            Err(e) => {
-                return Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
-                    e.to_string(),
-                ))))))
-            }
-        };
-
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else {
-                continue;
+                Some(Value::Int(p)) if *p > 0 && *p <= 65535 => *p as u16,
+                _ => {
+                    return Err(Diagnostic::error(
+                        "`http_serve` expects a valid port Int (1..65535)",
+                        span,
+                    ))
+                }
             };
-            let mut child_vm = self.spawn_child();
-            std::thread::spawn(move || {
-                handle_http_connection(stream, &mut child_vm, handler_id);
-            });
-        }
+            let handler = match args.get(1) {
+                Some(h @ Value::Fn(id)) => {
+                    let arity = self.functions[*id].arity;
+                    if arity != 1 {
+                        return Err(Diagnostic::error(
+                            format!(
+                                "`http_serve` handler must accept 1 argument (request), found {arity}"
+                            ),
+                            span,
+                        ));
+                    }
+                    h.clone()
+                }
+                Some(h @ Value::Closure { fn_id, captures }) => {
+                    let arity = self.functions[*fn_id].arity.saturating_sub(captures.len());
+                    if arity != 1 {
+                        return Err(Diagnostic::error(
+                            format!(
+                                "`http_serve` handler must accept 1 argument (request), found {arity}"
+                            ),
+                            span,
+                        ));
+                    }
+                    h.clone()
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "`http_serve` expects a handler function as its second argument",
+                        span,
+                    ))
+                }
+            };
 
-        Ok(Value::Result(Ok(Box::new(Value::Void))))
+            let listener = match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => l,
+                Err(e) => {
+                    return Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                        e.to_string(),
+                    ))))))
+                }
+            };
+
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    continue;
+                };
+                let mut child_vm = self.spawn_child();
+                let handler_clone = handler.clone();
+                std::thread::spawn(move || {
+                    handle_http_connection(stream, &mut child_vm, handler_clone);
+                });
+            }
+
+            Ok(Value::Result(Ok(Box::new(Value::Void))))
         }
     }
 
@@ -976,7 +1021,125 @@ impl Vm {
     }
 }
 
-fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler_id: usize) {
+/// Return the standard HTTP/1.1 reason phrase for a final response status code.
+/// Unknown codes return an empty string (valid per RFC 9112) rather than a misleading "OK".
+pub fn http_reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Parse and validate an HTTP final response status code from an Ochre response map.
+/// Accepts `Int` or numeric `Str` in the final-response range `200..=599`.
+/// Informational (`1xx`) and out-of-range/non-numeric values are rejected.
+fn parse_http_status(val: Option<&Value>) -> Result<u16, String> {
+    let Some(v) = val else {
+        return Ok(200);
+    };
+    let code = match v {
+        Value::Int(n) => *n,
+        Value::Str(s) => s
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("invalid HTTP status string `{s}`"))?,
+        other => {
+            return Err(format!(
+                "invalid HTTP status type `{}` (expected Int or numeric Str)",
+                other.type_name()
+            ))
+        }
+    };
+    if !(200..=599).contains(&code) {
+        return Err(format!(
+            "HTTP response status `{code}` is outside the supported final-response range 200..=599"
+        ));
+    }
+    Ok(code as u16)
+}
+
+/// Build an HTTP/1.1 wire response from a handler result.
+/// Never leaks internal runtime errors to HTTP clients; enforces body-less `204`/`304`.
+pub fn format_http_response(result: Result<Value, Diagnostic>) -> String {
+    let (status, content_type, resp_body) = match result {
+        Ok(Value::Map(m)) => match parse_http_status(m.get("status")) {
+            Ok(st) => {
+                let ct = match m.get("content_type") {
+                    Some(Value::Str(s)) => (**s).clone(),
+                    _ => "text/plain; charset=utf-8".to_string(),
+                };
+                let b = match m.get("body") {
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                (st, ct, b)
+            }
+            Err(err) => {
+                eprintln!("[ochre http] {err}");
+                (
+                    500,
+                    "text/plain; charset=utf-8".to_string(),
+                    "Internal Server Error".to_string(),
+                )
+            }
+        },
+        Ok(val) => (200, "text/plain; charset=utf-8".to_string(), val.to_string()),
+        Err(diag) => {
+            eprintln!("[ochre http] handler error: {}", diag.message);
+            (
+                500,
+                "text/plain; charset=utf-8".to_string(),
+                "Internal Server Error".to_string(),
+            )
+        }
+    };
+
+    let reason = http_reason_phrase(status);
+    let status_line = if reason.is_empty() {
+        format!("HTTP/1.1 {status}")
+    } else {
+        format!("HTTP/1.1 {status} {reason}")
+    };
+
+    // RFC 9110: 204 No Content and 304 Not Modified MUST NOT contain a message body.
+    if status == 204 || status == 304 {
+        return format!("{status_line}\r\nConnection: close\r\n\r\n");
+    }
+
+    format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    )
+}
+
+fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler: Value) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -1021,44 +1184,13 @@ fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler_id: usize)
     req_map.insert("body".into(), Value::Str(Arc::new(body)));
 
     let mut out = std::io::stdout();
-    let (status, content_type, resp_body) =
-        match vm.call_fn_id(handler_id, vec![Value::Map(Arc::new(req_map))], &mut out) {
-            Ok(Value::Map(m)) => {
-                let st = match m.get("status") {
-                    Some(Value::Int(code)) => *code,
-                    _ => 200,
-                };
-                let ct = match m.get("content_type") {
-                    Some(Value::Str(s)) => (**s).clone(),
-                    _ => "text/plain; charset=utf-8".to_string(),
-                };
-                let b = match m.get("body") {
-                    Some(v) => v.to_string(),
-                    None => String::new(),
-                };
-                (st, ct, b)
-            }
-            Ok(val) => (200, "text/plain; charset=utf-8".to_string(), val.to_string()),
-            Err(diag) => (
-                500,
-                "text/plain; charset=utf-8".to_string(),
-                format!("Internal Server Error: {}", diag.message),
-            ),
-        };
-
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        _ => "OK",
-    };
-
-    let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-        resp_body.len()
+    let res = vm.call_callable(
+        &handler,
+        vec![Value::Map(Arc::new(req_map))],
+        Span::default(),
+        &mut out,
     );
+    let response = format_http_response(res);
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }

@@ -157,6 +157,7 @@ pub enum ExprKind {
     Float(f64),
     Bool(bool),
     Str(String),
+    RawStr(String),
     InterpolatedStr(Vec<InterpPart>),
     Ident(String),
     List(Vec<Expr>),

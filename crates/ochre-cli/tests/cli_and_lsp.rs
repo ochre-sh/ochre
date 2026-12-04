@@ -1,0 +1,212 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn ochre_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ochre")
+}
+
+fn write_temp_script(name: &str, content: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("ochre_cli_test_{name}_{}.och", std::process::id()));
+    std::fs::write(&path, content).expect("failed to write temp script");
+    path
+}
+
+#[test]
+fn cli_reports_alpha4_version() {
+    let out = Command::new(ochre_bin())
+        .arg("--version")
+        .output()
+        .expect("failed to run ochre --version");
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.trim(), "ochre 0.1.0-alpha.4");
+}
+
+#[test]
+fn cli_forwards_script_args_for_run_and_shorthand() {
+    let script = write_temp_script(
+        "args",
+        r#"
+fn main() {
+    let a = args()
+    println("{len(a)}|{a[0]}|{a[1]}|{a[2]}")
+}
+"#,
+    );
+
+    // 1. `ochre run <file> -- alpha beta --flag`
+    let out1 = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&script)
+        .arg("--")
+        .args(["alpha", "beta", "--flag"])
+        .output()
+        .expect("failed to execute ochre run");
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(String::from_utf8(out1.stdout).unwrap().trim(), "3|alpha|beta|--flag");
+
+    // 2. `ochre <file> alpha beta --flag`
+    let out2 = Command::new(ochre_bin())
+        .arg(&script)
+        .args(["alpha", "beta", "--flag"])
+        .output()
+        .expect("failed to execute ochre shorthand");
+    assert!(
+        out2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8(out2.stdout).unwrap().trim(), "3|alpha|beta|--flag");
+
+    let _ = std::fs::remove_file(&script);
+}
+
+#[test]
+fn cli_fmt_preserves_raw_strings_comments_and_semantics() {
+    let src = r#"// header comment
+fn main() {
+    // raw JSON literal
+    let payload = '{"a": 1}' // inline comment
+    let parsed = json_parse(payload) ?? #{}
+    println(parsed["a"] ?? 0)
+}
+"#;
+    let script = write_temp_script("fmt", src);
+
+    let fmt1 = Command::new(ochre_bin())
+        .args(["fmt"])
+        .arg(&script)
+        .output()
+        .expect("failed to run ochre fmt");
+    assert!(fmt1.status.success());
+    let formatted = String::from_utf8(fmt1.stdout).unwrap();
+    assert!(formatted.contains("// header comment"));
+    assert!(formatted.contains("// raw JSON literal"));
+    assert!(formatted.contains("// inline comment"));
+    assert!(formatted.contains(r#"'{"a": 1}'"#));
+
+    // Write formatted back and verify it runs identically and passes `ochre fmt --check`
+    std::fs::write(&script, &formatted).unwrap();
+
+    let check = Command::new(ochre_bin())
+        .args(["fmt", "--check"])
+        .arg(&script)
+        .output()
+        .expect("failed to run ochre fmt --check");
+    assert!(
+        check.status.success(),
+        "formatted output is not idempotent: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let run = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&script)
+        .output()
+        .expect("failed to run formatted script");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), "1");
+
+    let _ = std::fs::remove_file(&script);
+}
+
+fn send_lsp_msg(stdin: &mut impl Write, json: &str) {
+    write!(stdin, "Content-Length: {}\r\n\r\n{}", json.len(), json).unwrap();
+    stdin.flush().unwrap();
+}
+
+fn read_lsp_msg(reader: &mut BufReader<impl Read>) -> String {
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("failed reading LSP header");
+        assert!(n > 0, "unexpected EOF while reading LSP header");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            content_length = rest.trim().parse().expect("invalid Content-Length");
+        }
+    }
+    let mut buf = vec![0u8; content_length];
+    reader.read_exact(&mut buf).expect("failed reading LSP body");
+    String::from_utf8(buf).unwrap()
+}
+
+#[test]
+fn lsp_subprocess_clean_shutdown_over_stdio() {
+    let mut child = Command::new(ochre_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn ochre lsp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    // 1. initialize
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    let init_resp = read_lsp_msg(&mut reader);
+    assert!(init_resp.contains(r#""id":1"#), "unexpected init response: {init_resp}");
+
+    // 2. initialized
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
+
+    // 3. didOpen with a real type error to verify live diagnostics
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///test.och","languageId":"ochre","version":1,"text":"fn main() { let xs = [1, 2]\n let ys = push(xs, \"bad\") }"}}}"#,
+    );
+    let diag_notif = read_lsp_msg(&mut reader);
+    assert!(
+        diag_notif.contains("publishDiagnostics") && diag_notif.contains("cannot push"),
+        "expected type diagnostic from LSP, got: {diag_notif}"
+    );
+
+    // 4. shutdown
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    );
+    let shutdown_resp = read_lsp_msg(&mut reader);
+    assert!(
+        shutdown_resp.contains(r#""id":2"#),
+        "unexpected shutdown response: {shutdown_resp}"
+    );
+
+    // 5. exit
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    );
+    drop(stdin);
+
+    // 6. Assert clean exit code 0 within 3 seconds (previously hung forever!)
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait failed") {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("ochre lsp hung on shutdown/exit!");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "ochre lsp exited with non-zero status: {status}");
+}

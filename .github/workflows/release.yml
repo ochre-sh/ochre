@@ -44,11 +44,32 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path target/${{ matrix.target }}/release/ochre.exe -DestinationPath ochre-${{ matrix.target }}.zip
-      - name: Upload release asset
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ochre-${{ matrix.target }}
+          path: ochre-${{ matrix.target }}.${{ matrix.archive }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum ochre-*.tar.gz ochre-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ochre-${{ matrix.target }}.tar.gz
-            ochre-${{ matrix.target }}.zip
-          fail_on_unmatched_files: false
+            dist/ochre-*.tar.gz
+            dist/ochre-*.zip
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
           generate_release_notes: true

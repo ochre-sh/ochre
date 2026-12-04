@@ -1,4 +1,7 @@
 /target
+editors/zed/target/
+editors/zed/extension.wasm
+editors/zed/grammars/
 **/*.rs.bk
 *.pdb
 .DS_Store

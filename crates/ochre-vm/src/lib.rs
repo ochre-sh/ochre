@@ -158,4 +158,154 @@ mod tests {
         "#;
         assert_eq!(run_and_capture(src).trim(), "20,120");
     }
+
+    #[test]
+    fn nested_index_and_field_mutation_preserves_cow_isolation() {
+        let src = r#"
+            struct Cell { val: Int }
+            fn main() {
+                var rows = [[1, 2], [3, 4]]
+                let snap = rows
+                rows[0][1] = 7
+                rows[1][0] += 10
+                var cells = [Cell { val: 1 }, Cell { val: 2 }]
+                let csnap = cells
+                cells[0].val = 42
+                cells[1].val += 8
+                println("{rows[0][1]},{snap[0][1]},{rows[1][0]},{snap[1][0]},{cells[0].val},{csnap[0].val},{cells[1].val},{csnap[1].val}")
+            }
+        "#;
+        assert_eq!(run_and_capture(src).trim(), "7,2,13,3,42,1,10,2");
+    }
+
+    #[test]
+    fn nested_assignment_evaluates_index_expressions_exactly_once() {
+        let src = r#"
+            fn idx_row() -> Int {
+                println("R")
+                return 0
+            }
+            fn idx_col() -> Int {
+                println("C")
+                return 1
+            }
+            fn main() {
+                var rows = [[10, 20]]
+                rows[idx_row()][idx_col()] += 5
+                println(rows[0][1])
+            }
+        "#;
+        assert_eq!(run_and_capture(src).trim(), "R\nC\n25");
+    }
+
+    #[test]
+    fn vm_forwards_script_args() {
+        let src = r#"
+            fn main() {
+                let a = args()
+                println("{len(a)}:{a[0]}:{a[1]}")
+            }
+        "#;
+        let (prog, diags) = parse(src);
+        assert!(diags.is_empty());
+        let compiled = compile(&prog);
+        let mut vm = Vm::with_args(vec!["alpha".into(), "beta".into()]);
+        let mut out = Vec::new();
+        vm.run(compiled, &mut out).expect("runtime error");
+        assert_eq!(String::from_utf8(out).unwrap().trim(), "2:alpha:beta");
+    }
+
+    #[test]
+    fn http_serve_rejects_wrong_arity_before_binding() {
+        let src = r#"
+            fn bad_handler() -> Map<Str, Str> {
+                return #{ "status": "200", "body": "ok" }
+            }
+            fn main() {
+                let _ = http_serve(0, bad_handler)
+            }
+        "#;
+        let (prog, diags) = parse(src);
+        assert!(diags.is_empty());
+        let compiled = compile(&prog);
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let err = vm
+            .run(compiled, &mut out)
+            .expect_err("expected runtime error for invalid port/handler");
+        assert!(!err.message.is_empty());
+
+        let src2 = r#"
+            fn bad_handler() -> Map<Str, Str> {
+                return #{ "status": "200", "body": "ok" }
+            }
+            fn main() {
+                let _ = http_serve(18099, bad_handler)
+            }
+        "#;
+        let (prog2, _) = parse(src2);
+        let mut vm2 = Vm::new();
+        let err2 = vm2
+            .run(compile(&prog2), &mut out)
+            .expect_err("expected immediate error for 0-arg handler");
+        assert!(
+            err2.message.contains("must accept 1 argument"),
+            "unexpected error: {}",
+            err2.message
+        );
+    }
+
+    #[test]
+    fn http_response_status_reason_phrases_and_bodyless_rules() {
+        use crate::vm::format_http_response;
+        use ochre_diagnostics::{Diagnostic, Span};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        // 1. Numeric string status 405 -> Method Not Allowed
+        let mut m405 = BTreeMap::new();
+        m405.insert("status".into(), Value::Str(Arc::new("405".into())));
+        m405.insert("body".into(), Value::Str(Arc::new("nope".into())));
+        let r405 = format_http_response(Ok(Value::Map(Arc::new(m405))));
+        assert!(r405.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{r405}");
+        assert!(r405.ends_with("\r\n\r\nnope"));
+
+        // 2. Integer status 204 -> No Content, NO body and NO Content-Length
+        let mut m204 = BTreeMap::new();
+        m204.insert("status".into(), Value::Int(204));
+        m204.insert("body".into(), Value::Str(Arc::new("ignored".into())));
+        let r204 = format_http_response(Ok(Value::Map(Arc::new(m204))));
+        assert_eq!(r204, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+
+        // 3. 304 Not Modified -> NO body and NO Content-Length
+        let mut m304 = BTreeMap::new();
+        m304.insert("status".into(), Value::Str(Arc::new("304".into())));
+        m304.insert("body".into(), Value::Str(Arc::new("ignored".into())));
+        let r304 = format_http_response(Ok(Value::Map(Arc::new(m304))));
+        assert_eq!(r304, "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n");
+
+        // 4. Informational 100 rejected -> 500 Internal Server Error
+        let mut m100 = BTreeMap::new();
+        m100.insert("status".into(), Value::Int(100));
+        let r100 = format_http_response(Ok(Value::Map(Arc::new(m100))));
+        assert!(r100.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{r100}");
+
+        // 5. Non-numeric string status rejected -> 500 Internal Server Error
+        let mut mbad = BTreeMap::new();
+        mbad.insert("status".into(), Value::Str(Arc::new("not-a-code".into())));
+        let rbad = format_http_response(Ok(Value::Map(Arc::new(mbad))));
+        assert!(rbad.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{rbad}");
+
+        // 6. Handler runtime error -> 500 without leaking internal error message
+        let rerr = format_http_response(Err(Diagnostic::error("secret internal detail", Span::default())));
+        assert!(rerr.starts_with("HTTP/1.1 500 Internal Server Error\r\n"), "{rerr}");
+        assert!(!rerr.contains("secret internal detail"), "leaked internal detail: {rerr}");
+
+        // 7. Unknown valid status 418 -> does NOT emit misleading "OK"
+        let mut m418 = BTreeMap::new();
+        m418.insert("status".into(), Value::Int(418));
+        m418.insert("body".into(), Value::Str(Arc::new("tea".into())));
+        let r418 = format_http_response(Ok(Value::Map(Arc::new(m418))));
+        assert!(r418.starts_with("HTTP/1.1 418\r\n"), "{r418}");
+    }
 }

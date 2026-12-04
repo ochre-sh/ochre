@@ -295,7 +295,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Some(self.builder.ins().iconst(types::I8, i64::from(*b))),
                 NativeTy::Bool,
             )),
-            ExprKind::Str(s) => {
+            ExprKind::Str(s) | ExprKind::RawStr(s) => {
                 let ptr = self.emit_string_const(s, expr.span)?;
                 Ok((Some(ptr), NativeTy::Str))
             }
@@ -323,6 +323,54 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let (lv, lt) = self.lower_expr(left)?;
+                    if lt != NativeTy::Bool {
+                        return Err(Diagnostic::error(
+                            "logical operator expects `Bool`",
+                            left.span,
+                        ));
+                    }
+                    let l = lv.ok_or_else(|| Diagnostic::error("binary op on Void", left.span))?;
+                    let rhs_blk = self.builder.create_block();
+                    let merge_blk = self.builder.create_block();
+                    self.builder.append_block_param(merge_blk, types::I8);
+
+                    if *op == BinaryOp::And {
+                        let false_val = self.builder.ins().iconst(types::I8, 0);
+                        self.builder
+                            .ins()
+                            .brif(l, rhs_blk, &[], merge_blk, &[false_val]);
+                    } else {
+                        let true_val = self.builder.ins().iconst(types::I8, 1);
+                        self.builder
+                            .ins()
+                            .brif(l, merge_blk, &[true_val], rhs_blk, &[]);
+                    }
+
+                    self.builder.switch_to_block(rhs_blk);
+                    self.builder.seal_block(rhs_blk);
+                    self.terminated = false;
+                    let (rv, rt) = self.lower_expr(right)?;
+                    if rt != NativeTy::Bool {
+                        return Err(Diagnostic::error(
+                            "logical operator expects `Bool`",
+                            right.span,
+                        ));
+                    }
+                    if !self.terminated {
+                        let r = rv
+                            .ok_or_else(|| Diagnostic::error("binary op on Void", right.span))?;
+                        self.builder.ins().jump(merge_blk, &[r]);
+                    }
+
+                    self.builder.switch_to_block(merge_blk);
+                    self.builder.seal_block(merge_blk);
+                    self.terminated = false;
+                    let res = self.builder.block_params(merge_blk)[0];
+                    return Ok((Some(res), NativeTy::Bool));
+                }
+
                 let (lv, lt) = self.lower_expr(left)?;
                 let (rv, _rt) = self.lower_expr(right)?;
                 let l = lv.ok_or_else(|| Diagnostic::error("binary op on Void", left.span))?;
@@ -778,12 +826,16 @@ int main(void) {
 
 /// Compile an Ochre `Program` and link it into a standalone native executable using `cc`.
 pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec<Diagnostic>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let obj_bytes = compile_to_object(program)?;
 
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
-    let obj_path = tmp_dir.join(format!("ochre_build_{pid}.o"));
-    let rt_path = tmp_dir.join(format!("ochre_rt_{pid}.c"));
+    let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let obj_path = tmp_dir.join(format!("ochre_build_{pid}_{seq}.o"));
+    let rt_path = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.c"));
 
     std::fs::write(&obj_path, &obj_bytes)
         .map_err(|e| vec![Diagnostic::error(format!("failed to write object file: {e}"), Span::default())])?;
@@ -835,5 +887,86 @@ mod tests {
         assert!(diags.is_empty());
         let obj = compile_to_object(&prog).expect("Cranelift compilation failed");
         assert!(obj.len() > 64, "expected non-empty native ELF/Mach-O object");
+    }
+
+    fn assert_vm_matches_aot(name: &str, src: &str, expected_stdout: &str) {
+        let (prog, pdiags) = parse(src);
+        assert!(pdiags.is_empty(), "parse errors: {pdiags:?}");
+        let tdiags = ochre_types::check(&prog);
+        assert!(tdiags.is_empty(), "type errors: {tdiags:?}");
+
+        // 1. Run on VM
+        let compiled = ochre_vm::compile(&prog);
+        let mut vm = ochre_vm::Vm::new();
+        let mut vm_out = Vec::new();
+        vm.run(compiled, &mut vm_out).expect("VM runtime error");
+        let vm_stdout = String::from_utf8(vm_out).unwrap();
+
+        // 2. Build & run Native AOT executable
+        let bin_path = std::env::temp_dir().join(format!(
+            "ochre_diff_{name}_{}",
+            std::process::id()
+        ));
+        build_executable(&prog, &bin_path).expect("AOT build failed");
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("failed to execute native binary");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(
+            output.status.success(),
+            "native binary exited with {:?}",
+            output.status
+        );
+        let aot_stdout = String::from_utf8(output.stdout).unwrap();
+
+        assert_eq!(vm_stdout, expected_stdout, "VM output mismatch for `{name}`");
+        assert_eq!(
+            aot_stdout, vm_stdout,
+            "VM vs AOT semantic divergence for `{name}`"
+        );
+    }
+
+    #[test]
+    fn differential_short_circuit_and_or() {
+        let src = r#"
+            fn boom(tag: Int) -> Bool {
+                println(tag)
+                return true
+            }
+            fn main() {
+                let a = false && boom(101)
+                let b = true || boom(202)
+                let c = true && boom(303)
+                let d = false || boom(404)
+                println(a)
+                println(b)
+                println(c)
+                println(d)
+            }
+        "#;
+        assert_vm_matches_aot(
+            "short_circuit",
+            src,
+            "303\n404\nfalse\ntrue\ntrue\ntrue\n",
+        );
+    }
+
+    #[test]
+    fn differential_fib_loops_and_raw_strings() {
+        let src = r#"
+            fn fib(n: Int) -> Int {
+                if n <= 1 { return n }
+                return fib(n - 1) + fib(n - 2)
+            }
+            fn main() {
+                var sum = 0
+                for i in 0..8 {
+                    sum += fib(i)
+                }
+                println(sum)
+                println('{"ok": true}')
+            }
+        "#;
+        assert_vm_matches_aot("fib_raw", src, "33\n{\"ok\": true}\n");
     }
 }

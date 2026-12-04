@@ -12,3 +12,6 @@ target-lexicon.workspace = true
 ochre-diagnostics.workspace = true
 ochre-syntax.workspace = true
 ochre-types.workspace = true
+
+[dev-dependencies]
+ochre-vm.workspace = true

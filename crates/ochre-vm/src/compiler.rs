@@ -5,6 +5,11 @@ use ochre_syntax::ast::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+enum LValueStep<'b> {
+    Field(String, Span),
+    Index(&'b Expr, Span),
+}
+
 struct LoopCtx {
     continue_jumps: Vec<usize>,
     break_jumps: Vec<usize>,
@@ -116,44 +121,26 @@ impl<'a> FnCompiler<'a> {
                     field,
                     span,
                 } => {
-                    self.compile_expr(object);
-                    if *op != AssignOp::Assign {
-                        self.chunk.emit(Op::Dup, *span);
-                        self.chunk.emit(Op::GetField(field.clone()), *span);
-                        self.compile_expr(value);
-                        self.emit_compound_op(*op, stmt.span);
-                    } else {
-                        self.compile_expr(value);
-                    }
-                    self.chunk.emit(Op::SetField(field.clone()), stmt.span);
-                    if let ExprKind::Ident(name) = &object.kind {
-                        self.emit_store_var(name, object.span);
-                    } else {
-                        self.chunk.emit(Op::Pop, stmt.span);
-                    }
+                    self.compile_nested_assign(
+                        object,
+                        LValueStep::Field(field.clone(), *span),
+                        *op,
+                        value,
+                        stmt.span,
+                    );
                 }
                 AssignTarget::Index {
                     object,
                     index,
                     span,
                 } => {
-                    self.compile_expr(object);
-                    self.compile_expr(index);
-                    if *op != AssignOp::Assign {
-                        self.compile_expr(object);
-                        self.compile_expr(index);
-                        self.chunk.emit(Op::GetIndex, *span);
-                        self.compile_expr(value);
-                        self.emit_compound_op(*op, stmt.span);
-                    } else {
-                        self.compile_expr(value);
-                    }
-                    self.chunk.emit(Op::SetIndex, stmt.span);
-                    if let ExprKind::Ident(name) = &object.kind {
-                        self.emit_store_var(name, object.span);
-                    } else {
-                        self.chunk.emit(Op::Pop, stmt.span);
-                    }
+                    self.compile_nested_assign(
+                        object,
+                        LValueStep::Index(index, *span),
+                        *op,
+                        value,
+                        stmt.span,
+                    );
                 }
             },
             StmtKind::Return(expr) => {
@@ -286,6 +273,132 @@ impl<'a> FnCompiler<'a> {
         };
     }
 
+    /// Flatten and compile a nested field/index assignment (`a[i].b[j] = val` or `+= val`)
+    /// so that every object and index expression is evaluated **exact once**, and Copy-on-Write
+    /// updates are written back up the entire chain to the root binding.
+    fn compile_nested_assign<'b>(
+        &mut self,
+        object: &'b Expr,
+        last_step: LValueStep<'b>,
+        op: AssignOp,
+        value: &Expr,
+        stmt_span: Span,
+    ) {
+        let mut steps = vec![last_step];
+        let mut cur = object;
+        loop {
+            match &cur.kind {
+                ExprKind::Field { object: inner, field } => {
+                    steps.push(LValueStep::Field(field.clone(), cur.span));
+                    cur = inner;
+                }
+                ExprKind::Index { object: inner, index } => {
+                    steps.push(LValueStep::Index(index, cur.span));
+                    cur = inner;
+                }
+                _ => break,
+            }
+        }
+        steps.reverse();
+
+        let root_ident = match &cur.kind {
+            ExprKind::Ident(name) => Some((name.clone(), cur.span)),
+            _ => None,
+        };
+
+        self.push_scope();
+        let depth = steps.len();
+        let mut container_slots = Vec::with_capacity(depth);
+        let mut index_slots: Vec<Option<usize>> = vec![None; depth];
+
+        // 1. Evaluate root once into container_slots[0].
+        if let Some((ref name, span)) = root_ident {
+            self.emit_load_var(name, span);
+        } else {
+            self.compile_expr(cur);
+        }
+        let root_slot = self.alloc_local(None);
+        self.chunk.emit(Op::SetLocal(root_slot), cur.span);
+        container_slots.push(root_slot);
+
+        // 2. Walk down the chain, evaluating each index expression EXACTLY ONCE.
+        for i in 0..depth {
+            let is_last = i + 1 == depth;
+            match &steps[i] {
+                LValueStep::Field(field, span) => {
+                    if !is_last {
+                        self.chunk.emit(Op::GetLocal(container_slots[i]), *span);
+                        self.chunk.emit(Op::GetField(field.clone()), *span);
+                        let next_slot = self.alloc_local(None);
+                        self.chunk.emit(Op::SetLocal(next_slot), *span);
+                        container_slots.push(next_slot);
+                    }
+                }
+                LValueStep::Index(idx_expr, span) => {
+                    self.compile_expr(idx_expr);
+                    let idx_slot = self.alloc_local(None);
+                    self.chunk.emit(Op::SetLocal(idx_slot), idx_expr.span);
+                    index_slots[i] = Some(idx_slot);
+                    if !is_last {
+                        self.chunk.emit(Op::GetLocal(container_slots[i]), *span);
+                        self.chunk.emit(Op::GetLocal(idx_slot), idx_expr.span);
+                        self.chunk.emit(Op::GetIndex, *span);
+                        let next_slot = self.alloc_local(None);
+                        self.chunk.emit(Op::SetLocal(next_slot), *span);
+                        container_slots.push(next_slot);
+                    }
+                }
+            }
+        }
+
+        // 3. Compute the new leaf value (reusing saved container & index for compound ops).
+        let last = depth - 1;
+        if op != AssignOp::Assign {
+            self.chunk.emit(Op::GetLocal(container_slots[last]), stmt_span);
+            match &steps[last] {
+                LValueStep::Field(field, span) => {
+                    self.chunk.emit(Op::GetField(field.clone()), *span);
+                }
+                LValueStep::Index(_, span) => {
+                    let idx_slot = index_slots[last].unwrap();
+                    self.chunk.emit(Op::GetLocal(idx_slot), *span);
+                    self.chunk.emit(Op::GetIndex, *span);
+                }
+            }
+            self.compile_expr(value);
+            self.emit_compound_op(op, stmt_span);
+        } else {
+            self.compile_expr(value);
+        }
+        let val_slot = self.alloc_local(None);
+        self.chunk.emit(Op::SetLocal(val_slot), stmt_span);
+
+        // 4. Walk back up the chain emitting CoW SetField / SetIndex without re-evaluating anything.
+        for i in (0..depth).rev() {
+            self.chunk.emit(Op::GetLocal(container_slots[i]), stmt_span);
+            match &steps[i] {
+                LValueStep::Field(field, span) => {
+                    self.chunk.emit(Op::GetLocal(val_slot), *span);
+                    self.chunk.emit(Op::SetField(field.clone()), *span);
+                }
+                LValueStep::Index(_, span) => {
+                    let idx_slot = index_slots[i].unwrap();
+                    self.chunk.emit(Op::GetLocal(idx_slot), *span);
+                    self.chunk.emit(Op::GetLocal(val_slot), *span);
+                    self.chunk.emit(Op::SetIndex, *span);
+                }
+            }
+            self.chunk.emit(Op::SetLocal(val_slot), stmt_span);
+        }
+
+        // 5. Store updated root back into the root variable.
+        if let Some((name, span)) = root_ident {
+            self.chunk.emit(Op::GetLocal(val_slot), span);
+            self.emit_store_var(&name, span);
+        }
+        self.pop_scope();
+    }
+
     fn compile_expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Int(v) => {
@@ -300,7 +413,7 @@ impl<'a> FnCompiler<'a> {
                 let c = self.chunk.add_const(Value::Bool(*b));
                 self.chunk.emit(Op::Const(c), expr.span);
             }
-            ExprKind::Str(s) => {
+            ExprKind::Str(s) | ExprKind::RawStr(s) => {
                 let c = self.chunk.add_const(Value::Str(Arc::new(s.clone())));
                 self.chunk.emit(Op::Const(c), expr.span);
             }

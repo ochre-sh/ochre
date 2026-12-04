@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-alpha.4"
 edition = "2021"
 license = "MIT"
 description = "Ochre — a fast, safe, ergonomic general-purpose programming language written in Rust"

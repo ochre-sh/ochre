@@ -10,7 +10,7 @@ use lsp_types::{
     TextDocumentSyncKind, TextEdit, Uri,
 };
 use ochre_diagnostics::Severity;
-use ochre_syntax::{format_program, parse};
+use ochre_syntax::{format_source, parse};
 use ochre_types::{analyze, SymbolTable};
 use std::collections::HashMap;
 
@@ -84,11 +84,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok((id, params)) => {
                         let uri = &params.text_document.uri;
                         let edits = docs.get(uri).and_then(|d| {
-                            let (prog, diags) = parse(&d.text);
-                            if !diags.is_empty() {
-                                return None;
-                            }
-                            let formatted = format_program(&prog);
+                            let formatted = format_source(&d.text).ok()?;
                             let end = offset_to_position(&d.text, d.text.len());
                             Some(vec![TextEdit {
                                 range: Range::new(Position::new(0, 0), end),
@@ -104,6 +100,9 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 };
             }
             Message::Notification(notif) => {
+                if notif.method == "exit" {
+                    break;
+                }
                 let notif = match cast_notif::<DidOpenTextDocument>(notif) {
                     Ok(params) => {
                         let uri = params.text_document.uri;
@@ -133,6 +132,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
+    drop(connection);
     io_threads.join()?;
     Ok(())
 }

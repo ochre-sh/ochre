@@ -56,7 +56,7 @@ impl Parser {
     fn parse_import(&mut self) -> Option<Item> {
         let start = self.expect(&TokenKind::Import)?.span;
         let tok = self.peek().clone();
-        if let TokenKind::Str(path) = tok.kind {
+        if let TokenKind::Str(path) | TokenKind::RawStr(path) = tok.kind {
             self.bump();
             Some(Item::Import {
                 path,
@@ -709,6 +709,13 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::RawStr(s) => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::RawStr(s),
+                    span: tok.span,
+                })
+            }
             TokenKind::InterpolatedStr(parts) => {
                 self.bump();
                 let mut parsed_parts = Vec::new();
@@ -1041,7 +1048,7 @@ impl Parser {
                     span: tok.span,
                 })
             }
-            TokenKind::Str(s) => {
+            TokenKind::Str(s) | TokenKind::RawStr(s) => {
                 self.bump();
                 Some(Pattern {
                     kind: PatternKind::Str(s),

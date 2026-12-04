@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use ochre_diagnostics::eprint_diagnostics;
 use ochre_syntax::ast::{Item, Program};
-use ochre_syntax::{format_program, parse};
+use ochre_syntax::{format_source, parse};
 use ochre_types::check;
 use ochre_vm::{compile, compile_for_test, Value, Vm};
 use rustyline::error::ReadlineError;
@@ -17,11 +17,16 @@ use std::time::Instant;
 #[command(
     name = "ochre",
     version,
-    about = "Ochre — a fast, safe, ergonomic general-purpose programming language"
+    about = "Ochre — a fast, safe, ergonomic general-purpose programming language",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Shorthand: run an Ochre file directly (`ochre hello.och`)
+    /// Shorthand: run an Ochre file directly (`ochre hello.och [args...]`)
     file: Option<PathBuf>,
+
+    /// Arguments forwarded to the Ochre script (`args()`)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -30,7 +35,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Compile and run an Ochre source file
-    Run { file: PathBuf },
+    Run {
+        file: PathBuf,
+        /// Arguments forwarded to the Ochre script (`args()`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Compile an Ochre file to a standalone native binary via Cranelift AOT
     Build {
         file: PathBuf,
@@ -77,7 +87,7 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match (cli.command, cli.file) {
-        (Some(Commands::Run { file }), _) => run_file(&file),
+        (Some(Commands::Run { file, args }), _) => run_file(&file, args),
         (
             Some(Commands::Build {
                 file,
@@ -94,7 +104,7 @@ fn main() -> ExitCode {
         (Some(Commands::Upgrade), _) => run_upgrade(),
         (Some(Commands::Disasm { file }), _) => disasm_file(&file),
         (Some(Commands::Repl), _) => run_repl(),
-        (None, Some(file)) => run_file(&file),
+        (None, Some(file)) => run_file(&file, cli.args),
         (None, None) => run_repl(),
     }
 }
@@ -284,12 +294,13 @@ fn fmt_file(file: &Path, write: bool, check_only: bool) -> ExitCode {
     let Ok((name, src)) = read_source(file) else {
         return ExitCode::FAILURE;
     };
-    let (program, diags) = parse(&src);
-    if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
-        return ExitCode::FAILURE;
-    }
-    let formatted = format_program(&program);
+    let formatted = match format_source(&src) {
+        Ok(f) => f,
+        Err(diags) => {
+            eprint_diagnostics(&name, &src, &diags);
+            return ExitCode::FAILURE;
+        }
+    };
     if check_only {
         if formatted == src {
             println!("✓ `{name}` is formatted");
@@ -464,7 +475,7 @@ fn disasm_file(file: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_file(file: &Path) -> ExitCode {
+fn run_file(file: &Path, script_args: Vec<String>) -> ExitCode {
     let Ok((name, src, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
@@ -474,7 +485,7 @@ fn run_file(file: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let compiled = compile(&program);
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_args(script_args);
     let mut stdout = io::stdout();
     if let Err(err) = vm.run(compiled, &mut stdout) {
         eprint_diagnostics(&name, &src, &[err]);

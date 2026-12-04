@@ -3,6 +3,46 @@ use ochre_syntax::ast::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinKind {
+    Push,
+    Map,
+    Filter,
+    Reduce,
+    Len,
+    Contains,
+    Keys,
+    Send,
+    Recv,
+    Close,
+    Join,
+    HttpServe,
+    IntCast,
+    FloatCast,
+}
+
+impl fmt::Display for BuiltinKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            BuiltinKind::Push => "push",
+            BuiltinKind::Map => "map",
+            BuiltinKind::Filter => "filter",
+            BuiltinKind::Reduce => "reduce",
+            BuiltinKind::Len => "len",
+            BuiltinKind::Contains => "contains",
+            BuiltinKind::Keys => "keys",
+            BuiltinKind::Send => "send",
+            BuiltinKind::Recv => "recv",
+            BuiltinKind::Close => "close",
+            BuiltinKind::Join => "join",
+            BuiltinKind::HttpServe => "http_serve",
+            BuiltinKind::IntCast => "int",
+            BuiltinKind::FloatCast => "float",
+        };
+        write!(f, "builtin({name})")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Int,
@@ -23,7 +63,8 @@ pub enum Type {
         params: Vec<Type>,
         ret: Box<Type>,
     },
-    /// Polymorphic / unresolved hole (e.g., `None`, empty `[]`, or error recovery).
+    Builtin(BuiltinKind),
+    /// Polymorphic / unresolved hole (e.g., `None`, empty `[]`, `json_parse`, or error recovery).
     Any,
 }
 
@@ -47,6 +88,7 @@ impl fmt::Display for Type {
                 let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 write!(f, "fn({}) -> {ret}", ps.join(", "))
             }
+            Type::Builtin(b) => write!(f, "{b}"),
             Type::Any => write!(f, "_"),
         }
     }
@@ -66,6 +108,20 @@ impl Type {
             }
             (Type::Task(a), Type::Task(b)) => a.is_compatible(b),
             (Type::Channel(a), Type::Channel(b)) => a.is_compatible(b),
+            (
+                Type::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Type::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_compatible(b))
+                    && r1.is_compatible(r2)
+            }
             _ => self == other,
         }
     }
@@ -100,9 +156,11 @@ pub struct TypeChecker {
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     functions: HashMap<String, (Vec<Type>, Type)>,
+    builtins: HashMap<String, BuiltinKind>,
     methods: HashMap<(String, String), (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, VarInfo>>,
     current_return: Option<Type>,
+    spawn_returns: Option<Vec<(Type, Span)>>,
     loop_depth: usize,
     diagnostics: Vec<Diagnostic>,
 }
@@ -113,9 +171,11 @@ impl TypeChecker {
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
+            builtins: HashMap::new(),
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             current_return: None,
+            spawn_returns: None,
             loop_depth: 0,
             diagnostics: Vec::new(),
         };
@@ -248,6 +308,26 @@ impl TypeChecker {
                 Type::Any,
             ),
         );
+
+        // Polymorphic / specially checked built-ins (tracked even through aliases & indirect calls)
+        for (name, kind) in [
+            ("push", BuiltinKind::Push),
+            ("map", BuiltinKind::Map),
+            ("filter", BuiltinKind::Filter),
+            ("reduce", BuiltinKind::Reduce),
+            ("len", BuiltinKind::Len),
+            ("contains", BuiltinKind::Contains),
+            ("keys", BuiltinKind::Keys),
+            ("send", BuiltinKind::Send),
+            ("recv", BuiltinKind::Recv),
+            ("close", BuiltinKind::Close),
+            ("join", BuiltinKind::Join),
+            ("http_serve", BuiltinKind::HttpServe),
+            ("int", BuiltinKind::IntCast),
+            ("float", BuiltinKind::FloatCast),
+        ] {
+            self.builtins.insert(name.into(), kind);
+        }
     }
 
     pub fn symbol_table(&self) -> SymbolTable {
@@ -332,6 +412,7 @@ impl TypeChecker {
                         .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Type::Void);
+                    self.builtins.remove(&f.name);
                     self.functions.insert(f.name.clone(), (params, ret));
                 }
                 Item::Impl(imp) => {
@@ -392,7 +473,9 @@ impl TypeChecker {
         }
 
         let prev_ret = self.current_return.replace(ret_ty.clone());
+        let prev_spawn = self.spawn_returns.take();
         let body_ty = self.check_block(&f.body);
+        self.spawn_returns = prev_spawn;
         self.current_return = prev_ret;
         self.pop_scope();
 
@@ -494,16 +577,25 @@ impl TypeChecker {
                         field,
                         span,
                     } => {
+                        self.check_lvalue_mutability(object, *span);
                         let obj_ty = self.check_expr(object);
                         if let Type::Struct(sname) = obj_ty {
                             if let Some(sinfo) = self.structs.get(&sname) {
-                                if let Some(fty) = sinfo.fields.get(field) {
+                                if let Some(fty) = sinfo.fields.get(field).cloned() {
                                     if !fty.is_compatible(&val_ty) {
                                         self.diagnostics.push(Diagnostic::error(
                                             format!(
                                                 "field `{sname}.{field}` has type `{fty}`, found `{val_ty}`"
                                             ),
                                             value.span,
+                                        ));
+                                    }
+                                    if *op != AssignOp::Assign
+                                        && !matches!(fty, Type::Int | Type::Float | Type::Any)
+                                    {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            format!("compound assignment not supported for `{fty}`"),
+                                            *span,
                                         ));
                                     }
                                 } else {
@@ -513,6 +605,11 @@ impl TypeChecker {
                                     ));
                                 }
                             }
+                        } else if obj_ty != Type::Any {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("cannot assign field `{field}` on type `{obj_ty}`"),
+                                *span,
+                            ));
                         }
                     }
                     AssignTarget::Index {
@@ -520,6 +617,7 @@ impl TypeChecker {
                         index,
                         span,
                     } => {
+                        self.check_lvalue_mutability(object, *span);
                         let obj_ty = self.check_expr(object);
                         let idx_ty = self.check_expr(index);
                         match obj_ty {
@@ -536,6 +634,14 @@ impl TypeChecker {
                                         value.span,
                                     ));
                                 }
+                                if *op != AssignOp::Assign
+                                    && !matches!(*elem, Type::Int | Type::Float | Type::Any)
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        format!("compound assignment not supported for `{elem}`"),
+                                        *span,
+                                    ));
+                                }
                             }
                             Type::Map(k, v) => {
                                 if !k.is_compatible(&idx_ty) {
@@ -548,6 +654,14 @@ impl TypeChecker {
                                     self.diagnostics.push(Diagnostic::error(
                                         format!("map value must be `{v}`, found `{val_ty}`"),
                                         value.span,
+                                    ));
+                                }
+                                if *op != AssignOp::Assign
+                                    && !matches!(*v, Type::Int | Type::Float | Type::Any)
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        format!("compound assignment not supported for `{v}`"),
+                                        *span,
                                     ));
                                 }
                             }
@@ -567,7 +681,9 @@ impl TypeChecker {
                     .as_ref()
                     .map(|e| self.check_expr(e))
                     .unwrap_or(Type::Void);
-                if let Some(expected) = self.current_return.clone() {
+                if let Some(ref mut spawn_rets) = self.spawn_returns {
+                    spawn_rets.push((got, stmt.span));
+                } else if let Some(expected) = self.current_return.clone() {
                     if !expected.is_compatible(&got) {
                         self.diagnostics.push(
                             Diagnostic::error(
@@ -636,7 +752,7 @@ impl TypeChecker {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
-            ExprKind::Str(_) => Type::Str,
+            ExprKind::Str(_) | ExprKind::RawStr(_) => Type::Str,
             ExprKind::InterpolatedStr(parts) => {
                 for p in parts {
                     if let InterpPart::Expr(e) = p {
@@ -648,6 +764,9 @@ impl TypeChecker {
             ExprKind::Ident(name) => {
                 if let Some(info) = self.lookup_var(name) {
                     return info.ty.clone();
+                }
+                if let Some(&kind) = self.builtins.get(name) {
+                    return Type::Builtin(kind);
                 }
                 if let Some((params, ret)) = self.functions.get(name) {
                     return Type::Fn {
@@ -822,6 +941,9 @@ impl TypeChecker {
                     }
                 }
                 let callee_ty = self.check_expr(callee);
+                if let Type::Builtin(kind) = callee_ty {
+                    return self.check_builtin_call(kind, args, expr.span);
+                }
                 let arg_tys: Vec<(Type, Span)> =
                     args.iter().map(|a| (self.check_expr(a), a.span)).collect();
                 match callee_ty {
@@ -1275,48 +1397,549 @@ impl TypeChecker {
             }
             ExprKind::Spawn(block) => {
                 let prev_ret = self.current_return.replace(Type::Any);
-                let inner_ty = self.check_block(block);
+                let prev_spawn = std::mem::replace(&mut self.spawn_returns, Some(Vec::new()));
+                let tail_ty = self.check_block(block);
                 self.current_return = prev_ret;
-                Type::Task(Box::new(inner_ty))
+                let mut outcomes = std::mem::replace(&mut self.spawn_returns, prev_spawn)
+                    .unwrap_or_default();
+
+                if let Some(tail) = &block.tail {
+                    outcomes.push((tail_ty, tail.span));
+                } else if !block_definitely_returns(block) {
+                    outcomes.push((Type::Void, block.span));
+                }
+
+                let mut inferred = Type::Any;
+                for (ty, span) in outcomes {
+                    if inferred == Type::Any {
+                        inferred = ty;
+                    } else if !inferred.is_compatible(&ty) {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "conflicting return types in `spawn` block: expected `{inferred}`, found `{ty}`"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                if inferred == Type::Any && block.tail.is_none() && !block_definitely_returns(block) {
+                    inferred = Type::Void;
+                }
+                Type::Task(Box::new(inferred))
             }
             ExprKind::Closure {
                 params,
                 return_type,
                 body,
-            } => {
-                let mut param_tys = Vec::with_capacity(params.len());
-                self.push_scope();
-                for p in params {
-                    let ty = p
-                        .ty
-                        .as_ref()
-                        .map(|t| self.resolve_type(t))
-                        .unwrap_or(Type::Any);
-                    param_tys.push(ty.clone());
-                    self.define_var(p.name.clone(), ty, false);
-                }
-                let expected_ret = return_type.as_ref().map(|t| self.resolve_type(t));
-                let prev_ret = self
-                    .current_return
-                    .replace(expected_ret.clone().unwrap_or(Type::Any));
-                let body_ty = self.check_expr(body);
-                self.current_return = prev_ret;
-                self.pop_scope();
+            } => self.check_closure_with_hints(params, return_type, body, &[]),
+            ExprKind::Block(block) => self.check_block(block),
+        }
+    }
 
-                if let Some(exp) = &expected_ret {
-                    if !exp.is_compatible(&body_ty) {
+    fn check_lvalue_mutability(&mut self, object: &Expr, assign_span: Span) {
+        fn root_ident(expr: &Expr) -> Option<(&str, Span)> {
+            match &expr.kind {
+                ExprKind::Ident(name) => Some((name.as_str(), expr.span)),
+                ExprKind::Index { object, .. } | ExprKind::Field { object, .. } => {
+                    root_ident(object)
+                }
+                _ => None,
+            }
+        }
+
+        match root_ident(object) {
+            Some((root_name, root_span)) => {
+                if let Some(info) = self.lookup_var(root_name).cloned() {
+                    if !info.mutable {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("cannot mutate immutable variable `{root_name}`"),
+                                root_span,
+                            )
+                            .with_label("immutable binding")
+                            .with_help(format!(
+                                "declare `{root_name}` with `var` to allow mutation"
+                            )),
+                        );
+                    }
+                }
+            }
+            None => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "cannot assign to temporary or non-variable expression",
+                        assign_span,
+                    )
+                    .with_help("bind the collection or struct to a `var` first"),
+                );
+            }
+        }
+    }
+
+    fn check_closure_with_hints(
+        &mut self,
+        params: &[ClosureParam],
+        return_type: &Option<TypeExpr>,
+        body: &Expr,
+        param_hints: &[Type],
+    ) -> Type {
+        let mut param_tys = Vec::with_capacity(params.len());
+        self.push_scope();
+        for (i, p) in params.iter().enumerate() {
+            let hint = param_hints.get(i).cloned().unwrap_or(Type::Any);
+            let ty = p
+                .ty
+                .as_ref()
+                .map(|t| self.resolve_type(t))
+                .unwrap_or(hint);
+            param_tys.push(ty.clone());
+            self.define_var(p.name.clone(), ty, false);
+        }
+        let expected_ret = return_type.as_ref().map(|t| self.resolve_type(t));
+        let prev_ret = self
+            .current_return
+            .replace(expected_ret.clone().unwrap_or(Type::Any));
+        let prev_spawn = self.spawn_returns.take();
+        let body_ty = self.check_expr(body);
+        self.spawn_returns = prev_spawn;
+        self.current_return = prev_ret;
+        self.pop_scope();
+
+        if let Some(exp) = &expected_ret {
+            if !exp.is_compatible(&body_ty) {
+                self.diagnostics.push(Diagnostic::error(
+                    format!("closure return type mismatch: expected `{exp}`, found `{body_ty}`"),
+                    body.span,
+                ));
+            }
+        }
+        Type::Fn {
+            params: param_tys,
+            ret: Box::new(expected_ret.unwrap_or(body_ty)),
+        }
+    }
+
+    fn check_callable_arg(
+        &mut self,
+        arg: &Expr,
+        expected_params: &[Type],
+        context: &str,
+    ) -> Option<Type> {
+        let fn_ty = match &arg.kind {
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => self.check_closure_with_hints(params, return_type, body, expected_params),
+            _ => self.check_expr(arg),
+        };
+        match fn_ty {
+            Type::Fn { params, ret } => {
+                if params.len() != expected_params.len() {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!(
+                            "`{context}` callback expects {} parameter(s), found {}",
+                            expected_params.len(),
+                            params.len()
+                        ),
+                        arg.span,
+                    ));
+                } else {
+                    for (i, (p, exp)) in params.iter().zip(expected_params.iter()).enumerate() {
+                        if !p.is_compatible(exp) {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "`{context}` callback parameter {} mismatch: expected `{exp}`, found `{p}`",
+                                    i + 1
+                                ),
+                                arg.span,
+                            ));
+                        }
+                    }
+                }
+                Some(*ret)
+            }
+            Type::Any => Some(Type::Any),
+            other => {
+                self.diagnostics.push(Diagnostic::error(
+                    format!("`{context}` expects a function, found `{other}`"),
+                    arg.span,
+                ));
+                None
+            }
+        }
+    }
+
+    fn check_builtin_call(&mut self, kind: BuiltinKind, args: &[Expr], call_span: Span) -> Type {
+        let check_arity = |diags: &mut Vec<Diagnostic>, name: &str, expected: usize| -> bool {
+            if args.len() != expected {
+                diags.push(Diagnostic::error(
+                    format!(
+                        "`{name}` expects {expected} argument(s), found {}",
+                        args.len()
+                    ),
+                    call_span,
+                ));
+                false
+            } else {
+                true
+            }
+        };
+
+        match kind {
+            BuiltinKind::Push => {
+                if !check_arity(&mut self.diagnostics, "push", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::List(Box::new(Type::Any));
+                }
+                let list_ty = self.check_expr(&args[0]);
+                let val_ty = self.check_expr(&args[1]);
+                match list_ty {
+                    Type::List(elem) => {
+                        if *elem == Type::Any {
+                            Type::List(Box::new(val_ty))
+                        } else {
+                            if !elem.is_compatible(&val_ty) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("cannot push `{val_ty}` into `List<{elem}>`"),
+                                    args[1].span,
+                                ));
+                            }
+                            Type::List(elem)
+                        }
+                    }
+                    Type::Any => Type::List(Box::new(val_ty)),
+                    other => {
                         self.diagnostics.push(Diagnostic::error(
-                            format!("closure return type mismatch: expected `{exp}`, found `{body_ty}`"),
-                            body.span,
+                            format!("`push` expects a `List`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::List(Box::new(Type::Any))
+                    }
+                }
+            }
+            BuiltinKind::Len => {
+                if !check_arity(&mut self.diagnostics, "len", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Int;
+                }
+                let arg_ty = self.check_expr(&args[0]);
+                if !matches!(
+                    arg_ty,
+                    Type::Str | Type::List(_) | Type::Map(_, _) | Type::Any
+                ) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("`len` expects `Str`, `List`, or `Map`, found `{arg_ty}`"),
+                        args[0].span,
+                    ));
+                }
+                Type::Int
+            }
+            BuiltinKind::Contains => {
+                if !check_arity(&mut self.diagnostics, "contains", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Bool;
+                }
+                let col_ty = self.check_expr(&args[0]);
+                let item_ty = self.check_expr(&args[1]);
+                match col_ty {
+                    Type::Str => {
+                        if !Type::Str.is_compatible(&item_ty) {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("`contains` on `Str` expects `Str`, found `{item_ty}`"),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::List(elem) => {
+                        if !elem.is_compatible(&item_ty) {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "`contains` on `List<{elem}>` expects `{elem}`, found `{item_ty}`"
+                                ),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::Map(k, _) => {
+                        if !k.is_compatible(&item_ty) {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("`contains` on `Map` expects key `{k}`, found `{item_ty}`"),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::Any => {}
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "`contains` expects `Str`, `List`, or `Map`, found `{other}`"
+                            ),
+                            args[0].span,
                         ));
                     }
                 }
-                Type::Fn {
-                    params: param_tys,
-                    ret: Box::new(expected_ret.unwrap_or(body_ty)),
+                Type::Bool
+            }
+            BuiltinKind::Keys => {
+                if !check_arity(&mut self.diagnostics, "keys", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::List(Box::new(Type::Str));
+                }
+                let map_ty = self.check_expr(&args[0]);
+                match map_ty {
+                    Type::Map(k, _) => Type::List(k),
+                    Type::Any => Type::List(Box::new(Type::Any)),
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`keys` expects a `Map`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::List(Box::new(Type::Any))
+                    }
                 }
             }
-            ExprKind::Block(block) => self.check_block(block),
+            BuiltinKind::Map => {
+                if !check_arity(&mut self.diagnostics, "map", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::List(Box::new(Type::Any));
+                }
+                let list_ty = self.check_expr(&args[0]);
+                let elem_ty = match list_ty {
+                    Type::List(elem) => *elem,
+                    Type::Any => Type::Any,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`map` expects a `List`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::Any
+                    }
+                };
+                let ret_ty = self
+                    .check_callable_arg(&args[1], &[elem_ty], "map")
+                    .unwrap_or(Type::Any);
+                Type::List(Box::new(ret_ty))
+            }
+            BuiltinKind::Filter => {
+                if !check_arity(&mut self.diagnostics, "filter", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::List(Box::new(Type::Any));
+                }
+                let list_ty = self.check_expr(&args[0]);
+                let elem_ty = match list_ty {
+                    Type::List(elem) => *elem,
+                    Type::Any => Type::Any,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`filter` expects a `List`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::Any
+                    }
+                };
+                if let Some(ret_ty) = self.check_callable_arg(&args[1], &[elem_ty.clone()], "filter") {
+                    if !Type::Bool.is_compatible(&ret_ty) {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`filter` predicate must return `Bool`, found `{ret_ty}`"),
+                            args[1].span,
+                        ));
+                    }
+                }
+                Type::List(Box::new(elem_ty))
+            }
+            BuiltinKind::Reduce => {
+                if !check_arity(&mut self.diagnostics, "reduce", 3) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Any;
+                }
+                let list_ty = self.check_expr(&args[0]);
+                let elem_ty = match list_ty {
+                    Type::List(elem) => *elem,
+                    Type::Any => Type::Any,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`reduce` expects a `List`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::Any
+                    }
+                };
+                let init_ty = self.check_expr(&args[1]);
+                let ret_ty = self
+                    .check_callable_arg(&args[2], &[init_ty.clone(), elem_ty], "reduce")
+                    .unwrap_or(init_ty.clone());
+                if !init_ty.is_compatible(&ret_ty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!(
+                            "`reduce` callback return type `{ret_ty}` is incompatible with accumulator `{init_ty}`"
+                        ),
+                        args[2].span,
+                    ));
+                }
+                if init_ty == Type::Any {
+                    ret_ty
+                } else {
+                    init_ty
+                }
+            }
+            BuiltinKind::Send => {
+                if !check_arity(&mut self.diagnostics, "send", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Void;
+                }
+                let ch_ty = self.check_expr(&args[0]);
+                let val_ty = self.check_expr(&args[1]);
+                match ch_ty {
+                    Type::Channel(inner) => {
+                        if !inner.is_compatible(&val_ty) {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("cannot send `{val_ty}` on `Channel<{inner}>`"),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::Any => {}
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`send` expects a `Channel`, found `{other}`"),
+                            args[0].span,
+                        ));
+                    }
+                }
+                Type::Void
+            }
+            BuiltinKind::Recv => {
+                if !check_arity(&mut self.diagnostics, "recv", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Option(Box::new(Type::Any));
+                }
+                let ch_ty = self.check_expr(&args[0]);
+                match ch_ty {
+                    Type::Channel(inner) => Type::Option(inner),
+                    Type::Any => Type::Option(Box::new(Type::Any)),
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`recv` expects a `Channel`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::Option(Box::new(Type::Any))
+                    }
+                }
+            }
+            BuiltinKind::Close => {
+                if !check_arity(&mut self.diagnostics, "close", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Void;
+                }
+                let ch_ty = self.check_expr(&args[0]);
+                if !matches!(ch_ty, Type::Channel(_) | Type::Any) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("`close` expects a `Channel`, found `{ch_ty}`"),
+                        args[0].span,
+                    ));
+                }
+                Type::Void
+            }
+            BuiltinKind::Join => {
+                if !check_arity(&mut self.diagnostics, "join", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Any;
+                }
+                let task_ty = self.check_expr(&args[0]);
+                match task_ty {
+                    Type::Task(inner) => *inner,
+                    Type::Any => Type::Any,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("`join` expects a `Task`, found `{other}`"),
+                            args[0].span,
+                        ));
+                        Type::Any
+                    }
+                }
+            }
+            BuiltinKind::HttpServe => {
+                if !check_arity(&mut self.diagnostics, "http_serve", 2) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Result(Box::new(Type::Void), Box::new(Type::Str));
+                }
+                let port_ty = self.check_expr(&args[0]);
+                if !Type::Int.is_compatible(&port_ty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("`http_serve` port must be `Int`, found `{port_ty}`"),
+                        args[0].span,
+                    ));
+                }
+                let req_ty = Type::Map(Box::new(Type::Str), Box::new(Type::Any));
+                if let Some(ret_ty) = self.check_callable_arg(&args[1], &[req_ty], "http_serve") {
+                    if !matches!(ret_ty, Type::Map(_, _) | Type::Any) {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "`http_serve` handler must return a response `Map`, found `{ret_ty}`"
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                }
+                Type::Result(Box::new(Type::Void), Box::new(Type::Str))
+            }
+            BuiltinKind::IntCast => {
+                if !check_arity(&mut self.diagnostics, "int", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Int;
+                }
+                let ty = self.check_expr(&args[0]);
+                if !matches!(ty, Type::Int | Type::Float | Type::Str | Type::Bool | Type::Any) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("cannot convert `{ty}` to `Int`"),
+                        args[0].span,
+                    ));
+                }
+                Type::Int
+            }
+            BuiltinKind::FloatCast => {
+                if !check_arity(&mut self.diagnostics, "float", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Float;
+                }
+                let ty = self.check_expr(&args[0]);
+                if !matches!(ty, Type::Int | Type::Float | Type::Str | Type::Any) {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("cannot convert `{ty}` to `Float`"),
+                        args[0].span,
+                    ));
+                }
+                Type::Float
+            }
         }
     }
 
@@ -1397,6 +2020,39 @@ pub fn analyze(program: &Program) -> (SymbolTable, Vec<Diagnostic>) {
     (checker.symbol_table(), diags)
 }
 
+fn block_definitely_returns(block: &Block) -> bool {
+    if block.stmts.iter().any(stmt_definitely_returns) {
+        return true;
+    }
+    block
+        .tail
+        .as_deref()
+        .is_some_and(expr_definitely_returns)
+}
+
+fn stmt_definitely_returns(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::Expr(e) => expr_definitely_returns(e),
+        _ => false,
+    }
+}
+
+fn expr_definitely_returns(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_definitely_returns(b),
+        ExprKind::If {
+            then_branch,
+            else_branch: Some(eb),
+            ..
+        } => block_definitely_returns(then_branch) && expr_definitely_returns(eb),
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_definitely_returns(&a.body))
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,5 +2088,192 @@ mod tests {
         let tdiags = check(&prog);
         assert_eq!(tdiags.len(), 1);
         assert!(tdiags[0].message.contains("non-exhaustive"));
+    }
+
+    fn check_src(src: &str) -> Vec<Diagnostic> {
+        let (prog, pdiags) = parse(src);
+        assert!(pdiags.is_empty(), "parse failed: {pdiags:?}");
+        check(&prog)
+    }
+
+    #[test]
+    fn catches_push_type_mismatch_direct_empty_and_aliased() {
+        let d1 = check_src("fn main() { let xs = [1, 2]\n let ys = push(xs, \"x\") }");
+        assert!(!d1.is_empty(), "expected error for push([1,2], \"x\")");
+
+        let d2 = check_src("fn main() { let xs: List<Int> = []\n let ys = push(xs, \"x\") }");
+        assert!(!d2.is_empty(), "expected error for push on annotated empty List<Int>");
+
+        let d3 = check_src("fn main() { let f = push\n let ys = f([1, 2], \"x\") }");
+        assert!(!d3.is_empty(), "expected error for aliased push([1,2], \"x\")");
+
+        let ok = check_src("fn main() { let xs: List<Int> = []\n let ys: List<Int> = push(xs, 1) }");
+        assert!(ok.is_empty(), "unexpected diagnostics: {ok:?}");
+    }
+
+    #[test]
+    fn catches_len_and_higher_order_builtin_mismatches() {
+        let d_len = check_src("fn main() { let n = len(123) }");
+        assert!(!d_len.is_empty(), "expected error for len(123)");
+
+        let d_map_non_fn = check_src("fn main() { let ys = map([1, 2], 42) }");
+        assert!(!d_map_non_fn.is_empty(), "expected error for map([1,2], 42)");
+
+        let d_map_body = check_src("fn main() { let ys = map([1, 2], (x) => x + \"bad\") }");
+        assert!(!d_map_body.is_empty(), "expected error for inferred closure param mismatch");
+
+        let d_map_ret = check_src("fn main() { let ys: List<Str> = map([1, 2], (x) => x + 1) }");
+        assert!(!d_map_ret.is_empty(), "expected error for List<Int> assigned to List<Str>");
+
+        let d_filter = check_src("fn main() { let ys = filter([1, 2], (x: Int) => x + 1) }");
+        assert!(!d_filter.is_empty(), "expected error for non-Bool filter predicate");
+
+        let d_reduce = check_src("fn main() { let r = reduce([1, 2], 0, (a: Int, b: Int) => \"str\") }");
+        assert!(!d_reduce.is_empty(), "expected error for incompatible reduce callback");
+
+        let ok = check_src(r#"
+            fn main() {
+                let n = len("hi") + len([1, 2]) + len(#{"a": 1})
+                let ys: List<Int> = map([1, 2, 3], (x) => x * 2)
+                let evens: List<Int> = filter(ys, (x) => x > 2)
+                let sum: Int = reduce(evens, 0, (a, b) => a + b)
+                println(n + sum)
+            }
+        "#);
+        assert!(ok.is_empty(), "unexpected diagnostics: {ok:?}");
+    }
+
+    #[test]
+    fn catches_channel_type_mismatches() {
+        let d_send = check_src(r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                send(ch, "bad")
+            }
+        "#);
+        assert!(!d_send.is_empty(), "expected error sending Str on Channel<Int>");
+
+        let d_recv = check_src(r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                let v: Str? = recv(ch)
+            }
+        "#);
+        assert!(!d_recv.is_empty(), "expected error assigning Int? to Str?");
+
+        let ok = check_src(r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                send(ch, 42)
+                let v: Int? = recv(ch)
+                close(ch)
+            }
+        "#);
+        assert!(ok.is_empty(), "unexpected diagnostics: {ok:?}");
+    }
+
+    #[test]
+    fn task_inference_explicit_implicit_conflicting_nested_and_fallthrough() {
+        // Explicit return
+        let d_exp_bad = check_src(r#"
+            fn main() {
+                let t = spawn { return 1 }
+                let s: Str = join(t)
+            }
+        "#);
+        assert!(!d_exp_bad.is_empty(), "expected error assigning Int to Str from explicit spawn return");
+
+        let d_exp_ok = check_src(r#"
+            fn main() {
+                let t = spawn { return 1 }
+                let n: Int = join(t)
+            }
+        "#);
+        assert!(d_exp_ok.is_empty(), "unexpected diagnostics: {d_exp_ok:?}");
+
+        // Implicit tail return
+        let d_imp_bad = check_src(r#"
+            fn main() {
+                let t = spawn { 42 }
+                let s: Str = join(t)
+            }
+        "#);
+        assert!(!d_imp_bad.is_empty(), "expected error assigning Int to Str from implicit spawn return");
+
+        // Conflicting returns
+        let d_conflict = check_src(r#"
+            fn main() {
+                let t = spawn {
+                    if true { return 1 } else { return "two" }
+                }
+            }
+        "#);
+        assert!(!d_conflict.is_empty(), "expected error for conflicting return types in spawn");
+
+        // Nested spawn blocks
+        let d_nested_bad = check_src(r#"
+            fn main() {
+                let t = spawn {
+                    let inner = spawn { return "ok" }
+                    return join(inner)
+                }
+                let n: Int = join(t)
+            }
+        "#);
+        assert!(!d_nested_bad.is_empty(), "expected error for nested spawn returning Str assigned to Int");
+
+        let d_nested_ok = check_src(r#"
+            fn main() {
+                let t = spawn {
+                    let inner = spawn { return "ok" }
+                    return join(inner)
+                }
+                let s: Str = join(t)
+            }
+        "#);
+        assert!(d_nested_ok.is_empty(), "unexpected diagnostics: {d_nested_ok:?}");
+
+        // Fallthrough path without returning a value
+        let d_fallthrough = check_src(r#"
+            fn main() {
+                let t = spawn {
+                    if true { return 1 }
+                }
+            }
+        "#);
+        assert!(!d_fallthrough.is_empty(), "expected error for spawn with partial return fallthrough");
+    }
+
+    #[test]
+    fn enforces_deep_immutability_on_let_bindings() {
+        let d_list = check_src("fn main() { let xs = [1, 2]\n xs[0] = 9 }");
+        assert!(!d_list.is_empty(), "expected error mutating let list");
+
+        let d_nested = check_src("fn main() { let rows = [[1, 2]]\n rows[0][1] = 7 }");
+        assert!(!d_nested.is_empty(), "expected error mutating nested let list");
+
+        let d_struct = check_src("struct P { x: Int }\n fn main() { let p = P { x: 1 }\n p.x = 2 }");
+        assert!(!d_struct.is_empty(), "expected error mutating let struct field");
+
+        let ok = check_src("struct P { x: Int }\n fn main() { var rows = [[1, 2]]\n rows[0][1] = 7\n var p = P { x: 1 }\n p.x = 2 }");
+        assert!(ok.is_empty(), "unexpected diagnostics: {ok:?}");
+    }
+
+    #[test]
+    fn validates_http_serve_handler_signature() {
+        let d_arity = check_src("fn main() { let _ = http_serve(8080, () => #{ \"status\": 200 }) }");
+        assert!(!d_arity.is_empty(), "expected error for 0-arg http_serve handler");
+
+        let d_non_fn = check_src("fn main() { let _ = http_serve(8080, 42) }");
+        assert!(!d_non_fn.is_empty(), "expected error for non-function http_serve handler");
+
+        let d_ret = check_src("fn main() { let _ = http_serve(8080, (req) => \"oops\") }");
+        assert!(!d_ret.is_empty(), "expected error for non-Map http_serve handler return");
+
+        let ok_str = check_src("fn main() { let _ = http_serve(8080, (req) => #{ \"status\": \"200\", \"body\": \"ok\" }) }");
+        assert!(ok_str.is_empty(), "unexpected diagnostics: {ok_str:?}");
+
+        let ok_int = check_src("fn main() { let _ = http_serve(8080, (req) => #{ \"status\": 204 }) }");
+        assert!(ok_int.is_empty(), "unexpected diagnostics: {ok_int:?}");
     }
 }

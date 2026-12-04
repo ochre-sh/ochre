@@ -1,4 +1,4 @@
-use crate::token::{StrPart, Token, TokenKind};
+use crate::token::{Comment, StrPart, Token, TokenKind};
 use ochre_diagnostics::{Diagnostic, Span};
 
 pub struct Lexer<'a> {
@@ -6,6 +6,7 @@ pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     base_offset: usize,
+    comments: Vec<Comment>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -16,6 +17,7 @@ impl<'a> Lexer<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             base_offset: 0,
+            comments: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -26,11 +28,17 @@ impl<'a> Lexer<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             base_offset,
+            comments: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
 
-    pub fn tokenize(mut self) -> (Vec<Token>, Vec<Diagnostic>) {
+    pub fn tokenize(self) -> (Vec<Token>, Vec<Diagnostic>) {
+        let (tokens, _comments, diags) = self.tokenize_with_comments();
+        (tokens, diags)
+    }
+
+    pub fn tokenize_with_comments(mut self) -> (Vec<Token>, Vec<Comment>, Vec<Diagnostic>) {
         let mut tokens = Vec::new();
         loop {
             let preceded_by_newline = self.skip_whitespace_and_comments();
@@ -218,7 +226,7 @@ impl<'a> Lexer<'a> {
             tokens.push(Token::new(kind, self.span(start, end), preceded_by_newline));
         }
 
-        (tokens, self.diagnostics)
+        (tokens, self.comments, self.diagnostics)
     }
 
     fn span(&self, start: usize, end: usize) -> Span {
@@ -251,6 +259,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'/') => {
+                    let start = self.pos;
                     self.advance();
                     self.advance();
                     while let Some(b) = self.peek() {
@@ -259,6 +268,12 @@ impl<'a> Lexer<'a> {
                         }
                         self.advance();
                     }
+                    let text = self.src[start..self.pos].trim_end_matches('\r').to_string();
+                    self.comments.push(Comment {
+                        text,
+                        span: self.span(start, self.pos),
+                        is_line: true,
+                    });
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'*') => {
                     let start = self.pos;
@@ -296,6 +311,11 @@ impl<'a> Lexer<'a> {
                             }
                         }
                     }
+                    self.comments.push(Comment {
+                        text: self.src[start..self.pos].to_string(),
+                        span: self.span(start, self.pos),
+                        is_line: false,
+                    });
                 }
                 _ => break,
             }
@@ -510,7 +530,7 @@ impl<'a> Lexer<'a> {
             if b == b'\'' {
                 let s = self.src[content_start..self.pos].to_string();
                 self.advance();
-                return TokenKind::Str(s);
+                return TokenKind::RawStr(s);
             }
             self.advance();
         }
@@ -518,7 +538,7 @@ impl<'a> Lexer<'a> {
             Diagnostic::error("unterminated raw string literal", self.span(start, self.pos))
                 .with_help("add a closing `'`"),
         );
-        TokenKind::Str(self.src[content_start..self.pos].to_string())
+        TokenKind::RawStr(self.src[content_start..self.pos].to_string())
     }
 }
 

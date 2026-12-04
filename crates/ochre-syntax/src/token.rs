@@ -7,11 +7,19 @@ pub enum StrPart {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub text: String,
+    pub span: Span,
+    pub is_line: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Literals
     Int(i64),
     Float(f64),
     Str(String),
+    RawStr(String),
     InterpolatedStr(Vec<StrPart>),
     Ident(String),
 

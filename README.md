@@ -1,6 +1,6 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha` (Developer Preview)
+> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.4` (Developer Preview)
 
 **Ochre** (`.och`) combines the clean ergonomics of TypeScript and Go with Rust-grade safety, colorless concurrency, and pure-Rust Cranelift native compilation — all inside a single binary.
 
@@ -76,16 +76,24 @@ Measured on [examples/bench_fib.och](examples/bench_fib.och) (`fib(35) = 9,227,4
 
 ## Install
 
-### Option 1: One-line installer
+### Option 1: One-line installer (SHA-256 verified)
+
+Both installers verify downloaded archives against `SHA256SUMS.txt` (failing closed if verification fails or checksums are unavailable) and support version pinning via `OCHRE_VERSION` (default: `latest`).
 
 **Linux & macOS:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
+
+# Or pin a specific release version:
+curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.4 sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
+
+# Or pin a specific release version:
+$env:OCHRE_VERSION="v0.1.0-alpha.4"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)
@@ -100,15 +108,26 @@ cargo install --git https://github.com/ochre-sh/ochre ochre-cli
 
 ```bash
 ochre examples/hello.och                 # Run an Ochre file directly
-ochre build examples/bench_fib.och -o fib # Compile to a standalone native binary
+ochre run app.och -- arg1 arg2           # Run with script arguments (read via `args()`)
+ochre app.och arg1 arg2                  # Shorthand with script arguments
+ochre build examples/bench_fib.och -o fib # Compile to a native binary (requires `cc`)
 ochre test examples/json_and_tests.och   # Run built-in `fn test_*()` suite
-ochre fmt -w examples/hello.och          # Format code in place
+ochre fmt -w examples/hello.och          # Format code in place (preserves comments & raw strings)
 ochre check examples/structs_and_match.och # Type-check without executing
 ochre init my-app                        # Scaffold `ochre.toml` + `src/main.och`
 ochre repl                               # Start interactive REPL
 ochre lsp                                # Start Language Server over stdio
 ochre upgrade                            # Upgrade to the latest release
 ```
+
+---
+
+## Language & Runtime Semantics (Current Alpha)
+
+- **Deep immutability & Copy-on-Write (`let` vs `var`):** `let` bindings are deeply immutable — attempting to reassign or mutate nested list/map/struct elements (`xs[0] = 9`, `rows[0][1] = 7`, `p.x = 2`) is rejected at compile time. Use `var` to mutate; Copy-on-Write (`Arc`) guarantees aliased snapshots remain isolated.
+- **Dynamic JSON (`json_parse`):** `json_parse(raw: Str) -> Any!Str` returns a dynamically typed JSON value wrapped in `Result`, bridging arbitrary JSON payloads into statically typed bindings with runtime checks in the VM.
+- **HTTP Server (`http_serve`):** Requires a 1-argument handler `(req: Map<Str, Any>) -> Map<Str, ...>`. Response `"status"` accepts an `Int` (`200..=599`) or numeric `Str` (`"200"`..`"599"`); missing status defaults to `200`. Invalid/informational (`1xx`) status values or handler errors are logged server-side and return a clean `500 Internal Server Error` without exposing internal runtime details. `204 No Content` and `304 Not Modified` responses are emitted without a body or `Content-Length`.
+- **Cranelift Native AOT (`ochre build`):** Currently targets the core native subset (`Int`, `Float`, `Bool`, `Str` literals, functions, recursion, `if`/`else`, `while`, `for ..`, short-circuit `&&`/`||`, `print`/`println`). Structs, enums, lists, maps, closures, channels, and `http_serve` currently execute on the bytecode VM (`ochre run`). Linking a native executable requires a system C compiler (`cc`) and links dynamically against system `libc` (`-o`).
 
 ---
 

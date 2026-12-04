@@ -1,5 +1,5 @@
 use ochre_diagnostics::Diagnostic;
-use ochre_syntax::{format_program, parse};
+use ochre_syntax::{format_source, parse};
 use ochre_types::check;
 use ochre_vm::{compile, Vm};
 use serde::Serialize;
@@ -90,19 +90,22 @@ pub fn run_ochre(source: &str) -> String {
 
 #[wasm_bindgen]
 pub fn format_ochre(source: &str) -> String {
-    let (program, diags) = parse(source);
-    if !diags.is_empty() {
-        let resp = FormatResponse {
-            ok: false,
-            code: source.to_string(),
-            error: Some(format_diags_plain(source, &diags)),
-        };
-        return serde_json::to_string(&resp).unwrap_or_default();
+    match format_source(source) {
+        Ok(code) => {
+            let resp = FormatResponse {
+                ok: true,
+                code,
+                error: None,
+            };
+            serde_json::to_string(&resp).unwrap_or_default()
+        }
+        Err(diags) => {
+            let resp = FormatResponse {
+                ok: false,
+                code: source.to_string(),
+                error: Some(format_diags_plain(source, &diags)),
+            };
+            serde_json::to_string(&resp).unwrap_or_default()
+        }
     }
-    let resp = FormatResponse {
-        ok: true,
-        code: format_program(&program),
-        error: None,
-    };
-    serde_json::to_string(&resp).unwrap_or_default()
 }
