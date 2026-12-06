@@ -246,6 +246,36 @@ pub enum BinaryOp {
     Or,
 }
 
+/// Shared operator precedence table used by both the parser and the formatter
+/// so grouping and associativity never diverge.
+pub mod prec {
+    pub const CLOSURE: u8 = 0;
+    pub const COALESCE: u8 = 1;
+    pub const RANGE: u8 = 2;
+    pub const OR: u8 = 3;
+    pub const AND: u8 = 4;
+    pub const EQ: u8 = 5;
+    pub const CMP: u8 = 6;
+    pub const ADD: u8 = 7;
+    pub const MUL: u8 = 8;
+    pub const UNARY: u8 = 9;
+    pub const POSTFIX: u8 = 10;
+    pub const PRIMARY: u8 = 11;
+}
+
+impl BinaryOp {
+    pub fn precedence(self) -> u8 {
+        match self {
+            BinaryOp::Or => prec::OR,
+            BinaryOp::And => prec::AND,
+            BinaryOp::Eq | BinaryOp::Neq => prec::EQ,
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => prec::CMP,
+            BinaryOp::Add | BinaryOp::Sub => prec::ADD,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => prec::MUL,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,

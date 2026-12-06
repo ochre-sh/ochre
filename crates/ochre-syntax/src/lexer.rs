@@ -362,9 +362,10 @@ impl<'a> Lexer<'a> {
                 }
             }
         } else {
-            match raw.parse::<i64>() {
-                Ok(v) => TokenKind::Int(v),
-                Err(_) => {
+            const I64_MIN_MAGNITUDE: u64 = (i64::MAX as u64) + 1;
+            match raw.parse::<u64>() {
+                Ok(v) if v <= I64_MIN_MAGNITUDE => TokenKind::Int(v),
+                _ => {
                     self.diagnostics.push(Diagnostic::error(
                         format!("invalid integer literal `{raw}`"),
                         self.span(start, self.pos),

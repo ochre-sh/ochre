@@ -169,4 +169,340 @@ fn main() {
         let twice = format_source(&once).expect("second format_source should succeed");
         assert_eq!(once, twice, "formatter with comments is not idempotent");
     }
+
+    /// Normalize all spans to `Span::default()` so AST structure can be compared directly.
+    fn strip_spans_program(p: &Program) -> Program {
+        use ast::*;
+        fn norm_span() -> ochre_diagnostics::Span {
+            ochre_diagnostics::Span::default()
+        }
+        fn norm_type(t: &TypeExpr) -> TypeExpr {
+            TypeExpr {
+                kind: match &t.kind {
+                    TypeExprKind::Named(n) => TypeExprKind::Named(n.clone()),
+                    TypeExprKind::List(i) => TypeExprKind::List(Box::new(norm_type(i))),
+                    TypeExprKind::Map(k, v) => {
+                        TypeExprKind::Map(Box::new(norm_type(k)), Box::new(norm_type(v)))
+                    }
+                    TypeExprKind::Option(i) => TypeExprKind::Option(Box::new(norm_type(i))),
+                    TypeExprKind::Result(o, e) => {
+                        TypeExprKind::Result(Box::new(norm_type(o)), Box::new(norm_type(e)))
+                    }
+                    TypeExprKind::Task(i) => TypeExprKind::Task(Box::new(norm_type(i))),
+                    TypeExprKind::Channel(i) => TypeExprKind::Channel(Box::new(norm_type(i))),
+                },
+                span: norm_span(),
+            }
+        }
+        fn norm_pat(p: &Pattern) -> Pattern {
+            Pattern {
+                kind: p.kind.clone(),
+                span: norm_span(),
+            }
+        }
+        fn norm_expr(e: &Expr) -> Expr {
+            Expr {
+                kind: match &e.kind {
+                    ExprKind::Int(v) => ExprKind::Int(*v),
+                    ExprKind::Float(v) => ExprKind::Float(*v),
+                    ExprKind::Bool(b) => ExprKind::Bool(*b),
+                    ExprKind::Str(s) => ExprKind::Str(s.clone()),
+                    ExprKind::RawStr(s) => ExprKind::RawStr(s.clone()),
+                    ExprKind::InterpolatedStr(ps) => ExprKind::InterpolatedStr(
+                        ps.iter()
+                            .map(|p| match p {
+                                InterpPart::Literal(s) => InterpPart::Literal(s.clone()),
+                                InterpPart::Expr(ex) => InterpPart::Expr(norm_expr(ex)),
+                            })
+                            .collect(),
+                    ),
+                    ExprKind::Ident(n) => ExprKind::Ident(n.clone()),
+                    ExprKind::List(es) => ExprKind::List(es.iter().map(norm_expr).collect()),
+                    ExprKind::Map(es) => ExprKind::Map(
+                        es.iter()
+                            .map(|(k, v)| (norm_expr(k), norm_expr(v)))
+                            .collect(),
+                    ),
+                    ExprKind::Unary { op, expr } => ExprKind::Unary {
+                        op: *op,
+                        expr: Box::new(norm_expr(expr)),
+                    },
+                    ExprKind::Binary { op, left, right } => ExprKind::Binary {
+                        op: *op,
+                        left: Box::new(norm_expr(left)),
+                        right: Box::new(norm_expr(right)),
+                    },
+                    ExprKind::Call { callee, args } => ExprKind::Call {
+                        callee: Box::new(norm_expr(callee)),
+                        args: args.iter().map(norm_expr).collect(),
+                    },
+                    ExprKind::Field { object, field } => ExprKind::Field {
+                        object: Box::new(norm_expr(object)),
+                        field: field.clone(),
+                    },
+                    ExprKind::Index { object, index } => ExprKind::Index {
+                        object: Box::new(norm_expr(object)),
+                        index: Box::new(norm_expr(index)),
+                    },
+                    ExprKind::StructLit { name, fields } => ExprKind::StructLit {
+                        name: name.clone(),
+                        fields: fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), norm_expr(v)))
+                            .collect(),
+                    },
+                    ExprKind::EnumLit {
+                        enum_name,
+                        variant,
+                        args,
+                    } => ExprKind::EnumLit {
+                        enum_name: enum_name.clone(),
+                        variant: variant.clone(),
+                        args: args.iter().map(norm_expr).collect(),
+                    },
+                    ExprKind::Some(i) => ExprKind::Some(Box::new(norm_expr(i))),
+                    ExprKind::None => ExprKind::None,
+                    ExprKind::Ok(i) => ExprKind::Ok(Box::new(norm_expr(i))),
+                    ExprKind::Err(i) => ExprKind::Err(Box::new(norm_expr(i))),
+                    ExprKind::Try(i) => ExprKind::Try(Box::new(norm_expr(i))),
+                    ExprKind::Coalesce { left, right } => ExprKind::Coalesce {
+                        left: Box::new(norm_expr(left)),
+                        right: Box::new(norm_expr(right)),
+                    },
+                    ExprKind::Range { start, end } => ExprKind::Range {
+                        start: Box::new(norm_expr(start)),
+                        end: Box::new(norm_expr(end)),
+                    },
+                    ExprKind::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    } => ExprKind::If {
+                        cond: Box::new(norm_expr(cond)),
+                        then_branch: norm_block(then_branch),
+                        else_branch: else_branch.as_deref().map(|b| Box::new(norm_expr(b))),
+                    },
+                    ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+                        scrutinee: Box::new(norm_expr(scrutinee)),
+                        arms: arms
+                            .iter()
+                            .map(|a| MatchArm {
+                                pattern: norm_pat(&a.pattern),
+                                body: norm_expr(&a.body),
+                                span: norm_span(),
+                            })
+                            .collect(),
+                    },
+                    ExprKind::Spawn(b) => ExprKind::Spawn(norm_block(b)),
+                    ExprKind::Closure {
+                        params,
+                        return_type,
+                        body,
+                    } => ExprKind::Closure {
+                        params: params
+                            .iter()
+                            .map(|p| ClosureParam {
+                                name: p.name.clone(),
+                                ty: p.ty.as_ref().map(norm_type),
+                                span: norm_span(),
+                            })
+                            .collect(),
+                        return_type: return_type.as_ref().map(norm_type),
+                        body: Box::new(norm_expr(body)),
+                    },
+                    ExprKind::Block(b) => ExprKind::Block(norm_block(b)),
+                },
+                span: norm_span(),
+            }
+        }
+        fn norm_stmt(s: &Stmt) -> Stmt {
+            Stmt {
+                kind: match &s.kind {
+                    StmtKind::Let {
+                        name,
+                        mutable,
+                        ty,
+                        value,
+                    } => StmtKind::Let {
+                        name: name.clone(),
+                        mutable: *mutable,
+                        ty: ty.as_ref().map(norm_type),
+                        value: norm_expr(value),
+                    },
+                    StmtKind::Assign { target, op, value } => StmtKind::Assign {
+                        target: match target {
+                            AssignTarget::Ident(n, _) => {
+                                AssignTarget::Ident(n.clone(), norm_span())
+                            }
+                            AssignTarget::Field { object, field, .. } => AssignTarget::Field {
+                                object: Box::new(norm_expr(object)),
+                                field: field.clone(),
+                                span: norm_span(),
+                            },
+                            AssignTarget::Index { object, index, .. } => AssignTarget::Index {
+                                object: Box::new(norm_expr(object)),
+                                index: Box::new(norm_expr(index)),
+                                span: norm_span(),
+                            },
+                        },
+                        op: *op,
+                        value: norm_expr(value),
+                    },
+                    StmtKind::Return(e) => StmtKind::Return(e.as_ref().map(norm_expr)),
+                    StmtKind::While { cond, body } => StmtKind::While {
+                        cond: norm_expr(cond),
+                        body: norm_block(body),
+                    },
+                    StmtKind::For { var, iter, body } => StmtKind::For {
+                        var: var.clone(),
+                        iter: norm_expr(iter),
+                        body: norm_block(body),
+                    },
+                    StmtKind::Break => StmtKind::Break,
+                    StmtKind::Continue => StmtKind::Continue,
+                    StmtKind::Expr(e) => StmtKind::Expr(norm_expr(e)),
+                },
+                span: norm_span(),
+            }
+        }
+        fn norm_block(b: &Block) -> Block {
+            Block {
+                stmts: b.stmts.iter().map(norm_stmt).collect(),
+                tail: b.tail.as_deref().map(|t| Box::new(norm_expr(t))),
+                span: norm_span(),
+            }
+        }
+        fn norm_fn(f: &FnDef) -> FnDef {
+            FnDef {
+                name: f.name.clone(),
+                name_span: norm_span(),
+                params: f
+                    .params
+                    .iter()
+                    .map(|p| Param {
+                        name: p.name.clone(),
+                        ty: norm_type(&p.ty),
+                        span: norm_span(),
+                    })
+                    .collect(),
+                return_type: f.return_type.as_ref().map(norm_type),
+                body: norm_block(&f.body),
+                span: norm_span(),
+            }
+        }
+        Program {
+            items: p
+                .items
+                .iter()
+                .map(|i| match i {
+                    Item::Import { path, .. } => Item::Import {
+                        path: path.clone(),
+                        span: norm_span(),
+                    },
+                    Item::Fn(f) => Item::Fn(norm_fn(f)),
+                    Item::Struct(s) => Item::Struct(StructDef {
+                        name: s.name.clone(),
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| FieldDef {
+                                name: f.name.clone(),
+                                ty: norm_type(&f.ty),
+                                span: norm_span(),
+                            })
+                            .collect(),
+                        span: norm_span(),
+                    }),
+                    Item::Enum(e) => Item::Enum(EnumDef {
+                        name: e.name.clone(),
+                        variants: e
+                            .variants
+                            .iter()
+                            .map(|v| VariantDef {
+                                name: v.name.clone(),
+                                fields: v.fields.iter().map(norm_type).collect(),
+                                span: norm_span(),
+                            })
+                            .collect(),
+                        span: norm_span(),
+                    }),
+                    Item::Impl(imp) => Item::Impl(ImplBlock {
+                        target: imp.target.clone(),
+                        methods: imp.methods.iter().map(norm_fn).collect(),
+                        span: norm_span(),
+                    }),
+                    Item::Stmt(s) => Item::Stmt(norm_stmt(s)),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn formatter_preserves_precedence_ast_and_idempotence_d5() {
+        let cases = [
+            "println(Some(1) ?? (Some(2) ?? 0))\n",
+            "println((Some(1) ?? 2) == 1)\n",
+            "println(1.0 + (2.0 + 3.0))\n",
+            "println((1 + 2) * (3 + 4))\n",
+            "println(10 - (4 - 1))\n",
+            "println(!(true && false))\n",
+            "println(-(1 + 2))\n",
+            "println((1 < 2) == (3 < 4))\n",
+            "println((true || false) && true)\n",
+            "println(((x: Int) => x + 1)(41))\n",
+            "println((0..5))\n",
+            "println(-9223372036854775808)\n",
+        ];
+        for src in cases {
+            let (orig_ast, orig_diags) = parse(src);
+            assert!(orig_diags.is_empty(), "parse failed for {src:?}: {orig_diags:?}");
+
+            let formatted = format_source(src).expect("format_source failed");
+            let (fmt_ast, fmt_diags) = parse(&formatted);
+            assert!(
+                fmt_diags.is_empty(),
+                "formatted failed to parse for {src:?} -> {formatted:?}: {fmt_diags:?}"
+            );
+            assert_eq!(
+                strip_spans_program(&orig_ast),
+                strip_spans_program(&fmt_ast),
+                "AST changed after formatting!\norig:\n{src}\nformatted:\n{formatted}"
+            );
+            let twice = format_source(&formatted).expect("second format_source failed");
+            assert_eq!(formatted, twice, "not idempotent for:\n{src}");
+        }
+    }
+
+    #[test]
+    fn rejects_adjacent_same_line_expressions_with_call_hint() {
+        let (_p1, d1) = parse("let radius = float input(\"Enter radius\")");
+        assert!(!d1.is_empty(), "expected error for adjacent same-line expressions");
+        assert!(
+            d1.iter().any(|d| d
+                .help
+                .as_deref()
+                .is_some_and(|h| h.contains("float(...)"))),
+            "expected missing-parentheses hint for `float`, got: {d1:?}"
+        );
+
+        let (_p2, d2) = parse("fn main() {\n    let a = 1 let b = 2\n}");
+        assert!(!d2.is_empty(), "expected error for two statements on one line without `;`");
+
+        // Explicit semicolon and newline separation remain valid
+        let (_p3, d3) = parse("fn main() { let a = 1; let b = 2\n println(a + b) }");
+        assert!(d3.is_empty(), "unexpected diagnostics for valid separated statements: {d3:?}");
+    }
+
+    #[test]
+    fn supports_i64_min_literal_and_rejects_overflow() {
+        let (p_min, d_min) = parse("fn main() {\n    println(-9223372036854775808)\n}");
+        assert!(d_min.is_empty(), "i64::MIN literal should parse cleanly: {d_min:?}");
+        assert_eq!(p_min.items.len(), 1);
+
+        let (_p_pos, d_pos) = parse("fn main() {\n    println(9223372036854775808)\n}");
+        assert!(!d_pos.is_empty(), "positive 9223372036854775808 should be rejected");
+
+        let (_p_over, d_over) = parse("fn main() {\n    println(-9223372036854775809)\n}");
+        assert!(!d_over.is_empty(), "-9223372036854775809 should be rejected");
+    }
 }

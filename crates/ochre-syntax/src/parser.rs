@@ -29,12 +29,51 @@ impl Parser {
                 continue;
             }
             if let Some(item) = self.parse_item() {
+                let had_semi = self.eat(&TokenKind::Semi);
+                if !had_semi && !self.at_eof() && !self.peek().preceded_by_newline {
+                    self.emit_missing_separator_diag(Some(&item));
+                    self.synchronize();
+                }
                 items.push(item);
             } else {
                 self.synchronize();
             }
         }
         (Program { items }, self.diagnostics)
+    }
+
+    fn emit_missing_separator_diag(&mut self, prev_item: Option<&Item>) {
+        let next_tok = self.peek().clone();
+        let trailing_ident = prev_item.and_then(|item| match item {
+            Item::Stmt(s) => trailing_bare_ident_in_stmt(s),
+            _ => None,
+        });
+        let mut diag = Diagnostic::error(
+            "expected newline or `;` between statements",
+            next_tok.span,
+        )
+        .with_label("unexpected token on the same line");
+        if let Some(callee) = trailing_ident {
+            diag = diag.with_help(format!(
+                "if you meant to call `{callee}`, wrap the argument in parentheses: `{callee}(...)`"
+            ));
+        }
+        self.diagnostics.push(diag);
+    }
+
+    fn emit_missing_stmt_separator_diag(&mut self, prev_stmt: &Stmt) {
+        let next_tok = self.peek().clone();
+        let mut diag = Diagnostic::error(
+            "expected newline or `;` between statements",
+            next_tok.span,
+        )
+        .with_label("unexpected token on the same line");
+        if let Some(callee) = trailing_bare_ident_in_stmt(prev_stmt) {
+            diag = diag.with_help(format!(
+                "if you meant to call `{callee}`, wrap the argument in parentheses: `{callee}(...)`"
+            ));
+        }
+        self.diagnostics.push(diag);
     }
 
     pub fn parse_single_expr(mut self) -> (Option<Expr>, Vec<Diagnostic>) {
@@ -301,6 +340,14 @@ impl Parser {
                     break;
                 }
             }
+            if !had_semi
+                && !self.at(&TokenKind::RBrace)
+                && !self.at_eof()
+                && !self.peek().preceded_by_newline
+            {
+                self.emit_missing_stmt_separator_diag(&stmt);
+                self.synchronize();
+            }
             stmts.push(stmt);
         }
 
@@ -469,7 +516,7 @@ impl Parser {
             }
 
             if self.at(&TokenKind::QuestionQuestion) {
-                let prec = 1;
+                let prec = prec::COALESCE;
                 if prec < min_prec {
                     break;
                 }
@@ -487,7 +534,7 @@ impl Parser {
             }
 
             if self.at(&TokenKind::DotDot) {
-                let prec = 2;
+                let prec = prec::RANGE;
                 if prec < min_prec {
                     break;
                 }
@@ -527,28 +574,37 @@ impl Parser {
     }
 
     fn peek_binary_op(&self) -> Option<(BinaryOp, u8)> {
-        match self.peek_kind() {
-            TokenKind::PipePipe => Some((BinaryOp::Or, 3)),
-            TokenKind::AmpAmp => Some((BinaryOp::And, 4)),
-            TokenKind::EqEq => Some((BinaryOp::Eq, 5)),
-            TokenKind::BangEq => Some((BinaryOp::Neq, 5)),
-            TokenKind::Lt => Some((BinaryOp::Lt, 6)),
-            TokenKind::LtEq => Some((BinaryOp::LtEq, 6)),
-            TokenKind::Gt => Some((BinaryOp::Gt, 6)),
-            TokenKind::GtEq => Some((BinaryOp::GtEq, 6)),
-            TokenKind::Plus => Some((BinaryOp::Add, 7)),
-            TokenKind::Minus => Some((BinaryOp::Sub, 7)),
-            TokenKind::Star => Some((BinaryOp::Mul, 8)),
-            TokenKind::Slash => Some((BinaryOp::Div, 8)),
-            TokenKind::Percent => Some((BinaryOp::Mod, 8)),
-            _ => None,
-        }
+        let op = match self.peek_kind() {
+            TokenKind::PipePipe => BinaryOp::Or,
+            TokenKind::AmpAmp => BinaryOp::And,
+            TokenKind::EqEq => BinaryOp::Eq,
+            TokenKind::BangEq => BinaryOp::Neq,
+            TokenKind::Lt => BinaryOp::Lt,
+            TokenKind::LtEq => BinaryOp::LtEq,
+            TokenKind::Gt => BinaryOp::Gt,
+            TokenKind::GtEq => BinaryOp::GtEq,
+            TokenKind::Plus => BinaryOp::Add,
+            TokenKind::Minus => BinaryOp::Sub,
+            TokenKind::Star => BinaryOp::Mul,
+            TokenKind::Slash => BinaryOp::Div,
+            TokenKind::Percent => BinaryOp::Mod,
+            _ => return None,
+        };
+        Some((op, op.precedence()))
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
         match self.peek_kind() {
             TokenKind::Minus => {
                 let start = self.bump().span;
+                const I64_MIN_MAGNITUDE: u64 = (i64::MAX as u64) + 1;
+                if let TokenKind::Int(I64_MIN_MAGNITUDE) = self.peek_kind() {
+                    let end = self.bump().span;
+                    return Some(Expr {
+                        kind: ExprKind::Int(i64::MIN),
+                        span: start.merge(end),
+                    });
+                }
                 let expr = self.parse_unary()?;
                 let span = start.merge(expr.span);
                 Some(Expr {
@@ -676,8 +732,23 @@ impl Parser {
         match tok.kind {
             TokenKind::Int(v) => {
                 self.bump();
+                let val = match i64::try_from(v) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("invalid integer literal `{v}`"),
+                                tok.span,
+                            )
+                            .with_help(
+                                "signed 64-bit integers range from -9223372036854775808 to 9223372036854775807",
+                            ),
+                        );
+                        0
+                    }
+                };
                 Some(Expr {
-                    kind: ExprKind::Int(v),
+                    kind: ExprKind::Int(val),
                     span: tok.span,
                 })
             }
@@ -1028,10 +1099,48 @@ impl Parser {
     fn parse_pattern(&mut self) -> Option<Pattern> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Minus => {
+                let start = self.bump().span;
+                const I64_MIN_MAGNITUDE: u64 = (i64::MAX as u64) + 1;
+                if let TokenKind::Int(v) = self.peek().kind {
+                    let end = self.bump().span;
+                    let val = if v == I64_MIN_MAGNITUDE {
+                        i64::MIN
+                    } else if let Ok(i) = i64::try_from(v) {
+                        -i
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("invalid integer pattern `-{v}`"),
+                            start.merge(end),
+                        ));
+                        0
+                    };
+                    Some(Pattern {
+                        kind: PatternKind::Int(val),
+                        span: start.merge(end),
+                    })
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "expected integer literal after `-` in pattern",
+                        self.peek().span,
+                    ));
+                    None
+                }
+            }
             TokenKind::Int(v) => {
                 self.bump();
+                let val = match i64::try_from(v) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("invalid integer literal `{v}`"),
+                            tok.span,
+                        ));
+                        0
+                    }
+                };
                 Some(Pattern {
-                    kind: PatternKind::Int(v),
+                    kind: PatternKind::Int(val),
                     span: tok.span,
                 })
             }
@@ -1235,5 +1344,27 @@ impl Parser {
                 }
             }
         }
+    }
+}
+
+fn trailing_bare_ident_in_stmt(stmt: &Stmt) -> Option<&str> {
+    let expr = match &stmt.kind {
+        StmtKind::Let { value, .. }
+        | StmtKind::Assign { value, .. }
+        | StmtKind::Return(Some(value))
+        | StmtKind::Expr(value) => value,
+        _ => return None,
+    };
+    trailing_bare_ident_in_expr(expr)
+}
+
+fn trailing_bare_ident_in_expr(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.as_str()),
+        ExprKind::Binary { right, .. } | ExprKind::Coalesce { right, .. } => {
+            trailing_bare_ident_in_expr(right)
+        }
+        ExprKind::Unary { expr, .. } => trailing_bare_ident_in_expr(expr),
+        _ => None,
     }
 }

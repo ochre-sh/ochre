@@ -16,7 +16,7 @@ pub struct Comment {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     // Literals
-    Int(i64),
+    Int(u64),
     Float(f64),
     Str(String),
     RawStr(String),

@@ -51,40 +51,31 @@ fn item_span(item: &Item) -> Span {
     }
 }
 
-fn binary_prec(op: BinaryOp) -> u8 {
-    match op {
-        BinaryOp::Or => 1,
-        BinaryOp::And => 2,
-        BinaryOp::Eq
-        | BinaryOp::Neq
-        | BinaryOp::Lt
-        | BinaryOp::LtEq
-        | BinaryOp::Gt
-        | BinaryOp::GtEq => 3,
-        BinaryOp::Add | BinaryOp::Sub => 4,
-        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => 5,
+fn expr_prec(expr: &Expr) -> u8 {
+    match &expr.kind {
+        ExprKind::Closure { .. } => prec::CLOSURE,
+        ExprKind::Coalesce { .. } => prec::COALESCE,
+        ExprKind::Range { .. } => prec::RANGE,
+        ExprKind::Binary { op, .. } => op.precedence(),
+        ExprKind::Unary { .. } => prec::UNARY,
+        ExprKind::Call { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::Try(_) => prec::POSTFIX,
+        _ => prec::PRIMARY,
     }
 }
 
 fn needs_parens_as_unary_operand(expr: &Expr) -> bool {
-    matches!(
-        expr.kind,
-        ExprKind::Binary { .. }
-            | ExprKind::Coalesce { .. }
-            | ExprKind::Range { .. }
-            | ExprKind::Closure { .. }
-    )
+    expr_prec(expr) < prec::UNARY
 }
 
 fn needs_parens_as_postfix_target(expr: &Expr) -> bool {
-    matches!(
-        expr.kind,
-        ExprKind::Binary { .. }
-            | ExprKind::Unary { .. }
-            | ExprKind::Coalesce { .. }
-            | ExprKind::Range { .. }
-            | ExprKind::Closure { .. }
-    )
+    expr_prec(expr) < prec::POSTFIX
+        || matches!(
+            expr.kind,
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Spawn(_)
+        )
 }
 
 struct Formatter<'a> {
@@ -407,12 +398,8 @@ impl<'a> Formatter<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                let parent_prec = binary_prec(*op);
-                let wrap_left = match &left.kind {
-                    ExprKind::Binary { op: lop, .. } => binary_prec(*lop) < parent_prec,
-                    ExprKind::Coalesce { .. } | ExprKind::Closure { .. } => true,
-                    _ => false,
-                };
+                let parent_prec = op.precedence();
+                let wrap_left = expr_prec(left) < parent_prec;
                 if wrap_left {
                     self.out.push('(');
                     self.fmt_expr(left, level);
@@ -438,23 +425,9 @@ impl<'a> Formatter<'a> {
                 };
                 self.out.push_str(sym);
 
-                let wrap_right = match &right.kind {
-                    ExprKind::Binary { op: rop, .. } => {
-                        let rp = binary_prec(*rop);
-                        if rp < parent_prec {
-                            true
-                        } else if rp == parent_prec {
-                            !matches!(
-                                op,
-                                BinaryOp::Add | BinaryOp::Mul | BinaryOp::And | BinaryOp::Or
-                            ) || *rop != *op
-                        } else {
-                            false
-                        }
-                    }
-                    ExprKind::Coalesce { .. } | ExprKind::Closure { .. } => true,
-                    _ => false,
-                };
+                // All binary operators are left-associative; preserve right-side grouping
+                // even for `+`/`*` so floating-point associativity and AST structure are exact.
+                let wrap_right = expr_prec(right) <= parent_prec;
                 if wrap_right {
                     self.out.push('(');
                     self.fmt_expr(right, level);
@@ -534,14 +507,38 @@ impl<'a> Formatter<'a> {
                 self.out.push('?');
             }
             ExprKind::Coalesce { left, right } => {
-                self.fmt_expr(left, level);
+                if expr_prec(left) < prec::COALESCE {
+                    self.out.push('(');
+                    self.fmt_expr(left, level);
+                    self.out.push(')');
+                } else {
+                    self.fmt_expr(left, level);
+                }
                 self.out.push_str(" ?? ");
-                self.fmt_expr(right, level);
+                if expr_prec(right) <= prec::COALESCE {
+                    self.out.push('(');
+                    self.fmt_expr(right, level);
+                    self.out.push(')');
+                } else {
+                    self.fmt_expr(right, level);
+                }
             }
             ExprKind::Range { start, end } => {
-                self.fmt_expr(start, level);
+                if expr_prec(start) < prec::RANGE {
+                    self.out.push('(');
+                    self.fmt_expr(start, level);
+                    self.out.push(')');
+                } else {
+                    self.fmt_expr(start, level);
+                }
                 self.out.push_str("..");
-                self.fmt_expr(end, level);
+                if expr_prec(end) <= prec::RANGE {
+                    self.out.push('(');
+                    self.fmt_expr(end, level);
+                    self.out.push(')');
+                } else {
+                    self.fmt_expr(end, level);
+                }
             }
             ExprKind::If {
                 cond,
