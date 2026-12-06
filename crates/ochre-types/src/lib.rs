@@ -145,6 +145,27 @@ enum ControlFlow {
     LoopExit,
     /// Unconditionally returns from the enclosing function, closure, or `spawn` task.
     Returns,
+    /// Unconditionally diverges without returning (e.g., `while true {}` without reachable `break`, or `exit()`).
+    Diverges,
+}
+
+impl ControlFlow {
+    fn terminates_fn(self) -> bool {
+        matches!(self, ControlFlow::Returns | ControlFlow::Diverges)
+    }
+
+    fn combine_branches(a: ControlFlow, b: ControlFlow) -> ControlFlow {
+        match (a, b) {
+            (ControlFlow::Fallthrough, _) | (_, ControlFlow::Fallthrough) => {
+                ControlFlow::Fallthrough
+            }
+            (ControlFlow::LoopExit, _) | (_, ControlFlow::LoopExit) => ControlFlow::LoopExit,
+            (ControlFlow::Returns, ControlFlow::Returns) => ControlFlow::Returns,
+            (ControlFlow::Returns, ControlFlow::Diverges)
+            | (ControlFlow::Diverges, ControlFlow::Returns) => ControlFlow::Returns,
+            (ControlFlow::Diverges, ControlFlow::Diverges) => ControlFlow::Diverges,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +214,8 @@ pub struct TypeChecker {
     type_vars: Vec<Option<Type>>,
     return_ctx: Option<ReturnContext>,
     loop_depth: usize,
+    loop_breaks: Vec<bool>,
+    reachable: bool,
     loop_boundary: Option<&'static str>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -209,6 +232,8 @@ impl TypeChecker {
             type_vars: Vec::new(),
             return_ctx: None,
             loop_depth: 0,
+            loop_breaks: Vec::new(),
+            reachable: true,
             loop_boundary: None,
             diagnostics: Vec::new(),
         };
@@ -682,16 +707,20 @@ impl TypeChecker {
             label: format!("function `{}`", f.name),
         });
         let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_breaks = std::mem::take(&mut self.loop_breaks);
+        let prev_reach = std::mem::replace(&mut self.reachable, true);
         let prev_boundary = self.loop_boundary.take();
         let (body_ty, body_flow) = self.check_block_flow(&f.body, ret_ty == Type::Void);
         self.loop_depth = prev_loop;
+        self.loop_breaks = prev_breaks;
+        self.reachable = prev_reach;
         self.loop_boundary = prev_boundary;
         self.return_ctx = prev_ctx;
         self.pop_scope();
 
         if ret_ty != Type::Void && ret_ty != Type::Any {
-            if body_flow == ControlFlow::Returns {
-                // Every reachable path terminated via `return` (or `?`), already checked.
+            if body_flow.terminates_fn() {
+                // Every reachable path terminated via `return`, `?`, or divergence.
             } else {
                 let resolved_body = self.resolve(&body_ty);
                 let is_missing_return = f.body.tail.is_none()
@@ -731,11 +760,13 @@ impl TypeChecker {
 
     fn check_block_flow(&mut self, block: &Block, tail_is_stmt: bool) -> (Type, ControlFlow) {
         self.push_scope();
+        let saved_reach = self.reachable;
         let mut block_flow = ControlFlow::Fallthrough;
         for stmt in &block.stmts {
             let stmt_flow = self.check_stmt_flow(stmt);
             if block_flow == ControlFlow::Fallthrough && stmt_flow != ControlFlow::Fallthrough {
                 block_flow = stmt_flow;
+                self.reachable = false;
             }
         }
         let result = if let Some(tail) = &block.tail {
@@ -753,6 +784,7 @@ impl TypeChecker {
         } else {
             (Type::Void, ControlFlow::Fallthrough)
         };
+        self.reachable = saved_reach;
         self.pop_scope();
         result
     }
@@ -986,7 +1018,7 @@ impl TypeChecker {
                 ControlFlow::Returns
             }
             StmtKind::While { cond, body } => {
-                let cty = self.check_expr(cond);
+                let (cty, cond_flow) = self.check_expr_flow(cond, false);
                 if self.unify(&Type::Bool, &cty).is_err() {
                     let shown = self.resolve(&cty);
                     self.diagnostics.push(Diagnostic::error(
@@ -995,14 +1027,25 @@ impl TypeChecker {
                     ));
                 }
                 self.loop_depth += 1;
-                let _ = self.check_block_flow(body, true);
+                self.loop_breaks.push(false);
+                let (_, body_flow) = self.check_block_flow(body, true);
+                let had_reachable_break = self.loop_breaks.pop().unwrap_or(false);
                 self.loop_depth -= 1;
-                // A loop may execute 0 times or exit via `break`, so it never proves
-                // the enclosing function cannot fall through.
+
+                if cond_flow != ControlFlow::Fallthrough {
+                    return cond_flow;
+                }
+                if matches!(cond.kind, ExprKind::Bool(true)) && !had_reachable_break {
+                    if body_flow == ControlFlow::Returns {
+                        return ControlFlow::Returns;
+                    }
+                    return ControlFlow::Diverges;
+                }
                 ControlFlow::Fallthrough
             }
             StmtKind::For { var, iter, body } => {
-                let ity = self.check_expr(iter);
+                let (ity_raw, iter_flow) = self.check_expr_flow(iter, false);
+                let ity = self.resolve(&ity_raw);
                 let elem_ty = match ity {
                     Type::Range => Type::Int,
                     Type::List(t) => *t,
@@ -1018,9 +1061,14 @@ impl TypeChecker {
                 self.push_scope();
                 self.define_var(var.clone(), elem_ty, false);
                 self.loop_depth += 1;
+                self.loop_breaks.push(false);
                 let _ = self.check_block_flow(body, true);
+                self.loop_breaks.pop();
                 self.loop_depth -= 1;
                 self.pop_scope();
+                if iter_flow != ControlFlow::Fallthrough {
+                    return iter_flow;
+                }
                 ControlFlow::Fallthrough
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -1036,6 +1084,10 @@ impl TypeChecker {
                         "loop control statement used outside of a loop".to_string()
                     };
                     self.diagnostics.push(Diagnostic::error(msg, stmt.span));
+                } else if matches!(stmt.kind, StmtKind::Break) && self.reachable {
+                    if let Some(flag) = self.loop_breaks.last_mut() {
+                        *flag = true;
+                    }
                 }
                 ControlFlow::LoopExit
             }
@@ -1134,10 +1186,11 @@ impl TypeChecker {
                 Type::Map(Box::new(self.resolve(&k_ty)), Box::new(self.resolve(&v_ty)))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let t = self.check_expr(inner);
-                match op {
+                let (t_raw, flow) = self.check_expr_flow(inner, false);
+                let t = self.resolve(&t_raw);
+                let res_ty = match op {
                     UnaryOp::Neg => {
-                        if matches!(t, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
+                        if matches!(t, Type::Int | Type::Float | Type::Any | Type::Var(_) | Type::Never) {
                             t
                         } else {
                             self.diagnostics.push(Diagnostic::error(
@@ -1156,17 +1209,28 @@ impl TypeChecker {
                         }
                         Type::Bool
                     }
+                };
+                if flow != ControlFlow::Fallthrough {
+                    return (Type::Never, flow);
                 }
+                res_ty
             }
             ExprKind::Binary { op, left, right } => {
-                let lt = self.check_expr(left);
-                let rt = self.check_expr(right);
-                match op {
+                let (lt_raw, l_flow) = self.check_expr_flow(left, false);
+                let lt = self.resolve(&lt_raw);
+                let saved_reach = self.reachable;
+                if l_flow != ControlFlow::Fallthrough {
+                    self.reachable = false;
+                }
+                let (rt_raw, r_flow) = self.check_expr_flow(right, false);
+                self.reachable = saved_reach;
+                let rt = self.resolve(&rt_raw);
+                let is_short_circuit = matches!(op, BinaryOp::And | BinaryOp::Or);
+                let res_ty = match op {
                     BinaryOp::Add => {
                         if lt == Type::Str && rt == Type::Str {
-                            return (Type::Str, ControlFlow::Fallthrough);
-                        }
-                        if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
+                            Type::Str
+                        } else if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_) | Type::Never) {
                             if let Ok(merged) = self.unify(&lt, &rt) {
                                 merged
                             } else {
@@ -1185,7 +1249,7 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
+                        if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_) | Type::Never) {
                             if let Ok(merged) = self.unify(&lt, &rt) {
                                 merged
                             } else {
@@ -1213,7 +1277,7 @@ impl TypeChecker {
                         Type::Bool
                     }
                     BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                        if !matches!(lt, Type::Int | Type::Float | Type::Str | Type::Any | Type::Var(_))
+                        if !matches!(lt, Type::Int | Type::Float | Type::Str | Type::Any | Type::Var(_) | Type::Never)
                             || self.unify(&lt, &rt).is_err()
                         {
                             self.diagnostics.push(Diagnostic::error(
@@ -1234,7 +1298,14 @@ impl TypeChecker {
                         }
                         Type::Bool
                     }
+                };
+                if l_flow != ControlFlow::Fallthrough {
+                    return (Type::Never, l_flow);
                 }
+                if !is_short_circuit && r_flow != ControlFlow::Fallthrough {
+                    return (Type::Never, r_flow);
+                }
+                res_ty
             }
             ExprKind::Call { callee, args } => {
                 // Method call: `obj.method(args...)`
@@ -1271,16 +1342,32 @@ impl TypeChecker {
                         }
                     }
                 }
-                let callee_ty = self.check_expr(callee);
+                let (callee_raw, callee_flow) = self.check_expr_flow(callee, false);
+                let callee_ty = self.resolve(&callee_raw);
                 if let Type::Builtin(kind) = callee_ty {
-                    return (
-                        self.check_builtin_call(kind, args, expr.span),
-                        ControlFlow::Fallthrough,
-                    );
+                    let b_ty = self.check_builtin_call(kind, args, expr.span);
+                    return if callee_flow != ControlFlow::Fallthrough {
+                        (Type::Never, callee_flow)
+                    } else {
+                        (b_ty, ControlFlow::Fallthrough)
+                    };
                 }
-                let arg_tys: Vec<(Type, Span)> =
-                    args.iter().map(|a| (self.check_expr(a), a.span)).collect();
-                match callee_ty {
+                let mut call_flow = callee_flow;
+                let mut arg_tys: Vec<(Type, Span)> = Vec::with_capacity(args.len());
+                let saved_reach = self.reachable;
+                if call_flow != ControlFlow::Fallthrough {
+                    self.reachable = false;
+                }
+                for a in args {
+                    let (aty, aflow) = self.check_expr_flow(a, false);
+                    arg_tys.push((self.resolve(&aty), a.span));
+                    if call_flow == ControlFlow::Fallthrough && aflow != ControlFlow::Fallthrough {
+                        call_flow = aflow;
+                        self.reachable = false;
+                    }
+                }
+                self.reachable = saved_reach;
+                let ret_ty = match callee_ty {
                     Type::Fn { params, ret } => {
                         if params.len() != arg_tys.len() {
                             self.diagnostics.push(Diagnostic::error(
@@ -1313,7 +1400,11 @@ impl TypeChecker {
                         ));
                         Type::Any
                     }
+                };
+                if call_flow != ControlFlow::Fallthrough {
+                    return (Type::Never, call_flow);
                 }
+                ret_ty
             }
             ExprKind::Field { object, field } => {
                 let obj_ty = self.check_expr(object);
@@ -1620,13 +1711,7 @@ impl TypeChecker {
                 let (then_ty, then_flow) = self.check_block_flow(then_branch, stmt_position);
                 if let Some(eb) = else_branch {
                     let (else_ty, else_flow) = self.check_expr_flow(eb, stmt_position);
-                    let combined_flow = match (then_flow, else_flow) {
-                        (ControlFlow::Returns, ControlFlow::Returns) => ControlFlow::Returns,
-                        (ControlFlow::LoopExit, ControlFlow::LoopExit)
-                        | (ControlFlow::LoopExit, ControlFlow::Returns)
-                        | (ControlFlow::Returns, ControlFlow::LoopExit) => ControlFlow::LoopExit,
-                        _ => ControlFlow::Fallthrough,
-                    };
+                    let combined_flow = ControlFlow::combine_branches(then_flow, else_flow);
                     if combined_flow != ControlFlow::Fallthrough {
                         return (Type::Never, combined_flow);
                     }
@@ -1892,9 +1977,13 @@ impl TypeChecker {
                     kind: "spawn",
                 });
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+                let prev_breaks = std::mem::take(&mut self.loop_breaks);
+                let prev_reach = std::mem::replace(&mut self.reachable, true);
                 let prev_boundary = self.loop_boundary.replace("spawn");
                 let (tail_ty, body_flow) = self.check_block_flow(block, false);
                 self.loop_depth = prev_loop;
+                self.loop_breaks = prev_breaks;
+                self.reachable = prev_reach;
                 self.loop_boundary = prev_boundary;
                 let mut outcomes = match std::mem::replace(&mut self.return_ctx, prev_ctx) {
                     Some(ReturnContext::Inferred { outcomes, .. }) => outcomes,
@@ -1983,6 +2072,8 @@ impl TypeChecker {
         }
         let expected_ret = return_type.as_ref().map(|t| self.resolve_type(t));
         let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_breaks = std::mem::take(&mut self.loop_breaks);
+        let prev_reach = std::mem::replace(&mut self.reachable, true);
         let prev_boundary = self.loop_boundary.replace("closure");
 
         let final_ret = if let Some(exp) = expected_ret {
@@ -1994,8 +2085,8 @@ impl TypeChecker {
             self.return_ctx = prev_ctx;
 
             if exp != Type::Void && exp != Type::Any {
-                if body_flow == ControlFlow::Returns {
-                    // All paths returned via explicit `return` (already checked against `exp`).
+                if body_flow.terminates_fn() {
+                    // All paths returned via explicit `return` or diverged.
                 } else if matches!(&body.kind, ExprKind::Block(b) if b.tail.is_none()) {
                     self.diagnostics.push(
                         Diagnostic::error(
@@ -2032,6 +2123,8 @@ impl TypeChecker {
         };
 
         self.loop_depth = prev_loop;
+        self.loop_breaks = prev_breaks;
+        self.reachable = prev_reach;
         self.loop_boundary = prev_boundary;
         self.pop_scope();
 
@@ -3064,5 +3157,70 @@ mod tests {
 
         let ok_main_res = check_src("fn main() -> Void!Str { return Ok(println(\"hi\")) }");
         assert!(ok_main_res.is_empty(), "Result-returning main should be valid: {ok_main_res:?}");
+    }
+
+    #[test]
+    fn p2_literal_while_true_and_diverging_subexpressions() {
+        // P2: spawn { while true { return 7 } }
+        let ok_spawn = check_src(r#"
+            fn main() {
+                let task = spawn {
+                    while true {
+                        return 7
+                    }
+                }
+                let n: Int = join(task)
+            }
+        "#);
+        assert!(ok_spawn.is_empty(), "unexpected diagnostics for while true spawn: {ok_spawn:?}");
+
+        // Named function with while true { return 7 }
+        let ok_fn = check_src(r#"
+            fn seven() -> Int {
+                while true {
+                    return 7
+                }
+            }
+        "#);
+        assert!(ok_fn.is_empty(), "unexpected diagnostics for while true fn: {ok_fn:?}");
+
+        // Reachable break inside while true MUST still be rejected as possible fallthrough
+        let d_break = check_src(r#"
+            fn maybe(flag: Bool) -> Int {
+                while true {
+                    if flag { break }
+                    return 7
+                }
+            }
+        "#);
+        assert!(!d_break.is_empty(), "while true with reachable break must not satisfy Int return");
+
+        // Unreachable break after return does NOT make while true fall through
+        let ok_unreachable_break = check_src(r#"
+            fn always() -> Int {
+                while true {
+                    return 7
+                    break
+                }
+            }
+        "#);
+        assert!(ok_unreachable_break.is_empty(), "unreachable break should not cause fallthrough: {ok_unreachable_break:?}");
+
+        // Exhaustive returning branches inside call arguments
+        let ok_call_arg = check_src(r#"
+            fn sink(x: Int) {}
+            fn decide(flag: Bool) -> Int {
+                sink(if flag { return 1 } else { return 2 })
+            }
+        "#);
+        assert!(ok_call_arg.is_empty(), "diverging call argument should satisfy return: {ok_call_arg:?}");
+
+        // Short-circuit RHS returning does NOT prove enclosing function cannot fall through
+        let d_short_circuit = check_src(r#"
+            fn bad_sc(flag: Bool) -> Int {
+                let _ = flag && (if flag { return 1 } else { return 2 })
+            }
+        "#);
+        assert!(!d_short_circuit.is_empty(), "short-circuit RHS must not prove function returns");
     }
 }
