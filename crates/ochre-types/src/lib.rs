@@ -12,6 +12,7 @@ pub enum BuiltinKind {
     Len,
     Contains,
     Keys,
+    Channel,
     Send,
     Recv,
     Close,
@@ -31,6 +32,7 @@ impl fmt::Display for BuiltinKind {
             BuiltinKind::Len => "len",
             BuiltinKind::Contains => "contains",
             BuiltinKind::Keys => "keys",
+            BuiltinKind::Channel => "channel",
             BuiltinKind::Send => "send",
             BuiltinKind::Recv => "recv",
             BuiltinKind::Close => "close",
@@ -64,7 +66,11 @@ pub enum Type {
         ret: Box<Type>,
     },
     Builtin(BuiltinKind),
-    /// Polymorphic / unresolved hole (e.g., `None`, empty `[]`, `json_parse`, or error recovery).
+    /// Unification type variable (used for `channel()`, empty `[]`/`#{}`, `None`, `Ok`/`Err`).
+    Var(u32),
+    /// Bottom / diverging type (produced by `return`, `break`, `continue`, or exhaustive diverging branches).
+    Never,
+    /// Dynamic escape hatch (e.g., `json_parse`, `http_serve` request map, or error recovery).
     Any,
 }
 
@@ -89,6 +95,8 @@ impl fmt::Display for Type {
                 write!(f, "fn({}) -> {ret}", ps.join(", "))
             }
             Type::Builtin(b) => write!(f, "{b}"),
+            Type::Var(_) => write!(f, "_"),
+            Type::Never => write!(f, "Never"),
             Type::Any => write!(f, "_"),
         }
     }
@@ -96,7 +104,9 @@ impl fmt::Display for Type {
 
 impl Type {
     pub fn is_compatible(&self, other: &Type) -> bool {
-        if matches!(self, Type::Any) || matches!(other, Type::Any) {
+        if matches!(self, Type::Any | Type::Never | Type::Var(_))
+            || matches!(other, Type::Any | Type::Never | Type::Var(_))
+        {
             return true;
         }
         match (self, other) {
@@ -125,6 +135,27 @@ impl Type {
             _ => self == other,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlFlow {
+    /// Normal completion (may fall through to subsequent statements or produce a value).
+    Fallthrough,
+    /// Unconditionally exits the innermost loop (`break` or `continue`), NOT the enclosing function/task.
+    LoopExit,
+    /// Unconditionally returns from the enclosing function, closure, or `spawn` task.
+    Returns,
+}
+
+#[derive(Debug, Clone)]
+enum ReturnContext {
+    /// Function or annotated closure with a declared return type.
+    Expected { ty: Type, label: String },
+    /// Unannotated closure or `spawn` block whose return type is inferred from all exit paths.
+    Inferred {
+        outcomes: Vec<(Type, Span)>,
+        kind: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -159,9 +190,10 @@ pub struct TypeChecker {
     builtins: HashMap<String, BuiltinKind>,
     methods: HashMap<(String, String), (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, VarInfo>>,
-    current_return: Option<Type>,
-    spawn_returns: Option<Vec<(Type, Span)>>,
+    type_vars: Vec<Option<Type>>,
+    return_ctx: Option<ReturnContext>,
     loop_depth: usize,
+    loop_boundary: Option<&'static str>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -174,13 +206,157 @@ impl TypeChecker {
             builtins: HashMap::new(),
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
-            current_return: None,
-            spawn_returns: None,
+            type_vars: Vec::new(),
+            return_ctx: None,
             loop_depth: 0,
+            loop_boundary: None,
             diagnostics: Vec::new(),
         };
         checker.register_builtins();
         checker
+    }
+
+    fn fresh_var(&mut self) -> Type {
+        let id = self.type_vars.len() as u32;
+        self.type_vars.push(None);
+        Type::Var(id)
+    }
+
+    fn resolve(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Var(id) => {
+                if let Some(Some(bound)) = self.type_vars.get(*id as usize) {
+                    self.resolve(bound)
+                } else {
+                    Type::Var(*id)
+                }
+            }
+            Type::List(t) => Type::List(Box::new(self.resolve(t))),
+            Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Type::Option(t) => Type::Option(Box::new(self.resolve(t))),
+            Type::Result(ok, err) => {
+                Type::Result(Box::new(self.resolve(ok)), Box::new(self.resolve(err)))
+            }
+            Type::Task(t) => Type::Task(Box::new(self.resolve(t))),
+            Type::Channel(t) => Type::Channel(Box::new(self.resolve(t))),
+            Type::Fn { params, ret } => Type::Fn {
+                params: params.iter().map(|p| self.resolve(p)).collect(),
+                ret: Box::new(self.resolve(ret)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(&self, var_id: u32, ty: &Type) -> bool {
+        match self.resolve(ty) {
+            Type::Var(id) => id == var_id,
+            Type::List(t) | Type::Option(t) | Type::Task(t) | Type::Channel(t) => {
+                self.occurs(var_id, &t)
+            }
+            Type::Map(k, v) => self.occurs(var_id, &k) || self.occurs(var_id, &v),
+            Type::Result(ok, err) => self.occurs(var_id, &ok) || self.occurs(var_id, &err),
+            Type::Fn { params, ret } => {
+                params.iter().any(|p| self.occurs(var_id, p)) || self.occurs(var_id, &ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify two types, binding inference variables invariantly.
+    /// `Type::Never` unifies with any type to yield the other type.
+    /// `Type::Any` (dynamic JSON / error recovery) is compatible without poisoning `Type::Var`.
+    fn unify(&mut self, a: &Type, b: &Type) -> Result<Type, ()> {
+        let a = self.resolve(a);
+        let b = self.resolve(b);
+        if a == b {
+            return Ok(a);
+        }
+        match (a, b) {
+            (Type::Never, other) | (other, Type::Never) => Ok(other),
+            (Type::Any, other) | (other, Type::Any) => Ok(other),
+            (Type::Var(id1), Type::Var(id2)) => {
+                if id1 != id2 {
+                    self.type_vars[id1 as usize] = Some(Type::Var(id2));
+                }
+                Ok(Type::Var(id2))
+            }
+            (Type::Var(id), other) | (other, Type::Var(id)) => {
+                if self.occurs(id, &other) {
+                    return Err(());
+                }
+                self.type_vars[id as usize] = Some(other.clone());
+                Ok(other)
+            }
+            (Type::List(x), Type::List(y)) => Ok(Type::List(Box::new(self.unify(&x, &y)?))),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => Ok(Type::Map(
+                Box::new(self.unify(&k1, &k2)?),
+                Box::new(self.unify(&v1, &v2)?),
+            )),
+            (Type::Option(x), Type::Option(y)) => Ok(Type::Option(Box::new(self.unify(&x, &y)?))),
+            (Type::Result(ok1, e1), Type::Result(ok2, e2)) => Ok(Type::Result(
+                Box::new(self.unify(&ok1, &ok2)?),
+                Box::new(self.unify(&e1, &e2)?),
+            )),
+            (Type::Task(x), Type::Task(y)) => Ok(Type::Task(Box::new(self.unify(&x, &y)?))),
+            (Type::Channel(x), Type::Channel(y)) => {
+                Ok(Type::Channel(Box::new(self.unify(&x, &y)?)))
+            }
+            (
+                Type::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Type::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) => {
+                if p1.len() != p2.len() {
+                    return Err(());
+                }
+                let mut params = Vec::with_capacity(p1.len());
+                for (a, b) in p1.iter().zip(p2.iter()) {
+                    params.push(self.unify(a, b)?);
+                }
+                let ret = Box::new(self.unify(&r1, &r2)?);
+                Ok(Type::Fn { params, ret })
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn unify_outcomes(&mut self, outcomes: Vec<(Type, Span)>, kind: &str) -> Type {
+        let mut inferred = Type::Never;
+        for (ty, span) in outcomes {
+            let resolved = self.resolve(&ty);
+            if resolved == Type::Never {
+                continue;
+            }
+            if inferred == Type::Never {
+                inferred = resolved;
+            } else {
+                let prev = self.resolve(&inferred);
+                match self.unify(&prev, &resolved) {
+                    Ok(merged) => inferred = merged,
+                    Err(()) => {
+                        let shown_exp = self.resolve(&prev);
+                        let shown_got = self.resolve(&resolved);
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "conflicting return types in `{kind}` block: expected `{shown_exp}`, found `{shown_got}`"
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+        }
+        let final_ty = self.resolve(&inferred);
+        if final_ty == Type::Never {
+            Type::Void
+        } else {
+            final_ty
+        }
     }
 
     fn register_builtins(&mut self) {
@@ -318,6 +494,7 @@ impl TypeChecker {
             ("len", BuiltinKind::Len),
             ("contains", BuiltinKind::Contains),
             ("keys", BuiltinKind::Keys),
+            ("channel", BuiltinKind::Channel),
             ("send", BuiltinKind::Send),
             ("recv", BuiltinKind::Recv),
             ("close", BuiltinKind::Close),
@@ -406,12 +583,40 @@ impl TypeChecker {
                     self.enums.insert(e.name.clone(), EnumInfo { variants });
                 }
                 Item::Fn(f) => {
-                    let params = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+                    let params: Vec<Type> =
+                        f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
                     let ret = f
                         .return_type
                         .as_ref()
                         .map(|t| self.resolve_type(t))
                         .unwrap_or(Type::Void);
+                    if f.name == "main" {
+                        if !f.params.is_empty() {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "`main` function cannot take parameters",
+                                    f.name_span,
+                                )
+                                .with_help("use `args()` to read command-line arguments"),
+                            );
+                        }
+                        if !matches!(ret, Type::Void | Type::Result(_, _) | Type::Any) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "`main` must return `Void` or a `Result` (`T!E`), found `{ret}`"
+                                    ),
+                                    f.return_type
+                                        .as_ref()
+                                        .map(|t| t.span)
+                                        .unwrap_or(f.name_span),
+                                )
+                                .with_help(
+                                    "omit the return type for `Void`, or return `Void!Str` / `T!E` for fallible entrypoints",
+                                ),
+                            );
+                        }
+                    }
                     self.builtins.remove(&f.name);
                     self.functions.insert(f.name.clone(), (params, ret));
                 }
@@ -472,42 +677,91 @@ impl TypeChecker {
             self.define_var(p.name.clone(), ty, false);
         }
 
-        let prev_ret = self.current_return.replace(ret_ty.clone());
-        let prev_spawn = self.spawn_returns.take();
-        let body_ty = self.check_block(&f.body);
-        self.spawn_returns = prev_spawn;
-        self.current_return = prev_ret;
+        let prev_ctx = self.return_ctx.replace(ReturnContext::Expected {
+            ty: ret_ty.clone(),
+            label: format!("function `{}`", f.name),
+        });
+        let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_boundary = self.loop_boundary.take();
+        let (body_ty, body_flow) = self.check_block_flow(&f.body, ret_ty == Type::Void);
+        self.loop_depth = prev_loop;
+        self.loop_boundary = prev_boundary;
+        self.return_ctx = prev_ctx;
         self.pop_scope();
 
-        if ret_ty != Type::Void && f.body.tail.is_some() && !ret_ty.is_compatible(&body_ty) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    format!(
-                        "function `{}` expects return type `{ret_ty}`, found `{body_ty}`",
-                        f.name
-                    ),
-                    f.body.span,
-                )
-                .with_label(format!("expected `{ret_ty}`")),
-            );
+        if ret_ty != Type::Void && ret_ty != Type::Any {
+            if body_flow == ControlFlow::Returns {
+                // Every reachable path terminated via `return` (or `?`), already checked.
+            } else {
+                let resolved_body = self.resolve(&body_ty);
+                let is_missing_return = f.body.tail.is_none()
+                    || (resolved_body == Type::Void
+                        && f.body.tail.as_deref().is_some_and(|t| {
+                            matches!(
+                                t.kind,
+                                ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
+                            )
+                        }));
+                if is_missing_return {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "missing return statement in function `{}`: expected `{ret_ty}`, not all paths return a value",
+                                f.name
+                            ),
+                            f.body.span,
+                        )
+                        .with_label(format!("expected `{ret_ty}`")),
+                    );
+                } else if self.unify(&ret_ty, &body_ty).is_err() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "function `{}` expects return type `{ret_ty}`, found `{resolved_body}`",
+                                f.name
+                            ),
+                            f.body.tail.as_ref().map(|t| t.span).unwrap_or(f.body.span),
+                        )
+                        .with_label(format!("expected `{ret_ty}`")),
+                    );
+                }
+            }
         }
     }
 
-    fn check_block(&mut self, block: &Block) -> Type {
+    fn check_block_flow(&mut self, block: &Block, tail_is_stmt: bool) -> (Type, ControlFlow) {
         self.push_scope();
+        let mut block_flow = ControlFlow::Fallthrough;
         for stmt in &block.stmts {
-            self.check_stmt(stmt);
+            let stmt_flow = self.check_stmt_flow(stmt);
+            if block_flow == ControlFlow::Fallthrough && stmt_flow != ControlFlow::Fallthrough {
+                block_flow = stmt_flow;
+            }
         }
-        let ty = if let Some(tail) = &block.tail {
-            self.check_expr(tail)
+        let result = if let Some(tail) = &block.tail {
+            let (tail_ty, tail_flow) = self.check_expr_flow(tail, tail_is_stmt);
+            if block_flow != ControlFlow::Fallthrough {
+                // Tail is unreachable; do not let it pollute inferred return types.
+                (Type::Never, block_flow)
+            } else if tail_flow != ControlFlow::Fallthrough {
+                (Type::Never, tail_flow)
+            } else {
+                (tail_ty, ControlFlow::Fallthrough)
+            }
+        } else if block_flow != ControlFlow::Fallthrough {
+            (Type::Never, block_flow)
         } else {
-            Type::Void
+            (Type::Void, ControlFlow::Fallthrough)
         };
         self.pop_scope();
-        ty
+        result
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
+        let _ = self.check_stmt_flow(stmt);
+    }
+
+    fn check_stmt_flow(&mut self, stmt: &Stmt) -> ControlFlow {
         match &stmt.kind {
             StmtKind::Let {
                 name,
@@ -515,13 +769,14 @@ impl TypeChecker {
                 ty,
                 value,
             } => {
-                let val_ty = self.check_expr(value);
+                let (val_ty, val_flow) = self.check_expr_flow(value, false);
                 let final_ty = if let Some(ann) = ty {
                     let ann_ty = self.resolve_type(ann);
-                    if !ann_ty.is_compatible(&val_ty) {
+                    if self.unify(&ann_ty, &val_ty).is_err() {
+                        let shown = self.resolve(&val_ty);
                         self.diagnostics.push(
                             Diagnostic::error(
-                                format!("type mismatch: expected `{ann_ty}`, found `{val_ty}`"),
+                                format!("type mismatch: expected `{ann_ty}`, found `{shown}`"),
                                 value.span,
                             )
                             .with_label(format!("expected `{ann_ty}`")),
@@ -529,12 +784,13 @@ impl TypeChecker {
                     }
                     ann_ty
                 } else {
-                    val_ty
+                    self.resolve(&val_ty)
                 };
                 self.define_var(name.clone(), final_ty, *mutable);
+                val_flow
             }
             StmtKind::Assign { target, op, value } => {
-                let val_ty = self.check_expr(value);
+                let (val_ty, val_flow) = self.check_expr_flow(value, false);
                 match target {
                     AssignTarget::Ident(name, span) => {
                         if let Some(info) = self.lookup_var(name).cloned() {
@@ -548,20 +804,20 @@ impl TypeChecker {
                                     .with_help(format!("declare `{name}` with `var` to make it mutable")),
                                 );
                             }
-                            if !info.ty.is_compatible(&val_ty) {
+                            if self.unify(&info.ty, &val_ty).is_err() {
+                                let shown_t = self.resolve(&info.ty);
+                                let shown_v = self.resolve(&val_ty);
                                 self.diagnostics.push(Diagnostic::error(
-                                    format!(
-                                        "cannot assign `{val_ty}` to `{name}` of type `{}`",
-                                        info.ty
-                                    ),
+                                    format!("cannot assign `{shown_v}` to `{name}` of type `{shown_t}`"),
                                     value.span,
                                 ));
                             }
+                            let resolved_t = self.resolve(&info.ty);
                             if *op != AssignOp::Assign
-                                && !matches!(info.ty, Type::Int | Type::Float | Type::Any)
+                                && !matches!(resolved_t, Type::Int | Type::Float | Type::Any | Type::Var(_))
                             {
                                 self.diagnostics.push(Diagnostic::error(
-                                    format!("compound assignment not supported for `{}`", info.ty),
+                                    format!("compound assignment not supported for `{resolved_t}`"),
                                     *span,
                                 ));
                             }
@@ -582,10 +838,11 @@ impl TypeChecker {
                         if let Type::Struct(sname) = obj_ty {
                             if let Some(sinfo) = self.structs.get(&sname) {
                                 if let Some(fty) = sinfo.fields.get(field).cloned() {
-                                    if !fty.is_compatible(&val_ty) {
+                                    if self.unify(&fty, &val_ty).is_err() {
+                                        let shown_v = self.resolve(&val_ty);
                                         self.diagnostics.push(Diagnostic::error(
                                             format!(
-                                                "field `{sname}.{field}` has type `{fty}`, found `{val_ty}`"
+                                                "field `{sname}.{field}` has type `{fty}`, found `{shown_v}`"
                                             ),
                                             value.span,
                                         ));
@@ -622,46 +879,60 @@ impl TypeChecker {
                         let idx_ty = self.check_expr(index);
                         match obj_ty {
                             Type::List(elem) => {
-                                if !Type::Int.is_compatible(&idx_ty) {
+                                if self.unify(&Type::Int, &idx_ty).is_err() {
+                                    let shown = self.resolve(&idx_ty);
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("list index must be `Int`, found `{idx_ty}`"),
+                                        format!("list index must be `Int`, found `{shown}`"),
                                         index.span,
                                     ));
                                 }
-                                if !elem.is_compatible(&val_ty) {
+                                if self.unify(&elem, &val_ty).is_err() {
+                                    let shown_e = self.resolve(&elem);
+                                    let shown_v = self.resolve(&val_ty);
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("list expects `{elem}`, found `{val_ty}`"),
+                                        format!("list expects `{shown_e}`, found `{shown_v}`"),
                                         value.span,
                                     ));
                                 }
+                                let resolved_e = self.resolve(&elem);
                                 if *op != AssignOp::Assign
-                                    && !matches!(*elem, Type::Int | Type::Float | Type::Any)
+                                    && !matches!(
+                                        resolved_e,
+                                        Type::Int | Type::Float | Type::Any | Type::Var(_)
+                                    )
                                 {
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("compound assignment not supported for `{elem}`"),
+                                        format!("compound assignment not supported for `{resolved_e}`"),
                                         *span,
                                     ));
                                 }
                             }
                             Type::Map(k, v) => {
-                                if !k.is_compatible(&idx_ty) {
+                                if self.unify(&k, &idx_ty).is_err() {
+                                    let shown_k = self.resolve(&k);
+                                    let shown_i = self.resolve(&idx_ty);
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("map key must be `{k}`, found `{idx_ty}`"),
+                                        format!("map key must be `{shown_k}`, found `{shown_i}`"),
                                         index.span,
                                     ));
                                 }
-                                if !v.is_compatible(&val_ty) {
-                                    self.diagnostics.push(Diagnostic::error(
-                                        format!("map value must be `{v}`, found `{val_ty}`"),
-                                        value.span,
-                                    ));
+                                if *op != AssignOp::Assign {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "compound assignment is not supported for `Map` indexing",
+                                            *span,
+                                        )
+                                        .with_help(
+                                            "map indexing returns an `Option`; update explicitly with `m[k] = (m[k] ?? default) + value`",
+                                        ),
+                                    );
                                 }
-                                if *op != AssignOp::Assign
-                                    && !matches!(*v, Type::Int | Type::Float | Type::Any)
-                                {
+                                if self.unify(&v, &val_ty).is_err() {
+                                    let shown_v = self.resolve(&v);
+                                    let shown_got = self.resolve(&val_ty);
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("compound assignment not supported for `{v}`"),
-                                        *span,
+                                        format!("map value must be `{shown_v}`, found `{shown_got}`"),
+                                        value.span,
                                     ));
                                 }
                             }
@@ -675,42 +946,60 @@ impl TypeChecker {
                         }
                     }
                 }
+                val_flow
             }
             StmtKind::Return(expr) => {
                 let got = expr
                     .as_ref()
                     .map(|e| self.check_expr(e))
                     .unwrap_or(Type::Void);
-                if let Some(ref mut spawn_rets) = self.spawn_returns {
-                    spawn_rets.push((got, stmt.span));
-                } else if let Some(expected) = self.current_return.clone() {
-                    if !expected.is_compatible(&got) {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                format!("return type mismatch: expected `{expected}`, found `{got}`"),
-                                stmt.span,
-                            )
-                            .with_label(format!("expected `{expected}`")),
-                        );
+                match self.return_ctx.take() {
+                    Some(ReturnContext::Inferred { mut outcomes, kind }) => {
+                        outcomes.push((got, stmt.span));
+                        self.return_ctx = Some(ReturnContext::Inferred { outcomes, kind });
                     }
-                } else {
-                    self.diagnostics.push(Diagnostic::error(
-                        "`return` used outside of a function",
-                        stmt.span,
-                    ));
+                    Some(ReturnContext::Expected { ty: expected, label }) => {
+                        let check_res = self.unify(&expected, &got);
+                        self.return_ctx = Some(ReturnContext::Expected {
+                            ty: expected.clone(),
+                            label,
+                        });
+                        if check_res.is_err() {
+                            let shown_exp = self.resolve(&expected);
+                            let shown_got = self.resolve(&got);
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!("return type mismatch: expected `{shown_exp}`, found `{shown_got}`"),
+                                    stmt.span,
+                                )
+                                .with_label(format!("expected `{shown_exp}`")),
+                            );
+                        }
+                    }
+                    None => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "`return` used outside of a function",
+                            stmt.span,
+                        ));
+                    }
                 }
+                ControlFlow::Returns
             }
             StmtKind::While { cond, body } => {
                 let cty = self.check_expr(cond);
-                if !Type::Bool.is_compatible(&cty) {
+                if self.unify(&Type::Bool, &cty).is_err() {
+                    let shown = self.resolve(&cty);
                     self.diagnostics.push(Diagnostic::error(
-                        format!("`while` condition must be `Bool`, found `{cty}`"),
+                        format!("`while` condition must be `Bool`, found `{shown}`"),
                         cond.span,
                     ));
                 }
                 self.loop_depth += 1;
-                self.check_block(body);
+                let _ = self.check_block_flow(body, true);
                 self.loop_depth -= 1;
+                // A loop may execute 0 times or exit via `break`, so it never proves
+                // the enclosing function cannot fall through.
+                ControlFlow::Fallthrough
             }
             StmtKind::For { var, iter, body } => {
                 let ity = self.check_expr(iter);
@@ -729,26 +1018,41 @@ impl TypeChecker {
                 self.push_scope();
                 self.define_var(var.clone(), elem_ty, false);
                 self.loop_depth += 1;
-                self.check_block(body);
+                let _ = self.check_block_flow(body, true);
                 self.loop_depth -= 1;
                 self.pop_scope();
+                ControlFlow::Fallthrough
             }
             StmtKind::Break | StmtKind::Continue => {
                 if self.loop_depth == 0 {
-                    self.diagnostics.push(Diagnostic::error(
-                        "loop control statement used outside of a loop",
-                        stmt.span,
-                    ));
+                    let kw = if matches!(stmt.kind, StmtKind::Break) {
+                        "break"
+                    } else {
+                        "continue"
+                    };
+                    let msg = if let Some(boundary) = self.loop_boundary {
+                        format!("`{kw}` cannot target a loop outside a `{boundary}` block")
+                    } else {
+                        "loop control statement used outside of a loop".to_string()
+                    };
+                    self.diagnostics.push(Diagnostic::error(msg, stmt.span));
                 }
+                ControlFlow::LoopExit
             }
             StmtKind::Expr(e) => {
-                self.check_expr(e);
+                let (_ty, flow) = self.check_expr_flow(e, true);
+                flow
             }
         }
     }
 
     fn check_expr(&mut self, expr: &Expr) -> Type {
-        match &expr.kind {
+        let ty = self.check_expr_flow(expr, false).0;
+        self.resolve(&ty)
+    }
+
+    fn check_expr_flow(&mut self, expr: &Expr, stmt_position: bool) -> (Type, ControlFlow) {
+        let ty = match &expr.kind {
             ExprKind::Int(_) => Type::Int,
             ExprKind::Float(_) => Type::Float,
             ExprKind::Bool(_) => Type::Bool,
@@ -762,17 +1066,20 @@ impl TypeChecker {
                 Type::Str
             }
             ExprKind::Ident(name) => {
-                if let Some(info) = self.lookup_var(name) {
-                    return info.ty.clone();
+                if let Some(info) = self.lookup_var(name).cloned() {
+                    return (self.resolve(&info.ty), ControlFlow::Fallthrough);
                 }
                 if let Some(&kind) = self.builtins.get(name) {
-                    return Type::Builtin(kind);
+                    return (Type::Builtin(kind), ControlFlow::Fallthrough);
                 }
                 if let Some((params, ret)) = self.functions.get(name) {
-                    return Type::Fn {
-                        params: params.clone(),
-                        ret: Box::new(ret.clone()),
-                    };
+                    return (
+                        Type::Fn {
+                            params: params.clone(),
+                            ret: Box::new(ret.clone()),
+                        },
+                        ControlFlow::Fallthrough,
+                    );
                 }
                 self.diagnostics.push(
                     Diagnostic::error(format!("undefined identifier `{name}`"), expr.span)
@@ -781,50 +1088,56 @@ impl TypeChecker {
                 Type::Any
             }
             ExprKind::List(elems) => {
-                let mut elem_ty = Type::Any;
+                let mut elem_ty = self.fresh_var();
                 for e in elems {
                     let t = self.check_expr(e);
-                    if elem_ty == Type::Any {
-                        elem_ty = t;
-                    } else if !elem_ty.is_compatible(&t) {
+                    if self.unify(&elem_ty, &t).is_err() {
+                        let shown_e = self.resolve(&elem_ty);
+                        let shown_t = self.resolve(&t);
                         self.diagnostics.push(Diagnostic::error(
-                            format!("list element type mismatch: expected `{elem_ty}`, found `{t}`"),
+                            format!("list element type mismatch: expected `{shown_e}`, found `{shown_t}`"),
                             e.span,
                         ));
+                    } else {
+                        elem_ty = self.resolve(&elem_ty);
                     }
                 }
-                Type::List(Box::new(elem_ty))
+                Type::List(Box::new(self.resolve(&elem_ty)))
             }
             ExprKind::Map(entries) => {
-                let mut k_ty = Type::Any;
-                let mut v_ty = Type::Any;
+                let mut k_ty = self.fresh_var();
+                let mut v_ty = self.fresh_var();
                 for (k, v) in entries {
                     let kt = self.check_expr(k);
                     let vt = self.check_expr(v);
-                    if k_ty == Type::Any {
-                        k_ty = kt;
-                    } else if !k_ty.is_compatible(&kt) {
+                    if self.unify(&k_ty, &kt).is_err() {
+                        let shown_k = self.resolve(&k_ty);
+                        let shown_got = self.resolve(&kt);
                         self.diagnostics.push(Diagnostic::error(
-                            format!("map key mismatch: expected `{k_ty}`, found `{kt}`"),
+                            format!("map key mismatch: expected `{shown_k}`, found `{shown_got}`"),
                             k.span,
                         ));
+                    } else {
+                        k_ty = self.resolve(&k_ty);
                     }
-                    if v_ty == Type::Any {
-                        v_ty = vt;
-                    } else if !v_ty.is_compatible(&vt) {
+                    if self.unify(&v_ty, &vt).is_err() {
+                        let shown_v = self.resolve(&v_ty);
+                        let shown_got = self.resolve(&vt);
                         self.diagnostics.push(Diagnostic::error(
-                            format!("map value mismatch: expected `{v_ty}`, found `{vt}`"),
+                            format!("map value mismatch: expected `{shown_v}`, found `{shown_got}`"),
                             v.span,
                         ));
+                    } else {
+                        v_ty = self.resolve(&v_ty);
                     }
                 }
-                Type::Map(Box::new(k_ty), Box::new(v_ty))
+                Type::Map(Box::new(self.resolve(&k_ty)), Box::new(self.resolve(&v_ty)))
             }
             ExprKind::Unary { op, expr: inner } => {
                 let t = self.check_expr(inner);
                 match op {
                     UnaryOp::Neg => {
-                        if matches!(t, Type::Int | Type::Float | Type::Any) {
+                        if matches!(t, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
                             t
                         } else {
                             self.diagnostics.push(Diagnostic::error(
@@ -835,7 +1148,7 @@ impl TypeChecker {
                         }
                     }
                     UnaryOp::Not => {
-                        if !Type::Bool.is_compatible(&t) {
+                        if self.unify(&Type::Bool, &t).is_err() {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("logical `!` expects `Bool`, found `{t}`"),
                                 expr.span,
@@ -851,10 +1164,18 @@ impl TypeChecker {
                 match op {
                     BinaryOp::Add => {
                         if lt == Type::Str && rt == Type::Str {
-                            return Type::Str;
+                            return (Type::Str, ControlFlow::Fallthrough);
                         }
-                        if matches!(lt, Type::Int | Type::Float | Type::Any) && lt.is_compatible(&rt) {
-                            if lt == Type::Any { rt } else { lt }
+                        if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
+                            if let Ok(merged) = self.unify(&lt, &rt) {
+                                merged
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("cannot apply `+` to `{lt}` and `{rt}`"),
+                                    expr.span,
+                                ));
+                                Type::Any
+                            }
                         } else {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("cannot apply `+` to `{lt}` and `{rt}`"),
@@ -864,8 +1185,16 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        if matches!(lt, Type::Int | Type::Float | Type::Any) && lt.is_compatible(&rt) {
-                            if lt == Type::Any { rt } else { lt }
+                        if matches!(lt, Type::Int | Type::Float | Type::Any | Type::Var(_)) {
+                            if let Ok(merged) = self.unify(&lt, &rt) {
+                                merged
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("arithmetic operator requires matching numeric types, found `{lt}` and `{rt}`"),
+                                    expr.span,
+                                ));
+                                Type::Any
+                            }
                         } else {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("arithmetic operator requires matching numeric types, found `{lt}` and `{rt}`"),
@@ -875,7 +1204,7 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
-                        if !lt.is_compatible(&rt) {
+                        if self.unify(&lt, &rt).is_err() {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("cannot compare `{lt}` and `{rt}`"),
                                 expr.span,
@@ -884,8 +1213,8 @@ impl TypeChecker {
                         Type::Bool
                     }
                     BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                        if !matches!(lt, Type::Int | Type::Float | Type::Str | Type::Any)
-                            || !lt.is_compatible(&rt)
+                        if !matches!(lt, Type::Int | Type::Float | Type::Str | Type::Any | Type::Var(_))
+                            || self.unify(&lt, &rt).is_err()
                         {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("cannot order-compare `{lt}` and `{rt}`"),
@@ -895,7 +1224,9 @@ impl TypeChecker {
                         Type::Bool
                     }
                     BinaryOp::And | BinaryOp::Or => {
-                        if !Type::Bool.is_compatible(&lt) || !Type::Bool.is_compatible(&rt) {
+                        if self.unify(&Type::Bool, &lt).is_err()
+                            || self.unify(&Type::Bool, &rt).is_err()
+                        {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("logical operator expects `Bool`, found `{lt}` and `{rt}`"),
                                 expr.span,
@@ -936,13 +1267,16 @@ impl TypeChecker {
                                     }
                                 }
                             }
-                            return ret;
+                            return (ret, ControlFlow::Fallthrough);
                         }
                     }
                 }
                 let callee_ty = self.check_expr(callee);
                 if let Type::Builtin(kind) = callee_ty {
-                    return self.check_builtin_call(kind, args, expr.span);
+                    return (
+                        self.check_builtin_call(kind, args, expr.span),
+                        ControlFlow::Fallthrough,
+                    );
                 }
                 let arg_tys: Vec<(Type, Span)> =
                     args.iter().map(|a| (self.check_expr(a), a.span)).collect();
@@ -959,15 +1293,17 @@ impl TypeChecker {
                             ));
                         } else {
                             for (p, (a, aspan)) in params.iter().zip(arg_tys.iter()) {
-                                if !p.is_compatible(a) {
+                                if self.unify(p, a).is_err() {
+                                    let shown_p = self.resolve(p);
+                                    let shown_a = self.resolve(a);
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("argument type mismatch: expected `{p}`, found `{a}`"),
+                                        format!("argument type mismatch: expected `{shown_p}`, found `{shown_a}`"),
                                         *aspan,
                                     ));
                                 }
                             }
                         }
-                        *ret
+                        self.resolve(&ret)
                     }
                     Type::Any => Type::Any,
                     other => {
@@ -985,7 +1321,7 @@ impl TypeChecker {
                     Type::Struct(sname) => {
                         if let Some(sinfo) = self.structs.get(&sname) {
                             if let Some(fty) = sinfo.fields.get(field) {
-                                return fty.clone();
+                                return (fty.clone(), ControlFlow::Fallthrough);
                             }
                             self.diagnostics.push(Diagnostic::error(
                                 format!("struct `{sname}` has no field `{field}`"),
@@ -1009,22 +1345,25 @@ impl TypeChecker {
                 let idx_ty = self.check_expr(index);
                 match obj_ty {
                     Type::List(elem) => {
-                        if !Type::Int.is_compatible(&idx_ty) {
+                        if self.unify(&Type::Int, &idx_ty).is_err() {
+                            let shown = self.resolve(&idx_ty);
                             self.diagnostics.push(Diagnostic::error(
-                                format!("list index must be `Int`, found `{idx_ty}`"),
+                                format!("list index must be `Int`, found `{shown}`"),
                                 index.span,
                             ));
                         }
-                        *elem
+                        self.resolve(&elem)
                     }
                     Type::Map(k, v) => {
-                        if !k.is_compatible(&idx_ty) {
+                        if self.unify(&k, &idx_ty).is_err() {
+                            let shown_k = self.resolve(&k);
+                            let shown_i = self.resolve(&idx_ty);
                             self.diagnostics.push(Diagnostic::error(
-                                format!("map key must be `{k}`, found `{idx_ty}`"),
+                                format!("map key must be `{shown_k}`, found `{shown_i}`"),
                                 index.span,
                             ));
                         }
-                        Type::Option(v)
+                        Type::Option(Box::new(self.resolve(&v)))
                     }
                     Type::Any => Type::Any,
                     other => {
@@ -1042,17 +1381,19 @@ impl TypeChecker {
                         format!("unknown struct `{name}`"),
                         expr.span,
                     ));
-                    return Type::Any;
+                    return (Type::Any, ControlFlow::Fallthrough);
                 };
                 let mut seen = HashSet::new();
                 for (fname, fexpr) in fields {
                     let fty = self.check_expr(fexpr);
                     seen.insert(fname.clone());
                     if let Some(expected) = sinfo.fields.get(fname) {
-                        if !expected.is_compatible(&fty) {
+                        if self.unify(expected, &fty).is_err() {
+                            let shown_e = self.resolve(expected);
+                            let shown_f = self.resolve(&fty);
                             self.diagnostics.push(Diagnostic::error(
                                 format!(
-                                    "field `{name}.{fname}` expects `{expected}`, found `{fty}`"
+                                    "field `{name}.{fname}` expects `{shown_e}`, found `{shown_f}`"
                                 ),
                                 fexpr.span,
                             ));
@@ -1084,14 +1425,14 @@ impl TypeChecker {
                         format!("unknown enum `{enum_name}`"),
                         expr.span,
                     ));
-                    return Type::Any;
+                    return (Type::Any, ControlFlow::Fallthrough);
                 };
                 let Some(expected_tys) = einfo.variants.get(variant) else {
                     self.diagnostics.push(Diagnostic::error(
                         format!("enum `{enum_name}` has no variant `{variant}`"),
                         expr.span,
                     ));
-                    return Type::Enum(enum_name.clone());
+                    return (Type::Enum(enum_name.clone()), ControlFlow::Fallthrough);
                 };
                 if expected_tys.len() != args.len() {
                     self.diagnostics.push(Diagnostic::error(
@@ -1118,45 +1459,101 @@ impl TypeChecker {
                 Type::Enum(enum_name.clone())
             }
             ExprKind::Some(inner) => Type::Option(Box::new(self.check_expr(inner))),
-            ExprKind::None => Type::Option(Box::new(Type::Any)),
+            ExprKind::None => Type::Option(Box::new(self.fresh_var())),
             ExprKind::Ok(inner) => {
-                Type::Result(Box::new(self.check_expr(inner)), Box::new(Type::Any))
+                Type::Result(Box::new(self.check_expr(inner)), Box::new(self.fresh_var()))
             }
             ExprKind::Err(inner) => {
-                Type::Result(Box::new(Type::Any), Box::new(self.check_expr(inner)))
+                Type::Result(Box::new(self.fresh_var()), Box::new(self.check_expr(inner)))
             }
             ExprKind::Try(inner) => {
                 let ty = self.check_expr(inner);
                 match ty {
                     Type::Option(ok) => {
-                        if !matches!(self.current_return, Some(Type::Option(_)) | Some(Type::Any)) {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "`?` on `Option` requires enclosing function to return an `Option` (`T?`)",
-                                    expr.span,
-                                )
-                                .with_help("use `??` to provide a fallback value instead"),
-                            );
-                        }
-                        *ok
-                    }
-                    Type::Result(ok, err) => {
-                        match &self.current_return {
-                            Some(Type::Result(_, ret_err)) if ret_err.is_compatible(&err) => {}
-                            Some(Type::Any) => {}
-                            _ => {
+                        match self.return_ctx.take() {
+                            Some(ReturnContext::Inferred { mut outcomes, kind }) => {
+                                let opt_ty = Type::Option(Box::new(self.fresh_var()));
+                                outcomes.push((opt_ty, expr.span));
+                                self.return_ctx =
+                                    Some(ReturnContext::Inferred { outcomes, kind });
+                            }
+                            Some(ReturnContext::Expected { ty: exp, label }) => {
+                                let exp_resolved = self.resolve(&exp);
+                                let ok_compat = matches!(
+                                    exp_resolved,
+                                    Type::Option(_) | Type::Any | Type::Var(_)
+                                );
+                                self.return_ctx =
+                                    Some(ReturnContext::Expected { ty: exp, label });
+                                if !ok_compat {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            "`?` on `Option` requires enclosing function to return an `Option` (`T?`)",
+                                            expr.span,
+                                        )
+                                        .with_help("use `??` to provide a fallback value instead"),
+                                    );
+                                }
+                            }
+                            None => {
                                 self.diagnostics.push(
                                     Diagnostic::error(
-                                        format!("`?` cannot propagate error `{err}` in this function"),
+                                        "`?` on `Option` requires enclosing function, closure, or `spawn` returning `T?`",
                                         expr.span,
                                     )
-                                    .with_help("ensure the function returns a compatible `T!E` Result type"),
+                                    .with_help("use `??` to provide a fallback value instead"),
                                 );
                             }
                         }
                         *ok
                     }
-                    Type::Any => Type::Any,
+                    Type::Result(ok, err) => {
+                        match self.return_ctx.take() {
+                            Some(ReturnContext::Inferred { mut outcomes, kind }) => {
+                                let res_ty = Type::Result(Box::new(self.fresh_var()), err);
+                                outcomes.push((res_ty, expr.span));
+                                self.return_ctx =
+                                    Some(ReturnContext::Inferred { outcomes, kind });
+                            }
+                            Some(ReturnContext::Expected { ty: exp, label }) => {
+                                let exp_resolved = self.resolve(&exp);
+                                let ok_compat = match &exp_resolved {
+                                    Type::Result(_, ret_err) => self.unify(ret_err, &err).is_ok(),
+                                    Type::Any | Type::Var(_) => true,
+                                    _ => false,
+                                };
+                                self.return_ctx =
+                                    Some(ReturnContext::Expected { ty: exp, label });
+                                if !ok_compat {
+                                    let shown_err = self.resolve(&err);
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            format!(
+                                                "`?` cannot propagate error `{shown_err}` in this function"
+                                            ),
+                                            expr.span,
+                                        )
+                                        .with_help(
+                                            "ensure the function returns a compatible `T!E` Result type",
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                let shown_err = self.resolve(&err);
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "`?` cannot propagate error `{shown_err}` outside a function, closure, or `spawn` block"
+                                        ),
+                                        expr.span,
+                                    ),
+                                );
+                            }
+                        }
+                        *ok
+                    }
+                    Type::Any | Type::Var(_) => Type::Any,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`?` can only be applied to `Option` or `Result`, found `{other}`"),
@@ -1171,15 +1568,20 @@ impl TypeChecker {
                 let rt = self.check_expr(right);
                 match lt {
                     Type::Option(inner) | Type::Result(inner, _) => {
-                        if !inner.is_compatible(&rt) {
-                            self.diagnostics.push(Diagnostic::error(
-                                format!("`??` fallback type mismatch: expected `{inner}`, found `{rt}`"),
-                                right.span,
-                            ));
+                        match self.unify(&inner, &rt) {
+                            Ok(merged) => merged,
+                            Err(()) => {
+                                let shown_i = self.resolve(&inner);
+                                let shown_r = self.resolve(&rt);
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("`??` fallback type mismatch: expected `{shown_i}`, found `{shown_r}`"),
+                                    right.span,
+                                ));
+                                shown_i
+                            }
                         }
-                        if *inner == Type::Any { rt } else { *inner }
                     }
-                    Type::Any => rt,
+                    Type::Any | Type::Var(_) => rt,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`??` requires `Option` or `Result` on left, found `{other}`"),
@@ -1192,9 +1594,11 @@ impl TypeChecker {
             ExprKind::Range { start, end } => {
                 let st = self.check_expr(start);
                 let et = self.check_expr(end);
-                if !Type::Int.is_compatible(&st) || !Type::Int.is_compatible(&et) {
+                if self.unify(&Type::Int, &st).is_err() || self.unify(&Type::Int, &et).is_err() {
+                    let shown_s = self.resolve(&st);
+                    let shown_e = self.resolve(&et);
                     self.diagnostics.push(Diagnostic::error(
-                        format!("range bounds must be `Int`, found `{st}` and `{et}`"),
+                        format!("range bounds must be `Int`, found `{shown_s}` and `{shown_e}`"),
                         expr.span,
                     ));
                 }
@@ -1206,31 +1610,54 @@ impl TypeChecker {
                 else_branch,
             } => {
                 let cty = self.check_expr(cond);
-                if !Type::Bool.is_compatible(&cty) {
+                if self.unify(&Type::Bool, &cty).is_err() {
+                    let shown = self.resolve(&cty);
                     self.diagnostics.push(Diagnostic::error(
-                        format!("`if` condition must be `Bool`, found `{cty}`"),
+                        format!("`if` condition must be `Bool`, found `{shown}`"),
                         cond.span,
                     ));
                 }
-                let then_ty = self.check_block(then_branch);
+                let (then_ty, then_flow) = self.check_block_flow(then_branch, stmt_position);
                 if let Some(eb) = else_branch {
-                    let else_ty = self.check_expr(eb);
-                    if !then_ty.is_compatible(&else_ty) {
-                        self.diagnostics.push(Diagnostic::error(
-                            format!("`if` branches have incompatible types: `{then_ty}` vs `{else_ty}`"),
-                            expr.span,
-                        ));
+                    let (else_ty, else_flow) = self.check_expr_flow(eb, stmt_position);
+                    let combined_flow = match (then_flow, else_flow) {
+                        (ControlFlow::Returns, ControlFlow::Returns) => ControlFlow::Returns,
+                        (ControlFlow::LoopExit, ControlFlow::LoopExit)
+                        | (ControlFlow::LoopExit, ControlFlow::Returns)
+                        | (ControlFlow::Returns, ControlFlow::LoopExit) => ControlFlow::LoopExit,
+                        _ => ControlFlow::Fallthrough,
+                    };
+                    if combined_flow != ControlFlow::Fallthrough {
+                        return (Type::Never, combined_flow);
                     }
-                    if then_ty == Type::Any { else_ty } else { then_ty }
+                    let merged = match self.unify(&then_ty, &else_ty) {
+                        Ok(t) => t,
+                        Err(()) => {
+                            let shown_t = self.resolve(&then_ty);
+                            let shown_e = self.resolve(&else_ty);
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "`if` branches have incompatible types: `{shown_t}` vs `{shown_e}`"
+                                ),
+                                expr.span,
+                            ));
+                            shown_t
+                        }
+                    };
+                    return (merged, ControlFlow::Fallthrough);
                 } else {
-                    Type::Void
+                    return (Type::Void, ControlFlow::Fallthrough);
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
                 let scr_ty = self.check_expr(scrutinee);
-                let mut result_ty = Type::Any;
+                let mut result_ty = Type::Never;
                 let mut has_wildcard = false;
                 let mut covered_variants: HashSet<String> = HashSet::new();
+                let mut covered_true = false;
+                let mut covered_false = false;
+                let mut all_arms_return = !arms.is_empty();
+                let mut all_arms_diverge = !arms.is_empty();
 
                 for arm in arms {
                     self.push_scope();
@@ -1243,15 +1670,20 @@ impl TypeChecker {
                             self.define_var(name.clone(), scr_ty.clone(), false);
                         }
                         PatternKind::Int(_) => {
-                            if !Type::Int.is_compatible(&scr_ty) {
+                            if self.unify(&Type::Int, &scr_ty).is_err() {
                                 self.diagnostics.push(Diagnostic::error(
                                     format!("cannot match `Int` pattern against `{scr_ty}`"),
                                     arm.pattern.span,
                                 ));
                             }
                         }
-                        PatternKind::Bool(_) => {
-                            if !Type::Bool.is_compatible(&scr_ty) {
+                        PatternKind::Bool(b) => {
+                            if *b {
+                                covered_true = true;
+                            } else {
+                                covered_false = true;
+                            }
+                            if self.unify(&Type::Bool, &scr_ty).is_err() {
                                 self.diagnostics.push(Diagnostic::error(
                                     format!("cannot match `Bool` pattern against `{scr_ty}`"),
                                     arm.pattern.span,
@@ -1259,7 +1691,7 @@ impl TypeChecker {
                             }
                         }
                         PatternKind::Str(_) => {
-                            if !Type::Str.is_compatible(&scr_ty) {
+                            if self.unify(&Type::Str, &scr_ty).is_err() {
                                 self.diagnostics.push(Diagnostic::error(
                                     format!("cannot match `Str` pattern against `{scr_ty}`"),
                                     arm.pattern.span,
@@ -1324,23 +1756,59 @@ impl TypeChecker {
                         }
                     }
 
-                    let arm_ty = self.check_expr(&arm.body);
+                    let (arm_ty, arm_flow) = self.check_expr_flow(&arm.body, stmt_position);
                     self.pop_scope();
 
-                    if result_ty == Type::Any {
-                        result_ty = arm_ty;
-                    } else if !result_ty.is_compatible(&arm_ty) {
-                        self.diagnostics.push(Diagnostic::error(
-                            format!(
-                                "match arm type mismatch: expected `{result_ty}`, found `{arm_ty}`"
-                            ),
-                            arm.body.span,
-                        ));
+                    if arm_flow != ControlFlow::Returns {
+                        all_arms_return = false;
+                    }
+                    if arm_flow == ControlFlow::Fallthrough {
+                        all_arms_diverge = false;
+                        if result_ty == Type::Never {
+                            result_ty = arm_ty;
+                        } else if self.unify(&result_ty, &arm_ty).is_err() {
+                            let shown_r = self.resolve(&result_ty);
+                            let shown_a = self.resolve(&arm_ty);
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "match arm type mismatch: expected `{shown_r}`, found `{shown_a}`"
+                                ),
+                                arm.body.span,
+                            ));
+                        } else {
+                            result_ty = self.resolve(&result_ty);
+                        }
                     }
                 }
 
-                // Exhaustiveness checks
-                if !has_wildcard {
+                // Determine exhaustiveness for all scrutinee types
+                let is_exhaustive = if has_wildcard {
+                    true
+                } else {
+                    match &scr_ty {
+                        Type::Enum(ename) => {
+                            if let Some(einfo) = self.enums.get(ename) {
+                                einfo.variants.keys().all(|v| covered_variants.contains(v))
+                            } else {
+                                false
+                            }
+                        }
+                        Type::Option(_) => {
+                            covered_variants.contains("Some") && covered_variants.contains("None")
+                        }
+                        Type::Result(_, _) => {
+                            covered_variants.contains("Ok") && covered_variants.contains("Err")
+                        }
+                        Type::Bool => covered_true && covered_false,
+                        _ => false,
+                    }
+                };
+
+                let resolved_result = self.resolve(&result_ty);
+                let produces_value =
+                    !stmt_position || !matches!(resolved_result, Type::Void | Type::Never);
+
+                if !is_exhaustive {
                     match &scr_ty {
                         Type::Enum(ename) => {
                             if let Some(einfo) = self.enums.get(ename) {
@@ -1366,65 +1834,82 @@ impl TypeChecker {
                             }
                         }
                         Type::Option(_) => {
-                            if !covered_variants.contains("Some")
-                                || !covered_variants.contains("None")
-                            {
-                                self.diagnostics.push(
-                                    Diagnostic::error(
-                                        "non-exhaustive `match` on `Option` (must cover `Some` and `None`)",
-                                        expr.span,
-                                    ),
-                                );
-                            }
+                            self.diagnostics.push(Diagnostic::error(
+                                "non-exhaustive `match` on `Option` (must cover `Some` and `None`)",
+                                expr.span,
+                            ));
                         }
                         Type::Result(_, _) => {
-                            if !covered_variants.contains("Ok")
-                                || !covered_variants.contains("Err")
-                            {
-                                self.diagnostics.push(
-                                    Diagnostic::error(
-                                        "non-exhaustive `match` on `Result` (must cover `Ok` and `Err`)",
-                                        expr.span,
-                                    ),
-                                );
-                            }
+                            self.diagnostics.push(Diagnostic::error(
+                                "non-exhaustive `match` on `Result` (must cover `Ok` and `Err`)",
+                                expr.span,
+                            ));
+                        }
+                        Type::Bool if produces_value => {
+                            let missing = match (covered_true, covered_false) {
+                                (false, false) => "`true` and `false`",
+                                (false, true) => "`true`",
+                                (true, false) => "`false`",
+                                (true, true) => "",
+                            };
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!("non-exhaustive `match` on `Bool`: missing {missing}"),
+                                    expr.span,
+                                )
+                                .with_help("cover both `true` and `false`, or add a `_ => ...` wildcard arm"),
+                            );
+                        }
+                        other if produces_value => {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!("non-exhaustive `match` on `{other}`"),
+                                    expr.span,
+                                )
+                                .with_help("add a `_ => ...` wildcard arm to cover all remaining values"),
+                            );
                         }
                         _ => {}
                     }
                 }
 
-                result_ty
+                if is_exhaustive && all_arms_return {
+                    return (Type::Never, ControlFlow::Returns);
+                }
+                if is_exhaustive && all_arms_diverge {
+                    return (Type::Never, ControlFlow::LoopExit);
+                }
+                let final_ty = if resolved_result == Type::Never {
+                    Type::Void
+                } else {
+                    resolved_result
+                };
+                return (final_ty, ControlFlow::Fallthrough);
             }
             ExprKind::Spawn(block) => {
-                let prev_ret = self.current_return.replace(Type::Any);
-                let prev_spawn = std::mem::replace(&mut self.spawn_returns, Some(Vec::new()));
-                let tail_ty = self.check_block(block);
-                self.current_return = prev_ret;
-                let mut outcomes = std::mem::replace(&mut self.spawn_returns, prev_spawn)
-                    .unwrap_or_default();
+                let prev_ctx = self.return_ctx.replace(ReturnContext::Inferred {
+                    outcomes: Vec::new(),
+                    kind: "spawn",
+                });
+                let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+                let prev_boundary = self.loop_boundary.replace("spawn");
+                let (tail_ty, body_flow) = self.check_block_flow(block, false);
+                self.loop_depth = prev_loop;
+                self.loop_boundary = prev_boundary;
+                let mut outcomes = match std::mem::replace(&mut self.return_ctx, prev_ctx) {
+                    Some(ReturnContext::Inferred { outcomes, .. }) => outcomes,
+                    _ => Vec::new(),
+                };
 
-                if let Some(tail) = &block.tail {
-                    outcomes.push((tail_ty, tail.span));
-                } else if !block_definitely_returns(block) {
-                    outcomes.push((Type::Void, block.span));
-                }
-
-                let mut inferred = Type::Any;
-                for (ty, span) in outcomes {
-                    if inferred == Type::Any {
-                        inferred = ty;
-                    } else if !inferred.is_compatible(&ty) {
-                        self.diagnostics.push(Diagnostic::error(
-                            format!(
-                                "conflicting return types in `spawn` block: expected `{inferred}`, found `{ty}`"
-                            ),
-                            span,
-                        ));
+                if body_flow == ControlFlow::Fallthrough {
+                    if let Some(tail) = &block.tail {
+                        outcomes.push((tail_ty, tail.span));
+                    } else {
+                        outcomes.push((Type::Void, block.span));
                     }
                 }
-                if inferred == Type::Any && block.tail.is_none() && !block_definitely_returns(block) {
-                    inferred = Type::Void;
-                }
+
+                let inferred = self.unify_outcomes(outcomes, "spawn");
                 Type::Task(Box::new(inferred))
             }
             ExprKind::Closure {
@@ -1432,8 +1917,9 @@ impl TypeChecker {
                 return_type,
                 body,
             } => self.check_closure_with_hints(params, return_type, body, &[]),
-            ExprKind::Block(block) => self.check_block(block),
-        }
+            ExprKind::Block(block) => return self.check_block_flow(block, stmt_position),
+        };
+        (ty, ControlFlow::Fallthrough)
     }
 
     fn check_lvalue_mutability(&mut self, object: &Expr, assign_span: Span) {
@@ -1496,26 +1982,62 @@ impl TypeChecker {
             self.define_var(p.name.clone(), ty, false);
         }
         let expected_ret = return_type.as_ref().map(|t| self.resolve_type(t));
-        let prev_ret = self
-            .current_return
-            .replace(expected_ret.clone().unwrap_or(Type::Any));
-        let prev_spawn = self.spawn_returns.take();
-        let body_ty = self.check_expr(body);
-        self.spawn_returns = prev_spawn;
-        self.current_return = prev_ret;
+        let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_boundary = self.loop_boundary.replace("closure");
+
+        let final_ret = if let Some(exp) = expected_ret {
+            let prev_ctx = self.return_ctx.replace(ReturnContext::Expected {
+                ty: exp.clone(),
+                label: "closure".to_string(),
+            });
+            let (body_ty, body_flow) = self.check_expr_flow(body, false);
+            self.return_ctx = prev_ctx;
+
+            if exp != Type::Void && exp != Type::Any {
+                if body_flow == ControlFlow::Returns {
+                    // All paths returned via explicit `return` (already checked against `exp`).
+                } else if matches!(&body.kind, ExprKind::Block(b) if b.tail.is_none()) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!(
+                                "missing return statement in closure: expected `{exp}`, not all paths return a value"
+                            ),
+                            body.span,
+                        )
+                        .with_label(format!("expected `{exp}`")),
+                    );
+                } else if self.unify(&exp, &body_ty).is_err() {
+                    let shown = self.resolve(&body_ty);
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("closure return type mismatch: expected `{exp}`, found `{shown}`"),
+                        body.span,
+                    ));
+                }
+            }
+            exp
+        } else {
+            let prev_ctx = self.return_ctx.replace(ReturnContext::Inferred {
+                outcomes: Vec::new(),
+                kind: "closure",
+            });
+            let (body_ty, body_flow) = self.check_expr_flow(body, false);
+            let mut outcomes = match std::mem::replace(&mut self.return_ctx, prev_ctx) {
+                Some(ReturnContext::Inferred { outcomes, .. }) => outcomes,
+                _ => Vec::new(),
+            };
+            if body_flow == ControlFlow::Fallthrough {
+                outcomes.push((body_ty, body.span));
+            }
+            self.unify_outcomes(outcomes, "closure")
+        };
+
+        self.loop_depth = prev_loop;
+        self.loop_boundary = prev_boundary;
         self.pop_scope();
 
-        if let Some(exp) = &expected_ret {
-            if !exp.is_compatible(&body_ty) {
-                self.diagnostics.push(Diagnostic::error(
-                    format!("closure return type mismatch: expected `{exp}`, found `{body_ty}`"),
-                    body.span,
-                ));
-            }
-        }
         Type::Fn {
             params: param_tys,
-            ret: Box::new(expected_ret.unwrap_or(body_ty)),
+            ret: Box::new(self.resolve(&final_ret)),
         }
     }
 
@@ -1597,20 +2119,19 @@ impl TypeChecker {
                 let list_ty = self.check_expr(&args[0]);
                 let val_ty = self.check_expr(&args[1]);
                 match list_ty {
-                    Type::List(elem) => {
-                        if *elem == Type::Any {
-                            Type::List(Box::new(val_ty))
-                        } else {
-                            if !elem.is_compatible(&val_ty) {
-                                self.diagnostics.push(Diagnostic::error(
-                                    format!("cannot push `{val_ty}` into `List<{elem}>`"),
-                                    args[1].span,
-                                ));
-                            }
-                            Type::List(elem)
+                    Type::List(elem) => match self.unify(&elem, &val_ty) {
+                        Ok(merged) => Type::List(Box::new(merged)),
+                        Err(()) => {
+                            let shown_e = self.resolve(&elem);
+                            let shown_v = self.resolve(&val_ty);
+                            self.diagnostics.push(Diagnostic::error(
+                                format!("cannot push `{shown_v}` into `List<{shown_e}>`"),
+                                args[1].span,
+                            ));
+                            Type::List(Box::new(shown_e))
                         }
-                    }
-                    Type::Any => Type::List(Box::new(val_ty)),
+                    },
+                    Type::Any | Type::Var(_) => Type::List(Box::new(self.resolve(&val_ty))),
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`push` expects a `List`, found `{other}`"),
@@ -1696,16 +2217,23 @@ impl TypeChecker {
                 }
                 let map_ty = self.check_expr(&args[0]);
                 match map_ty {
-                    Type::Map(k, _) => Type::List(k),
-                    Type::Any => Type::List(Box::new(Type::Any)),
+                    Type::Map(_, _) | Type::Any | Type::Var(_) => Type::List(Box::new(Type::Str)),
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`keys` expects a `Map`, found `{other}`"),
                             args[0].span,
                         ));
-                        Type::List(Box::new(Type::Any))
+                        Type::List(Box::new(Type::Str))
                     }
                 }
+            }
+            BuiltinKind::Channel => {
+                if !check_arity(&mut self.diagnostics, "channel", 0) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                }
+                Type::Channel(Box::new(self.fresh_var()))
             }
             BuiltinKind::Map => {
                 if !check_arity(&mut self.diagnostics, "map", 2) {
@@ -1808,14 +2336,16 @@ impl TypeChecker {
                 let val_ty = self.check_expr(&args[1]);
                 match ch_ty {
                     Type::Channel(inner) => {
-                        if !inner.is_compatible(&val_ty) {
+                        if self.unify(&inner, &val_ty).is_err() {
+                            let shown_i = self.resolve(&inner);
+                            let shown_v = self.resolve(&val_ty);
                             self.diagnostics.push(Diagnostic::error(
-                                format!("cannot send `{val_ty}` on `Channel<{inner}>`"),
+                                format!("cannot send `{shown_v}` on `Channel<{shown_i}>`"),
                                 args[1].span,
                             ));
                         }
                     }
-                    Type::Any => {}
+                    Type::Any | Type::Var(_) => {}
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`send` expects a `Channel`, found `{other}`"),
@@ -1830,12 +2360,12 @@ impl TypeChecker {
                     for a in args {
                         self.check_expr(a);
                     }
-                    return Type::Option(Box::new(Type::Any));
+                    return Type::Option(Box::new(self.fresh_var()));
                 }
                 let ch_ty = self.check_expr(&args[0]);
                 match ch_ty {
-                    Type::Channel(inner) => Type::Option(inner),
-                    Type::Any => Type::Option(Box::new(Type::Any)),
+                    Type::Channel(inner) => Type::Option(Box::new(self.resolve(&inner))),
+                    Type::Any | Type::Var(_) => Type::Option(Box::new(self.fresh_var())),
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`recv` expects a `Channel`, found `{other}`"),
@@ -1853,7 +2383,7 @@ impl TypeChecker {
                     return Type::Void;
                 }
                 let ch_ty = self.check_expr(&args[0]);
-                if !matches!(ch_ty, Type::Channel(_) | Type::Any) {
+                if !matches!(ch_ty, Type::Channel(_) | Type::Any | Type::Var(_)) {
                     self.diagnostics.push(Diagnostic::error(
                         format!("`close` expects a `Channel`, found `{ch_ty}`"),
                         args[0].span,
@@ -1870,8 +2400,8 @@ impl TypeChecker {
                 }
                 let task_ty = self.check_expr(&args[0]);
                 match task_ty {
-                    Type::Task(inner) => *inner,
-                    Type::Any => Type::Any,
+                    Type::Task(inner) => self.resolve(&inner),
+                    Type::Any | Type::Var(_) => Type::Any,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`join` expects a `Task`, found `{other}`"),
@@ -2018,39 +2548,6 @@ pub fn analyze(program: &Program) -> (SymbolTable, Vec<Diagnostic>) {
     let mut checker = TypeChecker::new();
     let diags = checker.check_program(program);
     (checker.symbol_table(), diags)
-}
-
-fn block_definitely_returns(block: &Block) -> bool {
-    if block.stmts.iter().any(stmt_definitely_returns) {
-        return true;
-    }
-    block
-        .tail
-        .as_deref()
-        .is_some_and(expr_definitely_returns)
-}
-
-fn stmt_definitely_returns(stmt: &Stmt) -> bool {
-    match &stmt.kind {
-        StmtKind::Return(_) => true,
-        StmtKind::Expr(e) => expr_definitely_returns(e),
-        _ => false,
-    }
-}
-
-fn expr_definitely_returns(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Block(b) => block_definitely_returns(b),
-        ExprKind::If {
-            then_branch,
-            else_branch: Some(eb),
-            ..
-        } => block_definitely_returns(then_branch) && expr_definitely_returns(eb),
-        ExprKind::Match { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|a| expr_definitely_returns(&a.body))
-        }
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -2275,5 +2772,297 @@ mod tests {
 
         let ok_int = check_src("fn main() { let _ = http_serve(8080, (req) => #{ \"status\": 204 }) }");
         assert!(ok_int.is_empty(), "unexpected diagnostics: {ok_int:?}");
+    }
+
+    #[test]
+    fn d2_rejects_non_exhaustive_literal_matches_and_accepts_exhaustive() {
+        let d_bool = check_src(r#"
+            fn state(paid: Bool) -> Str {
+                return match paid { true => "paid", }
+            }
+        "#);
+        assert!(!d_bool.is_empty(), "expected non-exhaustive Bool match error");
+        assert!(d_bool.iter().any(|d| d.message.contains("non-exhaustive")));
+
+        let d_int = check_src(r#"
+            fn label(code: Int) -> Str {
+                return match code { 1 => "one", }
+            }
+        "#);
+        assert!(!d_int.is_empty(), "expected non-exhaustive Int match error");
+
+        let ok_bool = check_src(r#"
+            fn state(paid: Bool) -> Str {
+                return match paid { true => "paid", false => "unpaid", }
+            }
+        "#);
+        assert!(ok_bool.is_empty(), "unexpected diagnostics: {ok_bool:?}");
+
+        let ok_int = check_src(r#"
+            fn label(code: Int) -> Str {
+                return match code { 1 => "one", _ => "other", }
+            }
+        "#);
+        assert!(ok_int.is_empty(), "unexpected diagnostics: {ok_int:?}");
+
+        // Statement-only Void match on Int may omit wildcard, but must NOT prove function return
+        let ok_stmt = check_src(r#"
+            fn log(code: Int) {
+                match code { 404 => println("missing"), }
+            }
+        "#);
+        assert!(ok_stmt.is_empty(), "unexpected diagnostics for statement-only Void match: {ok_stmt:?}");
+
+        let d_stmt_return = check_src(r#"
+            fn bad(paid: Bool) -> Int {
+                match paid { true => { return 1 }, }
+            }
+        "#);
+        assert!(!d_stmt_return.is_empty(), "non-exhaustive match must not satisfy return path");
+    }
+
+    #[test]
+    fn d3_rejects_incompatible_try_propagation_in_spawn() {
+        // Result ? in plain Task<Int> (explicit return)
+        let d1 = check_src(r#"
+            fn read_stock() -> Int!Str { return Err("missing") }
+            fn main() {
+                let worker: Task<Int> = spawn {
+                    let stock = read_stock()?
+                    return stock + 1
+                }
+                let report: Int = join(worker)
+            }
+        "#);
+        assert!(!d1.is_empty(), "expected error for Result ? in Task<Int>");
+
+        // Result ? in plain Task<Int> (tail expression)
+        let d2 = check_src(r#"
+            fn read_stock() -> Int!Str { return Err("missing") }
+            fn main() {
+                let worker: Task<Int> = spawn {
+                    let stock = read_stock()?
+                    stock + 1
+                }
+            }
+        "#);
+        assert!(!d2.is_empty(), "expected error for Result ? with tail expr in Task<Int>");
+
+        // Option ? in Result task
+        let d3 = check_src(r#"
+            fn find() -> Int? { return None }
+            fn main() {
+                let worker: Task<Int!Str> = spawn {
+                    let x = find()?
+                    return Ok(x)
+                }
+            }
+        "#);
+        assert!(!d3.is_empty(), "expected error for Option ? in Result task");
+
+        // Incompatible error payload
+        let d4 = check_src(r#"
+            fn fail_int() -> Int!Int { return Err(7) }
+            fn main() {
+                let worker: Task<Int!Str> = spawn {
+                    let x = fail_int()?
+                    return Ok(x)
+                }
+            }
+        "#);
+        assert!(!d4.is_empty(), "expected error for Int error in Str Result task");
+
+        // Valid Result propagation in spawn (explicit return and tail)
+        let ok = check_src(r#"
+            fn read_stock() -> Int!Str { return Ok(5) }
+            fn main() {
+                let w1: Task<Int!Str> = spawn {
+                    let s = read_stock()?
+                    return Ok(s + 1)
+                }
+                let w2: Task<Int!Str> = spawn {
+                    let s = read_stock()?
+                    Ok(s + 1)
+                }
+                let r1: Int!Str = join(w1)
+                let r2: Int!Str = join(w2)
+            }
+        "#);
+        assert!(ok.is_empty(), "unexpected diagnostics for valid spawn ?: {ok:?}");
+    }
+
+    #[test]
+    fn d4_isolates_loop_control_in_spawn_and_closures() {
+        let d_spawn_break = check_src(r#"
+            fn main() {
+                for i in [1, 2] {
+                    let w = spawn { break }
+                    join(w)
+                }
+            }
+        "#);
+        assert!(!d_spawn_break.is_empty(), "expected error for break in spawn");
+
+        let d_spawn_cont = check_src(r#"
+            fn main() {
+                for i in [1, 2] {
+                    let w = spawn { continue }
+                    join(w)
+                }
+            }
+        "#);
+        assert!(!d_spawn_cont.is_empty(), "expected error for continue in spawn");
+
+        let d_closure_break = check_src(r#"
+            fn main() {
+                for i in [1, 2] {
+                    let f = () => { break }
+                    f()
+                }
+            }
+        "#);
+        assert!(!d_closure_break.is_empty(), "expected error for break in closure");
+
+        let ok_local_loop = check_src(r#"
+            fn main() {
+                let w = spawn {
+                    var n = 0
+                    for i in 0..5 {
+                        if i == 3 { break }
+                        n += i
+                    }
+                    return n
+                }
+                let res: Int = join(w)
+            }
+        "#);
+        assert!(ok_local_loop.is_empty(), "unexpected diagnostics: {ok_local_loop:?}");
+    }
+
+    #[test]
+    fn d6_and_d7_unified_control_flow_and_closure_returns() {
+        // D6: exhaustive if/else and enum match explicit returns
+        let ok_if = check_src(r#"
+            fn quote(large: Bool) -> Int {
+                if large {
+                    return 1200
+                } else {
+                    return 800
+                }
+            }
+        "#);
+        assert!(ok_if.is_empty(), "unexpected diagnostics for exhaustive if/else: {ok_if:?}");
+
+        let ok_enum = check_src(r#"
+            enum Mode { Pickup, Delivery }
+            fn fee(m: Mode) -> Int {
+                match m {
+                    Mode.Pickup => { return 0 },
+                    Mode.Delivery => { return 500 },
+                }
+            }
+        "#);
+        assert!(ok_enum.is_empty(), "unexpected diagnostics for exhaustive match returns: {ok_enum:?}");
+
+        // Genuine missing return must still be rejected
+        let d_missing = check_src(r#"
+            fn bad(flag: Bool) -> Int {
+                if flag { return 1 }
+            }
+        "#);
+        assert!(!d_missing.is_empty(), "expected missing return diagnostic");
+        assert!(d_missing.iter().any(|d| d.message.contains("missing return")));
+
+        // Loop break/continue must NOT prove enclosing function cannot fall through
+        let d_loop_break = check_src(r#"
+            fn bad_loop() -> Int {
+                for i in 0..5 {
+                    if i == 2 { break } else { return 1 }
+                }
+            }
+        "#);
+        assert!(!d_loop_break.is_empty(), "loop break must not prove function returns");
+
+        // D7: annotated and unannotated closures with explicit return
+        let ok_closures = check_src(r#"
+            fn main() {
+                let f = (n: Int) -> Int => {
+                    return n + 1
+                }
+                let g = (n: Int) => {
+                    if n > 0 { return n } else { return 0 }
+                }
+                let a: Int = f(5)
+                let b: Int = g(3)
+            }
+        "#);
+        assert!(ok_closures.is_empty(), "unexpected diagnostics for closure returns: {ok_closures:?}");
+
+        let d_closure_bad = check_src(r#"
+            fn main() {
+                let f = (n: Int) -> Int => {
+                    return "wrong"
+                }
+            }
+        "#);
+        assert!(!d_closure_bad.is_empty(), "expected error for wrong closure return type");
+    }
+
+    #[test]
+    fn phase15_keys_channel_invariance_map_compound_and_main_signature() {
+        // 1.5a: keys() returns List<Str>
+        let d_keys = check_src(r#"
+            fn main() {
+                let m: Map<Int, Str> = #{1: "a"}
+                let ks: List<Int> = keys(m)
+            }
+        "#);
+        assert!(!d_keys.is_empty(), "keys() on Map<Int, Str> returns List<Str>, not List<Int>");
+
+        let ok_keys = check_src(r#"
+            fn main() {
+                let m: Map<Int, Str> = #{1: "a"}
+                let ks: List<Str> = keys(m)
+            }
+        "#);
+        assert!(ok_keys.is_empty(), "unexpected diagnostics: {ok_keys:?}");
+
+        // 1.5b: Channel aliasing & invariant unification
+        let d_alias = check_src(r#"
+            fn main() {
+                let ch = channel()
+                let ci: Channel<Int> = ch
+                let cs: Channel<Str> = ch
+            }
+        "#);
+        assert!(!d_alias.is_empty(), "expected channel aliasing error");
+
+        let d_send_recv = check_src(r#"
+            fn main() {
+                let ch = channel()
+                send(ch, 42)
+                let s: Str? = recv(ch)
+            }
+        "#);
+        assert!(!d_send_recv.is_empty(), "expected mismatch between send(Int) and recv(Str?)");
+
+        // 1.5c: Map compound assignment rejected
+        let d_map_comp = check_src(r#"
+            fn main() {
+                var m = #{"a": 1}
+                m["a"] += 2
+            }
+        "#);
+        assert!(!d_map_comp.is_empty(), "expected error for Map compound assignment");
+
+        // D9 & Fallible main signature checks
+        let d_main_param = check_src("fn main(x: Int) { println(x) }");
+        assert!(!d_main_param.is_empty(), "expected error for parameterized main");
+
+        let d_main_int = check_src("fn main() -> Int { return 0 }");
+        assert!(!d_main_int.is_empty(), "expected error for Int-returning main");
+
+        let ok_main_res = check_src("fn main() -> Void!Str { return Ok(println(\"hi\")) }");
+        assert!(ok_main_res.is_empty(), "Result-returning main should be valid: {ok_main_res:?}");
     }
 }
