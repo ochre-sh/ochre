@@ -13,14 +13,14 @@ fn write_temp_script(name: &str, content: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn cli_reports_alpha5_version() {
+fn cli_reports_alpha6_version() {
     let out = Command::new(ochre_bin())
         .arg("--version")
         .output()
         .expect("failed to run ochre --version");
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(stdout.trim(), "ochre 0.1.0-alpha.5");
+    assert_eq!(stdout.trim(), "ochre 0.1.0-alpha.6");
 }
 
 #[test]

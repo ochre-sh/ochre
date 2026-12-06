@@ -1,6 +1,6 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.5` (Developer Preview)
+> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.6` (Developer Preview)
 
 **Ochre** (`.och`) combines the clean ergonomics of TypeScript and Go with Rust-grade safety, colorless concurrency, and pure-Rust Cranelift native compilation — all inside a single binary.
 
@@ -85,7 +85,7 @@ Both installers verify downloaded archives against `SHA256SUMS.txt` (failing clo
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
 
 # Or pin a specific release version:
-curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.5 sh
+curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.6 sh
 ```
 
 **Windows (PowerShell):**
@@ -93,7 +93,7 @@ curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OC
 irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 
 # Or pin a specific release version:
-$env:OCHRE_VERSION="v0.1.0-alpha.5"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
+$env:OCHRE_VERSION="v0.1.0-alpha.6"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)
