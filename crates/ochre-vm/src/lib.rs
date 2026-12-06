@@ -353,4 +353,114 @@ mod tests {
         let err2 = vm2.run(compile(&prog2), &mut buf2).unwrap_err();
         assert!(err2.message.contains("overflow"), "unexpected error: {}", err2.message);
     }
+
+    #[test]
+    fn r1_and_p1_nested_early_returns_and_try_preserve_operand_stack() {
+        // R1: nested early returns across arithmetic, call args, match, collections, structs, closures, methods, spawn
+        let r1_out = run_and_capture(
+            r#"
+            struct Pair { a: Int, b: Int }
+            impl Pair {
+                fn compute(self, flag: Bool) -> Int {
+                    return self.a + (if flag { return self.b } else { 10 })
+                }
+            }
+            fn add3(a: Int, b: Int, c: Int) -> Int { return a + b + c }
+            fn f_arith(flag: Bool) -> Int {
+                return 10 + (if flag { return 4 } else { 5 })
+            }
+            fn f_args(which: Int) -> Int {
+                return add3(
+                    if which == 1 { return 101 } else { 1 },
+                    if which == 2 { return 202 } else { 2 },
+                    if which == 3 { return 303 } else { 3 }
+                )
+            }
+            fn f_list(flag: Bool) -> List<Int> {
+                return [1, 2, if flag { return [9] } else { 3 }]
+            }
+            fn f_struct(flag: Bool) -> Pair {
+                return Pair { a: 7, b: if flag { return Pair { a: 0, b: 0 } } else { 8 } }
+            }
+            fn f_match(flag: Bool) -> Int {
+                return 100 + match flag {
+                    true => { return 77 },
+                    false => 23,
+                }
+            }
+            fn main() {
+                println(f_arith(false))
+                println(f_arith(true))
+                println(f_args(0))
+                println(f_args(1))
+                println(f_args(2))
+                println(f_args(3))
+                println(f_list(false))
+                println(f_list(true))
+                let p1 = f_struct(false)
+                let p2 = f_struct(true)
+                println("{p1.a},{p1.b}|{p2.a},{p2.b}")
+                println(f_match(false))
+                println(f_match(true))
+                println(p1.compute(false))
+                println(p1.compute(true))
+                let cl = (x: Int) -> Int => {
+                    return 50 + (if x < 0 { return -1 } else { x })
+                }
+                println(cl(5))
+                println(cl(-3))
+                let mapped = map([1, -2, 3], cl)
+                println(mapped)
+                let t = spawn {
+                    return 10 + (if true { return 42 } else { 0 })
+                }
+                println(join(t))
+            }
+        "#,
+        );
+        assert_eq!(
+            r1_out,
+            "15\n4\n6\n101\n202\n303\n[1, 2, 3]\n[9]\n7,8|0,0\n123\n77\n17\n8\n55\n-1\n[51, -1, 53]\n42\n"
+        );
+
+        // P1: nested Option and Result `?` inside arithmetic, call args, constructors, closures, spawn
+        let p1_out = run_and_capture(
+            r#"
+            fn read_stock(found: Bool) -> Int!Str {
+                if found { return Ok(5) }
+                return Err("missing")
+            }
+            fn find_opt(found: Bool) -> Int? {
+                if found { return Some(5) }
+                return None
+            }
+            fn add2(a: Int, b: Int) -> Int { return a + b }
+            fn calc_res(found: Bool) -> Int!Str {
+                return Ok(100 + read_stock(found)?)
+            }
+            fn calc_res_arg(found: Bool) -> Int!Str {
+                return Ok(add2(10, read_stock(found)?))
+            }
+            fn calc_opt(found: Bool) -> Int? {
+                return Some(100 + find_opt(found)?)
+            }
+            fn main() {
+                println(calc_res(true))
+                println(calc_res(false))
+                println(calc_res_arg(true))
+                println(calc_res_arg(false))
+                println(calc_opt(true) ?? -1)
+                println(calc_opt(false) ?? -1)
+                let t = spawn {
+                    return Ok(100 + read_stock(false)?)
+                }
+                println(join(t))
+            }
+        "#,
+        );
+        assert_eq!(
+            p1_out,
+            "Ok(105)\nErr(missing)\nOk(15)\nErr(missing)\n105\n-1\nErr(missing)\n"
+        );
+    }
 }

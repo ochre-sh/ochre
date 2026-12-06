@@ -12,6 +12,8 @@ struct CallFrame {
     fn_id: Option<usize>,
     ip: usize,
     locals: Vec<Value>,
+    /// Operand stack height when this frame was entered; restored on every frame exit.
+    stack_base: usize,
 }
 
 pub struct Vm {
@@ -65,6 +67,7 @@ impl Vm {
             fn_id: None,
             ip: 0,
             locals: vec![Value::Void; program.script_locals],
+            stack_base: self.stack.len(),
         }];
         self.exec_loop(&program.script, base_fn_id, frames, stdout)
     }
@@ -115,9 +118,30 @@ impl Vm {
             fn_id: Some(fn_id),
             ip: 0,
             locals,
+            stack_base: self.stack.len(),
         }];
         let empty = Chunk::default();
         self.exec_loop(&empty, 0, frames, stdout)
+    }
+
+    /// Centralized frame exit: restores the operand stack to `frame.stack_base`
+    /// (discarding any pending temporaries from nested early returns or `?`),
+    /// and either returns the final value or pushes it onto the caller's stack.
+    fn exit_frame(&mut self, frames: &mut Vec<CallFrame>, ret: Value) -> Option<Value> {
+        let frame = frames.pop().expect("call frame stack underflow");
+        debug_assert!(
+            self.stack.len() >= frame.stack_base,
+            "operand stack underflow below frame stack_base ({} < {})",
+            self.stack.len(),
+            frame.stack_base
+        );
+        self.stack.truncate(frame.stack_base);
+        if frames.is_empty() {
+            Some(ret)
+        } else {
+            self.stack.push(ret);
+            None
+        }
     }
 
     fn exec_loop(
@@ -135,7 +159,16 @@ impl Vm {
                     Some(id) => &self.functions[id].chunk,
                 };
                 if frame.ip >= chunk.code.len() {
-                    return Ok(self.stack.pop().unwrap_or(Value::Void));
+                    let stack_base = frame.stack_base;
+                    let ret = if self.stack.len() > stack_base {
+                        self.stack.pop().unwrap()
+                    } else {
+                        Value::Void
+                    };
+                    if let Some(final_val) = self.exit_frame(&mut frames, ret) {
+                        return Ok(final_val);
+                    }
+                    continue;
                 }
                 let ip = frame.ip;
                 frame.ip += 1;
@@ -491,11 +524,9 @@ impl Vm {
                             self.stack.push(*inner);
                         }
                         err @ (Value::Option(None) | Value::Result(Err(_))) => {
-                            frames.pop();
-                            if frames.is_empty() {
-                                return Ok(err);
+                            if let Some(final_val) = self.exit_frame(&mut frames, err) {
+                                return Ok(final_val);
                             }
-                            self.stack.push(err);
                         }
                         other => {
                             return Err(Diagnostic::error(
@@ -662,6 +693,7 @@ impl Vm {
                                 fn_id: Some(fn_id),
                                 ip: 0,
                                 locals,
+                                stack_base: self.stack.len(),
                             });
                         }
                         other => {
@@ -721,6 +753,7 @@ impl Vm {
                                 fn_id: Some(fn_id),
                                 ip: 0,
                                 locals,
+                                stack_base: self.stack.len(),
                             });
                         }
                         Value::Closure { fn_id, captures } => {
@@ -746,6 +779,7 @@ impl Vm {
                                 fn_id: Some(fn_id),
                                 ip: 0,
                                 locals,
+                                stack_base: self.stack.len(),
                             });
                         }
                         Value::NativeFn(ref name) if name == "args" => {
@@ -793,11 +827,9 @@ impl Vm {
                 }
                 Op::Return => {
                     let ret = self.pop(span)?;
-                    frames.pop();
-                    if frames.is_empty() {
-                        return Ok(ret);
+                    if let Some(final_val) = self.exit_frame(&mut frames, ret) {
+                        return Ok(final_val);
                     }
-                    self.stack.push(ret);
                 }
             }
         }

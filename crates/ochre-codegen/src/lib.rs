@@ -193,6 +193,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
         match &stmt.kind {
             StmtKind::Let { name, value, .. } => {
                 let (val, ty) = self.lower_expr(value)?;
+                if self.terminated {
+                    return Ok(());
+                }
                 if let (Some(v), Some(cty)) = (val, ty.to_clif(self.ptr_ty)) {
                     let var = self.alloc_var(cty);
                     self.builder.def_var(var, v);
@@ -244,6 +247,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             StmtKind::Return(expr) => {
                 if let Some(e) = expr {
                     let (val, _) = self.lower_expr(e)?;
+                    if self.terminated {
+                        return Ok(());
+                    }
                     if let Some(v) = val {
                         self.builder.ins().return_(&[v]);
                     } else {
@@ -401,6 +407,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             ExprKind::Unary { op, expr: inner } => {
                 let (vopt, ty) = self.lower_expr(inner)?;
+                if self.terminated {
+                    return Ok((None, NativeTy::Void));
+                }
                 let v = vopt.ok_or_else(|| Diagnostic::error("unary op on Void", expr.span))?;
                 match (op, ty) {
                     (UnaryOp::Neg, NativeTy::Int) => {
@@ -466,7 +475,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
 
                 let (lv, lt) = self.lower_expr(left)?;
+                if self.terminated {
+                    return Ok((None, NativeTy::Void));
+                }
                 let (rv, _rt) = self.lower_expr(right)?;
+                if self.terminated {
+                    return Ok((None, NativeTy::Void));
+                }
                 let l = lv.ok_or_else(|| Diagnostic::error("binary op on Void", left.span))?;
                 let r = rv.ok_or_else(|| Diagnostic::error("binary op on Void", right.span))?;
 
@@ -593,6 +608,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     let (vopt, _) = self.lower_expr(a)?;
+                    if self.terminated {
+                        return Ok((None, NativeTy::Void));
+                    }
                     if let Some(v) = vopt {
                         arg_vals.push(v);
                     }
@@ -614,6 +632,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 else_branch,
             } => {
                 let (cval, _) = self.lower_expr(cond)?;
+                if self.terminated {
+                    return Ok((None, NativeTy::Void));
+                }
                 let cv = cval.ok_or_else(|| {
                     Diagnostic::error("`if` condition produced Void", cond.span)
                 })?;
@@ -631,16 +652,17 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let (then_val, then_ty) = self.lower_block(then_branch)?;
                 let then_term = self.terminated;
 
-                let has_value = else_branch.is_some()
-                    && then_ty != NativeTy::Void
-                    && then_val.is_some();
-                if has_value {
-                    if let Some(cty) = then_ty.to_clif(self.ptr_ty) {
-                        self.builder.append_block_param(merge_blk, cty);
-                    }
-                }
+                let mut result_ty = NativeTy::Void;
+                let mut has_param = false;
                 if !then_term {
-                    if has_value {
+                    if else_branch.is_some() && then_ty != NativeTy::Void && then_val.is_some() {
+                        if let Some(cty) = then_ty.to_clif(self.ptr_ty) {
+                            self.builder.append_block_param(merge_blk, cty);
+                            result_ty = then_ty;
+                            has_param = true;
+                        }
+                    }
+                    if has_param {
                         self.builder.ins().jump(merge_blk, &[then_val.unwrap()]);
                     } else {
                         self.builder.ins().jump(merge_blk, &[]);
@@ -651,14 +673,21 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.builder.switch_to_block(else_blk);
                 self.builder.seal_block(else_blk);
                 self.terminated = false;
-                let else_val = if let Some(eb) = else_branch {
-                    self.lower_expr(eb)?.0
+                let (else_val, else_ty) = if let Some(eb) = else_branch {
+                    self.lower_expr(eb)?
                 } else {
-                    None
+                    (None, NativeTy::Void)
                 };
                 let else_term = self.terminated;
                 if !else_term {
-                    if has_value {
+                    if !has_param && then_term && else_ty != NativeTy::Void && else_val.is_some() {
+                        if let Some(cty) = else_ty.to_clif(self.ptr_ty) {
+                            self.builder.append_block_param(merge_blk, cty);
+                            result_ty = else_ty;
+                            has_param = true;
+                        }
+                    }
+                    if has_param {
                         self.builder.ins().jump(merge_blk, &[else_val.unwrap()]);
                     } else {
                         self.builder.ins().jump(merge_blk, &[]);
@@ -669,9 +698,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.builder.seal_block(merge_blk);
                 self.terminated = then_term && else_term;
 
-                if has_value {
+                if !self.terminated && has_param {
                     let param = self.builder.block_params(merge_blk)[0];
-                    Ok((Some(param), then_ty))
+                    Ok((Some(param), result_ty))
                 } else {
                     Ok((None, NativeTy::Void))
                 }
@@ -1352,5 +1381,27 @@ mod tests {
 
         let (p2, _) = parse("fn main() -> Int!Str { return Ok(0) }");
         assert!(compile_to_object(&p2).is_err(), "fallible main must fail native build explicitly");
+    }
+
+    #[test]
+    fn r1_differential_nested_early_return_vm_and_aot() {
+        let src = r#"
+            fn f(flag: Bool) -> Int {
+                return 10 + (if flag { return 4 } else { 5 })
+            }
+            fn g(a: Bool, b: Bool) -> Int {
+                let x = if a { return 1 } else { 2 }
+                let y = if b { 3 } else { return 4 }
+                return x + y
+            }
+            fn main() {
+                println(f(false))
+                println(f(true))
+                println(g(true, true))
+                println(g(false, false))
+                println(g(false, true))
+            }
+        "#;
+        assert_vm_matches_aot("r1_nested_return", src, "15\n4\n1\n4\n5\n");
     }
 }
