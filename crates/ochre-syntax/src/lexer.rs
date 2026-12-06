@@ -6,28 +6,31 @@ pub struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     base_offset: usize,
+    file_id: u32,
     comments: Vec<Comment>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
-        Self {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
-            base_offset: 0,
-            comments: Vec::new(),
-            diagnostics: Vec::new(),
-        }
+        Self::with_file(src, 0)
+    }
+
+    pub fn with_file(src: &'a str, file_id: u32) -> Self {
+        Self::with_offset_and_file(src, 0, file_id)
     }
 
     pub fn with_offset(src: &'a str, base_offset: usize) -> Self {
+        Self::with_offset_and_file(src, base_offset, 0)
+    }
+
+    pub fn with_offset_and_file(src: &'a str, base_offset: usize, file_id: u32) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
             base_offset,
+            file_id,
             comments: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -230,7 +233,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn span(&self, start: usize, end: usize) -> Span {
-        Span::new(self.base_offset + start, self.base_offset + end)
+        Span::with_file(self.base_offset + start, self.base_offset + end, self.file_id)
     }
 
     fn peek(&self) -> Option<u8> {

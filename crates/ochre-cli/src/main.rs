@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
-use ochre_diagnostics::eprint_diagnostics;
+use ochre_diagnostics::{eprint_diagnostics, eprint_diagnostics_with_sources, SourceMap};
 use ochre_syntax::ast::{Item, Program};
-use ochre_syntax::{format_source, parse};
+use ochre_syntax::{format_source, parse, parse_with_file};
 use ochre_types::check;
 use ochre_vm::{compile, compile_for_test, Value, Vm};
 use rustyline::error::ReadlineError;
@@ -120,28 +120,32 @@ fn read_source(file: &Path) -> Result<(String, String), ExitCode> {
     }
 }
 
-/// Parse `file` and recursively merge any `import "..."` modules (with cycle detection).
-fn load_program_with_imports(file: &Path) -> Result<(String, String, Program), ExitCode> {
+/// Parse `file` and recursively merge any `import "..."` modules (with cycle detection),
+/// preserving each file's identity and source text in a `SourceMap`.
+fn load_program_with_imports(file: &Path) -> Result<(String, SourceMap, Program), ExitCode> {
     let mut visited = HashSet::new();
     let mut merged_items = Vec::new();
-    let (name, src) = load_module_recursive(file, &mut visited, &mut merged_items)?;
-    Ok((name, src, Program { items: merged_items }))
+    let mut sources = SourceMap::new();
+    let name = load_module_recursive(file, &mut visited, &mut sources, &mut merged_items)?;
+    Ok((name, sources, Program { items: merged_items }))
 }
 
 fn load_module_recursive(
     file: &Path,
     visited: &mut HashSet<PathBuf>,
+    sources: &mut SourceMap,
     out_items: &mut Vec<Item>,
-) -> Result<(String, String), ExitCode> {
+) -> Result<String, ExitCode> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     if !visited.insert(canonical.clone()) {
-        return Ok((file.display().to_string(), String::new()));
+        return Ok(file.display().to_string());
     }
 
     let (name, src) = read_source(file)?;
-    let (program, diags) = parse(&src);
+    let file_id = sources.add_file(name.clone(), src.clone());
+    let (program, diags) = parse_with_file(&src, file_id);
     if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
+        eprint_diagnostics_with_sources(sources, &diags);
         return Err(ExitCode::FAILURE);
     }
 
@@ -152,23 +156,23 @@ fn load_module_recursive(
         match item {
             Item::Import { path, .. } => {
                 let import_path = base_dir.join(&path);
-                load_module_recursive(&import_path, visited, out_items)?;
+                load_module_recursive(&import_path, visited, sources, out_items)?;
             }
             other => local_items.push(other),
         }
     }
 
     out_items.extend(local_items);
-    Ok((name, src))
+    Ok(name)
 }
 
 fn check_file(file: &Path) -> ExitCode {
-    let Ok((name, src, program)) = load_program_with_imports(file) else {
+    let Ok((name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
     let diags = check(&program);
     if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
+        eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
     println!("✓ `{name}` passed syntax and type checks");
@@ -177,12 +181,12 @@ fn check_file(file: &Path) -> ExitCode {
 
 fn build_file(file: &Path, output: Option<PathBuf>, emit_obj: bool) -> ExitCode {
     let t0 = Instant::now();
-    let Ok((name, src, program)) = load_program_with_imports(file) else {
+    let Ok((_name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
     let diags = check(&program);
     if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
+        eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
 
@@ -213,7 +217,7 @@ fn build_file(file: &Path, output: Option<PathBuf>, emit_obj: bool) -> ExitCode 
                 ExitCode::SUCCESS
             }
             Err(diags) => {
-                eprint_diagnostics(&name, &src, &diags);
+                eprint_diagnostics_with_sources(&sources, &diags);
                 ExitCode::FAILURE
             }
         }
@@ -228,7 +232,7 @@ fn build_file(file: &Path, output: Option<PathBuf>, emit_obj: bool) -> ExitCode 
                 ExitCode::SUCCESS
             }
             Err(diags) => {
-                eprint_diagnostics(&name, &src, &diags);
+                eprint_diagnostics_with_sources(&sources, &diags);
                 ExitCode::FAILURE
             }
         }
@@ -354,13 +358,13 @@ fn run_tests(path: &Path) -> ExitCode {
     let start_all = Instant::now();
 
     for file in files {
-        let Ok((name, src, program)) = load_program_with_imports(&file) else {
+        let Ok((name, sources, program)) = load_program_with_imports(&file) else {
             failed += 1;
             continue;
         };
         let diags = check(&program);
         if !diags.is_empty() {
-            eprint_diagnostics(&name, &src, &diags);
+            eprint_diagnostics_with_sources(&sources, &diags);
             failed += 1;
             continue;
         }
@@ -385,7 +389,7 @@ fn run_tests(path: &Path) -> ExitCode {
         let mut vm = Vm::new();
         let mut sink = Vec::new();
         if let Err(err) = vm.run(compiled, &mut sink) {
-            eprint_diagnostics(&name, &src, &[err]);
+            eprint_diagnostics_with_sources(&sources, &[err]);
             failed += test_fns.len();
             continue;
         }
@@ -462,12 +466,12 @@ fn init_project(name: Option<String>) -> ExitCode {
 }
 
 fn disasm_file(file: &Path) -> ExitCode {
-    let Ok((name, src, program)) = load_program_with_imports(file) else {
+    let Ok((_name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
     let diags = check(&program);
     if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
+        eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
     let compiled = compile(&program);
@@ -476,19 +480,19 @@ fn disasm_file(file: &Path) -> ExitCode {
 }
 
 fn run_file(file: &Path, script_args: Vec<String>) -> ExitCode {
-    let Ok((name, src, program)) = load_program_with_imports(file) else {
+    let Ok((_name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
     let diags = check(&program);
     if !diags.is_empty() {
-        eprint_diagnostics(&name, &src, &diags);
+        eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
     let compiled = compile(&program);
     let mut vm = Vm::with_args(script_args);
     let mut stdout = io::stdout();
     if let Err(err) = vm.run(compiled, &mut stdout) {
-        eprint_diagnostics(&name, &src, &[err]);
+        eprint_diagnostics_with_sources(&sources, &[err]);
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

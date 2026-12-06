@@ -210,3 +210,71 @@ fn lsp_subprocess_clean_shutdown_over_stdio() {
     };
     assert!(status.success(), "ochre lsp exited with non-zero status: {status}");
 }
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn cli_import_diagnostics_report_actual_file_and_nested_imports() {
+    let dir = std::env::temp_dir().join(format!("ochre_d8_test_{}", std::process::id()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let leaf = sub.join("leaf.och");
+    let helper = dir.join("helper.och");
+    let main_file = dir.join("main.och");
+
+    std::fs::write(
+        &leaf,
+        "fn deep_bad() -> Int {\n    let broken: Int = \"not_an_int\"\n    return broken\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &helper,
+        "import \"./sub/leaf.och\"\nfn answer() -> Int {\n    return deep_bad()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main_file,
+        "import \"./helper.och\"\nfn main() {\n    println(answer())\n}\n",
+    )
+    .unwrap();
+
+    // Run from outside the project folder (system temp dir)
+    let out = Command::new(ochre_bin())
+        .current_dir(std::env::temp_dir())
+        .arg("check")
+        .arg(&main_file)
+        .output()
+        .expect("failed to run ochre check");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(!out.status.success(), "expected type check failure");
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stderr.contains("leaf.och:2:23"),
+        "expected diagnostic to point to leaf.och:2:23, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("\"not_an_int\""),
+        "expected diagnostic snippet from leaf.och, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("main.och:"),
+        "diagnostic should not blame main.och, got:\n{stderr}"
+    );
+}

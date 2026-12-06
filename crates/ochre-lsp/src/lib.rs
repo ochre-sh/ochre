@@ -9,10 +9,12 @@ use lsp_types::{
     PublishDiagnosticsParams, Range, ServerCapabilities, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextEdit, Uri,
 };
-use ochre_diagnostics::Severity;
-use ochre_syntax::{format_source, parse};
+use ochre_diagnostics::{Diagnostic, Severity, SourceMap, Span};
+use ochre_syntax::ast::{Item, Program};
+use ochre_syntax::{format_source, parse_with_file};
 use ochre_types::{analyze, SymbolTable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 struct DocState {
     text: String,
@@ -137,34 +139,146 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+fn uri_to_file_path(uri: &Uri) -> Option<PathBuf> {
+    let raw = uri.as_str();
+    let stripped = raw.strip_prefix("file://")?;
+    Some(PathBuf::from(stripped))
+}
+
+fn load_imported_module(
+    file: &Path,
+    import_span: Span,
+    visited: &mut HashSet<PathBuf>,
+    sources: &mut SourceMap,
+    out_items: &mut Vec<Item>,
+    parse_diags: &mut Vec<Diagnostic>,
+) {
+    let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(src) = std::fs::read_to_string(file) else {
+        parse_diags.push(Diagnostic::error(
+            format!("could not read imported file `{}`", file.display()),
+            import_span,
+        ));
+        return;
+    };
+    let file_id = sources.add_file(file.display().to_string(), src.clone());
+    let (prog, mut diags) = parse_with_file(&src, file_id);
+    parse_diags.append(&mut diags);
+
+    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let mut local_items = Vec::new();
+    for item in prog.items {
+        match item {
+            Item::Import { path, span } => {
+                load_imported_module(
+                    &base_dir.join(&path),
+                    span,
+                    visited,
+                    sources,
+                    out_items,
+                    parse_diags,
+                );
+            }
+            other => local_items.push(other),
+        }
+    }
+    out_items.extend(local_items);
+}
+
 fn check_and_publish(
     connection: &Connection,
     uri: &Uri,
     text: String,
 ) -> Result<DocState, Box<dyn std::error::Error + Send + Sync>> {
-    let (prog, mut diags) = parse(&text);
+    let mut sources = SourceMap::new();
+    let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
+    let (root_prog, mut diags) = parse_with_file(&text, root_id);
+
+    let mut import_spans: Vec<(String, Span)> = Vec::new();
+    let mut merged_items = Vec::new();
+    let mut visited = HashSet::new();
+    let root_path = uri_to_file_path(uri);
+    if let Some(ref p) = root_path {
+        visited.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    }
+
+    let mut local_items = Vec::new();
+    for item in root_prog.items {
+        match item {
+            Item::Import { path, span } => {
+                import_spans.push((path.clone(), span));
+                if let Some(ref rp) = root_path {
+                    let base = rp.parent().unwrap_or_else(|| Path::new("."));
+                    load_imported_module(
+                        &base.join(&path),
+                        span,
+                        &mut visited,
+                        &mut sources,
+                        &mut merged_items,
+                        &mut diags,
+                    );
+                }
+            }
+            other => local_items.push(other),
+        }
+    }
+    merged_items.extend(local_items);
+    let full_prog = Program {
+        items: merged_items,
+    };
+
     let (symbols, type_diags) = if diags.is_empty() {
-        analyze(&prog)
+        analyze(&full_prog)
     } else {
         (SymbolTable::default(), Vec::new())
     };
     diags.extend(type_diags);
 
+    let fallback_import_span = import_spans
+        .first()
+        .map(|(_, s)| *s)
+        .unwrap_or_default();
+
     let lsp_diags: Vec<lsp_types::Diagnostic> = diags
         .into_iter()
         .map(|d| {
-            let start = offset_to_position(&text, d.span.start);
-            let end = offset_to_position(&text, d.span.end.max(d.span.start));
             let severity = match d.severity {
                 Severity::Error => DiagnosticSeverity::ERROR,
                 Severity::Warning => DiagnosticSeverity::WARNING,
             };
-            lsp_types::Diagnostic {
-                range: Range::new(start, end),
-                severity: Some(severity),
-                source: Some("ochre".to_string()),
-                message: d.message,
-                ..Default::default()
+            if d.span.file_id == root_id {
+                let start = offset_to_position(&text, d.span.start);
+                let end = offset_to_position(&text, d.span.end.max(d.span.start));
+                lsp_types::Diagnostic {
+                    range: Range::new(start, end),
+                    severity: Some(severity),
+                    source: Some("ochre".to_string()),
+                    message: d.message,
+                    ..Default::default()
+                }
+            } else {
+                let (origin_name, origin_pos) = sources
+                    .get(d.span.file_id)
+                    .map(|f| {
+                        let p = offset_to_position(&f.source, d.span.start);
+                        (f.name.clone(), format!("{}:{}", p.line + 1, p.character + 1))
+                    })
+                    .unwrap_or_else(|| ("<imported>".to_string(), "1:1".to_string()));
+                let start = offset_to_position(&text, fallback_import_span.start);
+                let end = offset_to_position(
+                    &text,
+                    fallback_import_span.end.max(fallback_import_span.start),
+                );
+                lsp_types::Diagnostic {
+                    range: Range::new(start, end),
+                    severity: Some(severity),
+                    source: Some("ochre".to_string()),
+                    message: format!("in `{origin_name}:{origin_pos}`: {}", d.message),
+                    ..Default::default()
+                }
             }
         })
         .collect();
@@ -323,6 +437,7 @@ fn build_completions(symbols: Option<&SymbolTable>) -> Vec<CompletionItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ochre_syntax::parse;
 
     #[test]
     fn hover_and_position_helpers() {

@@ -13,7 +13,12 @@ pub use token::Comment;
 
 /// Lex and parse Ochre source code into an AST + diagnostics.
 pub fn parse(source: &str) -> (Program, Vec<Diagnostic>) {
-    let (tokens, mut diags) = Lexer::new(source).tokenize();
+    parse_with_file(source, 0)
+}
+
+/// Lex and parse Ochre source code tagged with `file_id` into an AST + diagnostics.
+pub fn parse_with_file(source: &str, file_id: u32) -> (Program, Vec<Diagnostic>) {
+    let (tokens, mut diags) = Lexer::with_file(source, file_id).tokenize();
     let (program, mut parse_diags) = Parser::new(tokens).parse_program();
     diags.append(&mut parse_diags);
     (program, diags)

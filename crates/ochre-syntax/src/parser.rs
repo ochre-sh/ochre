@@ -724,7 +724,8 @@ impl Parser {
                         StrPart::Literal(s) => parsed_parts.push(InterpPart::Literal(s)),
                         StrPart::Expr { source, offset } => {
                             let (sub_tokens, mut lex_diags) =
-                                Lexer::with_offset(&source, offset).tokenize();
+                                Lexer::with_offset_and_file(&source, offset, tok.span.file_id)
+                                    .tokenize();
                             self.diagnostics.append(&mut lex_diags);
                             let (sub_expr, mut parse_diags) =
                                 Parser::new(sub_tokens).parse_single_expr();
