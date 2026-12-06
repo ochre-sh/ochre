@@ -20,6 +20,8 @@ pub enum BuiltinKind {
     HttpServe,
     IntCast,
     FloatCast,
+    Exit,
+    Eprintln,
 }
 
 impl fmt::Display for BuiltinKind {
@@ -40,6 +42,8 @@ impl fmt::Display for BuiltinKind {
             BuiltinKind::HttpServe => "http_serve",
             BuiltinKind::IntCast => "int",
             BuiltinKind::FloatCast => "float",
+            BuiltinKind::Exit => "exit",
+            BuiltinKind::Eprintln => "eprintln",
         };
         write!(f, "builtin({name})")
     }
@@ -487,6 +491,86 @@ impl TypeChecker {
             .insert("input".into(), (vec![Type::Str], Type::Str));
         self.functions
             .insert("args".into(), (vec![], Type::List(Box::new(Type::Str))));
+        // Checked dynamic-value extractors (alpha.6)
+        self.functions.insert(
+            "as_int".into(),
+            (
+                vec![Type::Any],
+                Type::Result(Box::new(Type::Int), Box::new(Type::Str)),
+            ),
+        );
+        self.functions.insert(
+            "as_float".into(),
+            (
+                vec![Type::Any],
+                Type::Result(Box::new(Type::Float), Box::new(Type::Str)),
+            ),
+        );
+        self.functions.insert(
+            "as_str".into(),
+            (
+                vec![Type::Any],
+                Type::Result(Box::new(Type::Str), Box::new(Type::Str)),
+            ),
+        );
+        self.functions.insert(
+            "as_bool".into(),
+            (
+                vec![Type::Any],
+                Type::Result(Box::new(Type::Bool), Box::new(Type::Str)),
+            ),
+        );
+        self.functions.insert(
+            "as_list".into(),
+            (
+                vec![Type::Any],
+                Type::Result(
+                    Box::new(Type::List(Box::new(Type::Any))),
+                    Box::new(Type::Str),
+                ),
+            ),
+        );
+        self.functions.insert(
+            "as_map".into(),
+            (
+                vec![Type::Any],
+                Type::Result(
+                    Box::new(Type::Map(Box::new(Type::Str), Box::new(Type::Any))),
+                    Box::new(Type::Str),
+                ),
+            ),
+        );
+        // Practical stdlib APIs (alpha.6)
+        self.functions.insert(
+            "parse_int".into(),
+            (
+                vec![Type::Str],
+                Type::Result(Box::new(Type::Int), Box::new(Type::Str)),
+            ),
+        );
+        self.functions.insert(
+            "parse_float".into(),
+            (
+                vec![Type::Str],
+                Type::Result(Box::new(Type::Float), Box::new(Type::Str)),
+            ),
+        );
+        self.functions
+            .insert("is_finite".into(), (vec![Type::Float], Type::Bool));
+        self.functions.insert(
+            "read_line".into(),
+            (
+                vec![],
+                Type::Result(
+                    Box::new(Type::Option(Box::new(Type::Str))),
+                    Box::new(Type::Str),
+                ),
+            ),
+        );
+        self.functions
+            .insert("exit".into(), (vec![Type::Int], Type::Never));
+        self.functions
+            .insert("eprintln".into(), (vec![Type::Any], Type::Void));
         // Phase 3: Higher-order collection functions
         self.functions.insert(
             "map".into(),
@@ -527,6 +611,8 @@ impl TypeChecker {
             ("http_serve", BuiltinKind::HttpServe),
             ("int", BuiltinKind::IntCast),
             ("float", BuiltinKind::FloatCast),
+            ("exit", BuiltinKind::Exit),
+            ("eprintln", BuiltinKind::Eprintln),
         ] {
             self.builtins.insert(name.into(), kind);
         }
@@ -1346,11 +1432,13 @@ impl TypeChecker {
                 let callee_ty = self.resolve(&callee_raw);
                 if let Type::Builtin(kind) = callee_ty {
                     let b_ty = self.check_builtin_call(kind, args, expr.span);
-                    return if callee_flow != ControlFlow::Fallthrough {
-                        (Type::Never, callee_flow)
-                    } else {
-                        (b_ty, ControlFlow::Fallthrough)
-                    };
+                    if callee_flow != ControlFlow::Fallthrough {
+                        return (Type::Never, callee_flow);
+                    }
+                    if kind == BuiltinKind::Exit {
+                        return (Type::Never, ControlFlow::Diverges);
+                    }
+                    return (b_ty, ControlFlow::Fallthrough);
                 }
                 let mut call_flow = callee_flow;
                 let mut arg_tys: Vec<(Type, Span)> = Vec::with_capacity(args.len());
@@ -2577,6 +2665,35 @@ impl TypeChecker {
                     ));
                 }
                 Type::Float
+            }
+            BuiltinKind::Exit => {
+                if !check_arity(&mut self.diagnostics, "exit", 1) {
+                    for a in args {
+                        self.check_expr(a);
+                    }
+                    return Type::Never;
+                }
+                let ty = self.check_expr(&args[0]);
+                if self.unify(&Type::Int, &ty).is_err() {
+                    let shown = self.resolve(&ty);
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("`exit` expects an `Int` exit code (0..=255), found `{shown}`"),
+                        args[0].span,
+                    ));
+                }
+                Type::Never
+            }
+            BuiltinKind::Eprintln => {
+                if args.len() > 1 {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("`eprintln` expects 0 or 1 argument(s), found {}", args.len()),
+                        call_span,
+                    ));
+                }
+                for a in args {
+                    self.check_expr(a);
+                }
+                Type::Void
             }
         }
     }

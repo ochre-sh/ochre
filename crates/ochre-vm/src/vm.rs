@@ -21,6 +21,9 @@ pub struct Vm {
     functions: Vec<CompiledFn>,
     stack: Vec<Value>,
     script_args: Vec<String>,
+    allow_exit: bool,
+    exit_code: Option<u8>,
+    captured_stderr: Option<Vec<u8>>,
 }
 
 impl Vm {
@@ -38,6 +41,42 @@ impl Vm {
             functions: Vec::new(),
             stack: Vec::with_capacity(256),
             script_args,
+            allow_exit: true,
+            exit_code: None,
+            captured_stderr: None,
+        }
+    }
+
+    pub fn take_exit_code(&mut self) -> Option<u8> {
+        self.exit_code.take()
+    }
+
+    pub fn enable_stderr_capture(&mut self) {
+        self.captured_stderr = Some(Vec::new());
+    }
+
+    pub fn take_captured_stderr(&mut self) -> String {
+        self.captured_stderr
+            .as_mut()
+            .map(|buf| {
+                let bytes = std::mem::take(buf);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .unwrap_or_default()
+    }
+
+    fn write_stderr_line(&mut self, text: Option<&Value>) -> Result<(), String> {
+        if let Some(ref mut buf) = self.captured_stderr {
+            match text {
+                Some(v) => writeln!(buf, "{v}").map_err(|e| e.to_string()),
+                None => writeln!(buf).map_err(|e| e.to_string()),
+            }
+        } else {
+            let mut stderr = std::io::stderr();
+            match text {
+                Some(v) => writeln!(stderr, "{v}").map_err(|e| e.to_string()),
+                None => writeln!(stderr).map_err(|e| e.to_string()),
+            }
         }
     }
 
@@ -47,6 +86,9 @@ impl Vm {
             functions: self.functions.clone(),
             stack: Vec::with_capacity(64),
             script_args: self.script_args.clone(),
+            allow_exit: false,
+            exit_code: None,
+            captured_stderr: None,
         }
     }
 
@@ -782,6 +824,55 @@ impl Vm {
                                 stack_base: self.stack.len(),
                             });
                         }
+                        Value::NativeFn(ref name) if name == "exit" => {
+                            if args.len() != 1 {
+                                return Err(Diagnostic::error(
+                                    format!("`exit` expects 1 argument, got {}", args.len()),
+                                    span,
+                                ));
+                            }
+                            if !self.allow_exit {
+                                return Err(Diagnostic::error(
+                                    "`exit` cannot be called inside a spawned task or HTTP handler",
+                                    span,
+                                ));
+                            }
+                            let code = match &args[0] {
+                                Value::Int(c) if (0..=255).contains(c) => *c as u8,
+                                Value::Int(c) => {
+                                    return Err(Diagnostic::error(
+                                        format!("`exit` code must be in 0..=255, got {c}"),
+                                        span,
+                                    ));
+                                }
+                                other => {
+                                    return Err(Diagnostic::error(
+                                        format!(
+                                            "`exit` expects Int, found `{}`",
+                                            other.type_name()
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            };
+                            self.exit_code = Some(code);
+                            self.stack.clear();
+                            return Ok(Value::Void);
+                        }
+                        Value::NativeFn(ref name) if name == "eprintln" => {
+                            if args.len() > 1 {
+                                return Err(Diagnostic::error(
+                                    format!(
+                                        "`eprintln` expects 0 or 1 argument(s), got {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                            self.write_stderr_line(args.first())
+                                .map_err(|m| Diagnostic::error(m, span))?;
+                            self.stack.push(Value::Void);
+                        }
                         Value::NativeFn(ref name) if name == "args" => {
                             if !args.is_empty() {
                                 return Err(Diagnostic::error(
@@ -802,14 +893,26 @@ impl Vm {
                         }
                         Value::NativeFn(ref name) if name == "map" => {
                             let res = self.run_map(args, span, stdout)?;
+                            if self.exit_code.is_some() {
+                                self.stack.clear();
+                                return Ok(Value::Void);
+                            }
                             self.stack.push(res);
                         }
                         Value::NativeFn(ref name) if name == "filter" => {
                             let res = self.run_filter(args, span, stdout)?;
+                            if self.exit_code.is_some() {
+                                self.stack.clear();
+                                return Ok(Value::Void);
+                            }
                             self.stack.push(res);
                         }
                         Value::NativeFn(ref name) if name == "reduce" => {
                             let res = self.run_reduce(args, span, stdout)?;
+                            if self.exit_code.is_some() {
+                                self.stack.clear();
+                                return Ok(Value::Void);
+                            }
                             self.stack.push(res);
                         }
                         Value::NativeFn(name) => {

@@ -9,7 +9,9 @@ use wasm_bindgen::prelude::*;
 struct RunResponse {
     ok: bool,
     output: String,
+    stderr: String,
     error: Option<String>,
+    exit_code: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -60,36 +62,58 @@ pub fn run_ochre(source: &str) -> String {
         let resp = RunResponse {
             ok: false,
             output: String::new(),
+            stderr: String::new(),
             error: Some(format_diags_plain(source, &diags)),
+            exit_code: Some(1),
         };
         return serde_json::to_string(&resp).unwrap_or_default();
     }
 
     let compiled = compile(&program);
     let mut vm = Vm::new();
+    vm.enable_stderr_capture();
     let mut buf = Vec::new();
-    match vm.run(compiled, &mut buf) {
+    let res = vm.run(compiled, &mut buf);
+    let output = String::from_utf8_lossy(&buf).into_owned();
+    let stderr = vm.take_captured_stderr();
+    if let Some(code) = vm.take_exit_code() {
+        let resp = RunResponse {
+            ok: code == 0,
+            output,
+            stderr,
+            error: None,
+            exit_code: Some(code),
+        };
+        return serde_json::to_string(&resp).unwrap_or_default();
+    }
+    match res {
         Ok(Value::Result(Err(err_val))) => {
             let resp = RunResponse {
                 ok: false,
-                output: String::from_utf8_lossy(&buf).into_owned(),
+                output,
+                stderr,
                 error: Some(format!("Error: {err_val}")),
+                exit_code: Some(1),
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
         Ok(_) => {
             let resp = RunResponse {
                 ok: true,
-                output: String::from_utf8_lossy(&buf).into_owned(),
+                output,
+                stderr,
                 error: None,
+                exit_code: Some(0),
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
         Err(err) => {
             let resp = RunResponse {
                 ok: false,
-                output: String::from_utf8_lossy(&buf).into_owned(),
+                output,
+                stderr,
                 error: Some(format_diags_plain(source, &[err])),
+                exit_code: Some(1),
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }

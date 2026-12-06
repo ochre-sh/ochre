@@ -50,6 +50,13 @@ struct RuntimeFns {
     println_bool: FuncId,
     print_str: FuncId,
     println_str: FuncId,
+    eprintln_int: FuncId,
+    eprintln_float: FuncId,
+    eprintln_bool: FuncId,
+    eprintln_str: FuncId,
+    eprintln_empty: FuncId,
+    is_finite: FuncId,
+    exit_fn: FuncId,
     fmod: FuncId,
     panic_div_zero: FuncId,
     panic_mod_zero: FuncId,
@@ -583,30 +590,80 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     ));
                 };
 
-                if name == "print" || name == "println" {
-                    let is_ln = name == "println";
+                if name == "print" || name == "println" || name == "eprintln" {
+                    let is_err = name == "eprintln";
+                    let is_ln = name == "println" || is_err;
                     if let Some(arg) = args.first() {
                         let (vopt, ty) = self.lower_expr(arg)?;
+                        if self.terminated {
+                            return Ok((None, NativeTy::Void));
+                        }
                         let v = vopt.ok_or_else(|| {
                             Diagnostic::error("cannot print Void in native build", arg.span)
                         })?;
-                        let rt_id = match (ty, is_ln) {
-                            (NativeTy::Int, false) => self.rt.print_int,
-                            (NativeTy::Int, true) => self.rt.println_int,
-                            (NativeTy::Float, false) => self.rt.print_float,
-                            (NativeTy::Float, true) => self.rt.println_float,
-                            (NativeTy::Bool, false) => self.rt.print_bool,
-                            (NativeTy::Bool, true) => self.rt.println_bool,
-                            (NativeTy::Str, false) => self.rt.print_str,
-                            (NativeTy::Str, true) => self.rt.println_str,
-                            (NativeTy::Void, _) => {
+                        let rt_id = match (ty, is_err, is_ln) {
+                            (NativeTy::Int, true, _) => self.rt.eprintln_int,
+                            (NativeTy::Float, true, _) => self.rt.eprintln_float,
+                            (NativeTy::Bool, true, _) => self.rt.eprintln_bool,
+                            (NativeTy::Str, true, _) => self.rt.eprintln_str,
+                            (NativeTy::Int, false, false) => self.rt.print_int,
+                            (NativeTy::Int, false, true) => self.rt.println_int,
+                            (NativeTy::Float, false, false) => self.rt.print_float,
+                            (NativeTy::Float, false, true) => self.rt.println_float,
+                            (NativeTy::Bool, false, false) => self.rt.print_bool,
+                            (NativeTy::Bool, false, true) => self.rt.println_bool,
+                            (NativeTy::Str, false, false) => self.rt.print_str,
+                            (NativeTy::Str, false, true) => self.rt.println_str,
+                            (NativeTy::Void, _, _) => {
                                 return Err(Diagnostic::error("cannot print Void", arg.span))
                             }
                         };
                         let fref = self.module.declare_func_in_func(rt_id, self.builder.func);
                         self.builder.ins().call(fref, &[v]);
+                    } else if is_err {
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.rt.eprintln_empty, self.builder.func);
+                        self.builder.ins().call(fref, &[]);
                     }
                     return Ok((None, NativeTy::Void));
+                }
+
+                if name == "is_finite" {
+                    if let Some(arg) = args.first() {
+                        let (vopt, _) = self.lower_expr(arg)?;
+                        if self.terminated {
+                            return Ok((None, NativeTy::Void));
+                        }
+                        let v = vopt.ok_or_else(|| {
+                            Diagnostic::error("`is_finite` argument produced Void", arg.span)
+                        })?;
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.rt.is_finite, self.builder.func);
+                        let call = self.builder.ins().call(fref, &[v]);
+                        let res = self.builder.inst_results(call)[0];
+                        return Ok((Some(res), NativeTy::Bool));
+                    }
+                }
+
+                if name == "exit" {
+                    if let Some(arg) = args.first() {
+                        let (vopt, _) = self.lower_expr(arg)?;
+                        if self.terminated {
+                            return Ok((None, NativeTy::Void));
+                        }
+                        let v = vopt.ok_or_else(|| {
+                            Diagnostic::error("`exit` argument produced Void", arg.span)
+                        })?;
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.rt.exit_fn, self.builder.func);
+                        self.builder.ins().call(fref, &[v]);
+                        self.builder.ins().trap(TrapCode::unwrap_user(3));
+                        self.terminated = true;
+                        return Ok((None, NativeTy::Void));
+                    }
                 }
 
                 let sig = self.funcs.get(name).ok_or_else(|| {
@@ -824,6 +881,13 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
         println_bool: decl_rt("ochre_println_bool", &[types::I8], None)?,
         print_str: decl_rt("ochre_print_str", &[ptr_ty], None)?,
         println_str: decl_rt("ochre_println_str", &[ptr_ty], None)?,
+        eprintln_int: decl_rt("ochre_eprintln_int", &[types::I64], None)?,
+        eprintln_float: decl_rt("ochre_eprintln_float", &[types::F64], None)?,
+        eprintln_bool: decl_rt("ochre_eprintln_bool", &[types::I8], None)?,
+        eprintln_str: decl_rt("ochre_eprintln_str", &[ptr_ty], None)?,
+        eprintln_empty: decl_rt("ochre_eprintln_empty", &[], None)?,
+        is_finite: decl_rt("ochre_is_finite", &[types::F64], Some(types::I8))?,
+        exit_fn: decl_rt("ochre_exit", &[types::I64], None)?,
         fmod: decl_rt("fmod", &[types::F64, types::F64], Some(types::F64))?,
         panic_div_zero: decl_rt("ochre_panic_div_zero", &[], None)?,
         panic_mod_zero: decl_rt("ochre_panic_mod_zero", &[], None)?,
@@ -1069,24 +1133,24 @@ const OCHRE_RUNTIME_C: &str = r#"
 
 extern void ochre_main(void);
 
-static void ochre_write_float(double v, int newline) {
+static void ochre_write_float_stream(FILE* stream, double v, int newline) {
     if (isnan(v)) {
-        printf(newline ? "NaN\n" : "NaN");
+        fprintf(stream, newline ? "NaN\n" : "NaN");
         return;
     }
     if (isinf(v)) {
         if (v < 0) {
-            printf(newline ? "-inf\n" : "-inf");
+            fprintf(stream, newline ? "-inf\n" : "-inf");
         } else {
-            printf(newline ? "inf\n" : "inf");
+            fprintf(stream, newline ? "inf\n" : "inf");
         }
         return;
     }
     if (v == 0.0) {
         if (signbit(v)) {
-            printf(newline ? "-0.0\n" : "-0.0");
+            fprintf(stream, newline ? "-0.0\n" : "-0.0");
         } else {
-            printf(newline ? "0.0\n" : "0.0");
+            fprintf(stream, newline ? "0.0\n" : "0.0");
         }
         return;
     }
@@ -1101,20 +1165,36 @@ static void ochre_write_float(double v, int newline) {
         strncat(buf, ".0", sizeof(buf) - strlen(buf) - 1);
     }
     if (newline) {
-        printf("%s\n", buf);
+        fprintf(stream, "%s\n", buf);
     } else {
-        printf("%s", buf);
+        fprintf(stream, "%s", buf);
     }
 }
 
 void ochre_print_int(int64_t v) { printf("%lld", (long long)v); }
 void ochre_println_int(int64_t v) { printf("%lld\n", (long long)v); }
-void ochre_print_float(double v) { ochre_write_float(v, 0); }
-void ochre_println_float(double v) { ochre_write_float(v, 1); }
+void ochre_print_float(double v) { ochre_write_float_stream(stdout, v, 0); }
+void ochre_println_float(double v) { ochre_write_float_stream(stdout, v, 1); }
 void ochre_print_bool(int8_t v) { printf("%s", v ? "true" : "false"); }
 void ochre_println_bool(int8_t v) { printf("%s\n", v ? "true" : "false"); }
 void ochre_print_str(const char* s) { printf("%s", s); }
 void ochre_println_str(const char* s) { printf("%s\n", s); }
+
+void ochre_eprintln_int(int64_t v) { fprintf(stderr, "%lld\n", (long long)v); }
+void ochre_eprintln_float(double v) { ochre_write_float_stream(stderr, v, 1); }
+void ochre_eprintln_bool(int8_t v) { fprintf(stderr, "%s\n", v ? "true" : "false"); }
+void ochre_eprintln_str(const char* s) { fprintf(stderr, "%s\n", s); }
+void ochre_eprintln_empty(void) { fprintf(stderr, "\n"); }
+
+int8_t ochre_is_finite(double v) { return isfinite(v) ? 1 : 0; }
+
+void ochre_exit(int64_t code) {
+    if (code < 0 || code > 255) {
+        fprintf(stderr, "Error: `exit` code must be in 0..=255, got %lld\n", (long long)code);
+        exit(1);
+    }
+    exit((int)code);
+}
 
 void ochre_panic_div_zero(void) {
     fprintf(stderr, "Error: integer division by zero\n");
@@ -1459,5 +1539,34 @@ mod tests {
                 .any(|d| d.message.contains("top-level global `LIMIT` is not yet supported")),
             "expected capability-specific diagnostic for top-level global, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn alpha6_differential_is_finite_eprintln_and_exit() {
+        let fin_src = r#"
+            fn main() {
+                println(is_finite(1.5))
+                println(is_finite(-0.0))
+                println(is_finite(1.0 / 0.0))
+                println(is_finite(-1.0 / 0.0))
+                println(is_finite(0.0 / 0.0))
+            }
+        "#;
+        assert_vm_matches_aot(
+            "is_finite",
+            fin_src,
+            "true\ntrue\nfalse\nfalse\nfalse\n",
+        );
+
+        let ex_src = "fn main() {\n    println(\"ok\")\n    eprintln(\"warn\")\n    exit(9)\n}\n";
+        let (prog, pdiags) = parse(ex_src);
+        assert!(pdiags.is_empty());
+        let bin = std::env::temp_dir().join(format!("ochre_diff_exit_{}", std::process::id()));
+        build_executable(&prog, &bin).expect("AOT build failed");
+        let out = Command::new(&bin).output().unwrap();
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(out.status.code(), Some(9));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), "warn\n");
     }
 }

@@ -311,3 +311,65 @@ fn cli_fallible_main_sets_exit_status_and_stderr() {
     assert!(out_ok.status.success(), "Ok main should exit 0");
     assert_eq!(String::from_utf8_lossy(&out_ok.stdout).trim(), "ok");
 }
+
+#[test]
+fn cli_read_line_eof_empty_crlf_and_exit_eprintln() {
+    let rl_script = write_temp_script(
+        "readline",
+        r#"
+fn main() {
+    while true {
+        match read_line() {
+            Ok(opt) => match opt {
+                Some(line) => println("LINE:[{line}]"),
+                None => {
+                    println("EOF")
+                    break
+                },
+            },
+            Err(e) => {
+                eprintln("ERR:{e}")
+                exit(2)
+            },
+        }
+    }
+}
+"#,
+    );
+    let mut child = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&rl_script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ochre");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all("hello\n\ncrlf\r\nlast_no_nl".as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&rl_script);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "LINE:[hello]\nLINE:[]\nLINE:[crlf]\nLINE:[last_no_nl]\nEOF\n"
+    );
+
+    // exit(7) + eprintln
+    let ex_script = write_temp_script(
+        "exit_eprintln",
+        "fn main() {\n    println(\"out\")\n    eprintln(\"err_msg\")\n    exit(7)\n}\n",
+    );
+    let out_ex = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&ex_script)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&ex_script);
+    assert_eq!(out_ex.status.code(), Some(7));
+    assert_eq!(String::from_utf8(out_ex.stdout).unwrap(), "out\n");
+    assert_eq!(String::from_utf8(out_ex.stderr).unwrap(), "err_msg\n");
+}

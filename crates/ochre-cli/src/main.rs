@@ -491,7 +491,11 @@ fn run_file(file: &Path, script_args: Vec<String>) -> ExitCode {
     let compiled = compile(&program);
     let mut vm = Vm::with_args(script_args);
     let mut stdout = io::stdout();
-    match vm.run(compiled, &mut stdout) {
+    let res = vm.run(compiled, &mut stdout);
+    if let Some(code) = vm.take_exit_code() {
+        return ExitCode::from(code);
+    }
+    match res {
         Ok(Value::Result(Err(err_val))) => {
             eprintln!("Error: {err_val}");
             ExitCode::FAILURE
@@ -535,6 +539,7 @@ fn run_repl() -> ExitCode {
                 }
                 let compiled = compile_for_repl(&program);
                 match vm.run(compiled, &mut stdout) {
+                    Ok(_) if vm.take_exit_code().is_some() => break,
                     Ok(Value::Void) => {}
                     Ok(val) => println!("=> {val}"),
                     Err(err) => eprint_diagnostics("<repl>", trimmed, &[err]),

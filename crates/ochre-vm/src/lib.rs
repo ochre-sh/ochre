@@ -562,4 +562,110 @@ mod tests {
         assert!(get_hdr.starts_with("HTTP/1.1 200 OK"), "{get_hdr}");
         assert_eq!(get_body, "hello");
     }
+
+    #[test]
+    fn alpha6_as_extractors_parse_numeric_is_finite_exit_and_eprintln() {
+        let out = run_and_capture(
+            r#"
+            fn check_json() -> Int!Str {
+                let raw = json_parse('{"units": 7, "bad": "three", "items": [1, 2], "ok": true, "ratio": 2.5}')?
+                let obj = as_map(raw)?
+                let u = as_int(obj["units"] ?? None)?
+                let items = as_list(obj["items"] ?? None)?
+                let ok = as_bool(obj["ok"] ?? None)?
+                let ratio = as_float(obj["ratio"] ?? None)?
+                let bad_err = match as_int(obj["bad"] ?? None) {
+                    Ok(_) => "unexpected",
+                    Err(msg) => msg,
+                }
+                let coerce_err = match as_int(42.0) {
+                    Ok(_) => "unexpected",
+                    Err(msg) => msg,
+                }
+                let float_coerce_err = match as_float(42) {
+                    Ok(_) => "unexpected",
+                    Err(msg) => msg,
+                }
+                let str_coerce_err = match as_str(42) {
+                    Ok(_) => "unexpected",
+                    Err(msg) => msg,
+                }
+                println("{u}|{len(items)}|{ok}|{ratio}")
+                println("{bad_err}|{coerce_err}|{float_coerce_err}|{str_coerce_err}")
+                return Ok(u)
+            }
+            fn main() {
+                let _ = check_json()
+                println(parse_int("  -42 "))
+                println(parse_int("-9223372036854775808"))
+                println(parse_int("9223372036854775808"))
+                println(parse_int("3.5"))
+                println(parse_int(""))
+                println(parse_float(" 3.5e2 "))
+                println(parse_float("-0.0"))
+                println(parse_float("NaN"))
+                println(parse_float("Infinity"))
+                println(parse_float("1e400"))
+                println("{is_finite(1.5)}|{is_finite(-0.0)}|{is_finite(1.0 / 0.0)}|{is_finite(0.0 / 0.0)}")
+            }
+        "#,
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "7|2|true|2.5\n",
+                "expected Int, found Str|expected Int, found Float|expected Float, found Int|expected Str, found Int\n",
+                "Ok(-42)\n",
+                "Ok(-9223372036854775808)\n",
+                "Err(cannot parse `9223372036854775808` as Int)\n",
+                "Err(cannot parse `3.5` as Int)\n",
+                "Err(cannot parse `` as Int)\n",
+                "Ok(350.0)\n",
+                "Ok(-0.0)\n",
+                "Err(cannot parse `NaN` as finite Float)\n",
+                "Err(cannot parse `Infinity` as finite Float)\n",
+                "Err(cannot parse `1e400` as finite Float)\n",
+                "true|true|false|false\n",
+            )
+        );
+
+        // eprintln capture + exit(code) structured exit + out-of-range exit + worker exit rejection
+        let (prog, diags) = parse(
+            r#"
+            fn main() {
+                println("to_stdout")
+                eprintln("to_stderr")
+                eprintln()
+                exit(42)
+                println("unreachable")
+            }
+        "#,
+        );
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        vm.enable_stderr_capture();
+        let mut out_buf = Vec::new();
+        vm.run(compile(&prog), &mut out_buf).expect("clean exit");
+        assert_eq!(String::from_utf8(out_buf).unwrap(), "to_stdout\n");
+        assert_eq!(vm.take_captured_stderr(), "to_stderr\n\n");
+        assert_eq!(vm.take_exit_code(), Some(42));
+
+        // Out-of-range exit code rejected
+        let (p_oor, _) = parse("fn main() { exit(300) }");
+        let mut vm_oor = Vm::new();
+        let mut b = Vec::new();
+        let err_oor = vm_oor.run(compile(&p_oor), &mut b).unwrap_err();
+        assert!(err_oor.message.contains("0..=255"), "{}", err_oor.message);
+
+        // Worker cannot call exit()
+        let (p_w, _) = parse("fn main() { let t = spawn { exit(1) }\n join(t) }");
+        let mut vm_w = Vm::new();
+        let mut bw = Vec::new();
+        let err_w = vm_w.run(compile(&p_w), &mut bw).unwrap_err();
+        assert!(
+            err_w.message.contains("cannot be called inside a spawned task"),
+            "{}",
+            err_w.message
+        );
+    }
 }

@@ -238,6 +238,113 @@ pub fn call_native(
                 .collect();
             Ok(Value::List(Arc::new(cli_args)))
         }
+        "as_int" => match args.first() {
+            Some(Value::Int(n)) => Ok(Value::Result(Ok(Box::new(Value::Int(*n))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected Int, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_int` expects 1 argument".into()),
+        },
+        "as_float" => match args.first() {
+            Some(Value::Float(f)) => Ok(Value::Result(Ok(Box::new(Value::Float(*f))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected Float, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_float` expects 1 argument".into()),
+        },
+        "as_str" => match args.first() {
+            Some(Value::Str(s)) => Ok(Value::Result(Ok(Box::new(Value::Str(s.clone()))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected Str, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_str` expects 1 argument".into()),
+        },
+        "as_bool" => match args.first() {
+            Some(Value::Bool(b)) => Ok(Value::Result(Ok(Box::new(Value::Bool(*b))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected Bool, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_bool` expects 1 argument".into()),
+        },
+        "as_list" => match args.first() {
+            Some(Value::List(l)) => Ok(Value::Result(Ok(Box::new(Value::List(l.clone()))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected List, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_list` expects 1 argument".into()),
+        },
+        "as_map" => match args.first() {
+            Some(Value::Map(m)) => Ok(Value::Result(Ok(Box::new(Value::Map(m.clone()))))),
+            Some(other) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                "expected Map, found {}",
+                other.type_name()
+            ))))))),
+            None => Err("`as_map` expects 1 argument".into()),
+        },
+        "parse_int" => match args.first() {
+            Some(Value::Str(s)) => match s.trim().parse::<i64>() {
+                Ok(n) => Ok(Value::Result(Ok(Box::new(Value::Int(n))))),
+                Err(_) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                    "cannot parse `{s}` as Int"
+                ))))))),
+            },
+            Some(other) => Err(format!("`parse_int` expects Str, found `{}`", other.type_name())),
+            None => Err("`parse_int` expects 1 argument".into()),
+        },
+        "parse_float" => match args.first() {
+            Some(Value::Str(s)) => match s.trim().parse::<f64>() {
+                Ok(f) if f.is_finite() => Ok(Value::Result(Ok(Box::new(Value::Float(f))))),
+                Ok(_) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                    "cannot parse `{s}` as finite Float"
+                ))))))),
+                Err(_) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(format!(
+                    "cannot parse `{s}` as Float"
+                ))))))),
+            },
+            Some(other) => Err(format!("`parse_float` expects Str, found `{}`", other.type_name())),
+            None => Err("`parse_float` expects 1 argument".into()),
+        },
+        "is_finite" => match args.first() {
+            Some(Value::Float(f)) => Ok(Value::Bool(f.is_finite())),
+            Some(other) => Err(format!("`is_finite` expects Float, found `{}`", other.type_name())),
+            None => Err("`is_finite` expects 1 argument".into()),
+        },
+        "read_line" => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = args;
+                return Err("`read_line` requires a terminal (use the native Ochre CLI)".into());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if !args.is_empty() {
+                    return Err(format!("`read_line` expects 0 arguments, got {}", args.len()));
+                }
+                let mut line = String::new();
+                match std::io::stdin().read_line(&mut line) {
+                    Ok(0) => Ok(Value::Result(Ok(Box::new(Value::Option(None))))),
+                    Ok(_) => {
+                        if line.ends_with('\n') {
+                            line.pop();
+                            if line.ends_with('\r') {
+                                line.pop();
+                            }
+                        }
+                        Ok(Value::Result(Ok(Box::new(Value::Option(Some(Box::new(
+                            Value::Str(Arc::new(line)),
+                        )))))))
+                    }
+                    Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
+                        e.to_string(),
+                    )))))),
+                }
+            }
+        }
         _ => Err(format!("unknown native function `{name}`")),
     }
 }
@@ -330,4 +437,16 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "map",
     "filter",
     "reduce",
+    "as_int",
+    "as_float",
+    "as_str",
+    "as_bool",
+    "as_list",
+    "as_map",
+    "parse_int",
+    "parse_float",
+    "is_finite",
+    "read_line",
+    "exit",
+    "eprintln",
 ];
