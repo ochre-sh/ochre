@@ -1038,12 +1038,11 @@ impl Vm {
     ) -> Result<(), Diagnostic> {
         let b = self.pop(span)?;
         let a = self.pop(span)?;
-        let ord = match (a, b) {
-            (Value::Int(x), Value::Int(y)) => x.cmp(&y),
-            (Value::Float(x), Value::Float(y)) => x
-                .partial_cmp(&y)
-                .ok_or_else(|| Diagnostic::error("cannot compare NaN", span))?,
-            (Value::Str(x), Value::Str(y)) => x.cmp(&y),
+        let result = match (a, b) {
+            (Value::Int(x), Value::Int(y)) => pred(x.cmp(&y)),
+            // IEEE 754: any ordered comparison involving NaN evaluates to false.
+            (Value::Float(x), Value::Float(y)) => x.partial_cmp(&y).map(pred).unwrap_or(false),
+            (Value::Str(x), Value::Str(y)) => pred(x.cmp(&y)),
             (x, y) => {
                 return Err(Diagnostic::error(
                     format!("cannot compare `{}` and `{}`", x.type_name(), y.type_name()),
@@ -1051,7 +1050,7 @@ impl Vm {
                 ))
             }
         };
-        self.stack.push(Value::Bool(pred(ord)));
+        self.stack.push(Value::Bool(result));
         Ok(())
     }
 }

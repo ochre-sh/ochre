@@ -9,7 +9,7 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ochre_diagnostics::{Diagnostic, Span};
 use ochre_syntax::ast::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use target_lexicon::Triple;
@@ -67,6 +67,7 @@ struct FnLowerer<'a, 'b> {
     module: &'b mut ObjectModule,
     ptr_ty: ClifType,
     funcs: &'b HashMap<String, FnSigInfo>,
+    top_level_globals: &'b HashSet<String>,
     rt: &'b RuntimeFns,
     str_counter: &'b mut usize,
     next_var: usize,
@@ -400,8 +401,19 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             }
             ExprKind::Ident(name) => {
                 let (var, ty) = self.lookup_var(name).ok_or_else(|| {
-                    Diagnostic::error(format!("undefined local `{name}`"), expr.span)
-                        .with_help("top-level variables accessed across functions are not yet supported in native `ochre build`; run with `ochre <file.och>` (VM mode)")
+                    if self.top_level_globals.contains(name) {
+                        Diagnostic::error(
+                            format!(
+                                "top-level global `{name}` is not yet supported inside functions in native `ochre build`"
+                            ),
+                            expr.span,
+                        )
+                        .with_help(
+                            "move the variable inside `main()` or pass it as a parameter, or run with `ochre <file.och>` (VM mode)",
+                        )
+                    } else {
+                        Diagnostic::error(format!("undefined local `{name}`"), expr.span)
+                    }
                 })?;
                 Ok((Some(self.builder.use_var(var)), ty))
             }
@@ -823,6 +835,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
     let mut funcs: HashMap<String, FnSigInfo> = HashMap::new();
     let mut fn_defs: Vec<&FnDef> = Vec::new();
     let mut top_stmts: Vec<&Stmt> = Vec::new();
+    let mut top_level_globals: HashSet<String> = HashSet::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
@@ -879,7 +892,12 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                     },
                 );
             }
-            Item::Stmt(s) => top_stmts.push(s),
+            Item::Stmt(s) => {
+                if let StmtKind::Let { name, .. } = &s.kind {
+                    top_level_globals.insert(name.clone());
+                }
+                top_stmts.push(s);
+            }
             _ => {}
         }
     }
@@ -950,6 +968,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                 module: &mut module,
                 ptr_ty,
                 funcs: &funcs,
+                top_level_globals: &top_level_globals,
                 rt: &rt,
                 str_counter: &mut str_counter,
                 next_var,
@@ -998,6 +1017,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                 module: &mut module,
                 ptr_ty,
                 funcs: &funcs,
+                top_level_globals: &top_level_globals,
                 rt: &rt,
                 str_counter: &mut str_counter,
                 next_var: 0,
@@ -1403,5 +1423,41 @@ mod tests {
             }
         "#;
         assert_vm_matches_aot("r1_nested_return", src, "15\n4\n1\n4\n5\n");
+    }
+
+    #[test]
+    fn p3_differential_nan_comparisons_and_native_global_diag() {
+        let nan_src = r#"
+            fn main() {
+                let nan = 0.0 / 0.0
+                let inf = 1.0 / 0.0
+                let ninf = -1.0 / 0.0
+                println(nan < 1.0)
+                println(nan <= 1.0)
+                println(nan > 1.0)
+                println(nan >= 1.0)
+                println(1.0 < nan)
+                println(1.0 >= nan)
+                println(nan == nan)
+                println(nan != nan)
+                println(ninf < 0.0)
+                println(inf > 100.0)
+                println(-0.0 == 0.0)
+            }
+        "#;
+        assert_vm_matches_aot(
+            "p3_nan_cmp",
+            nan_src,
+            "false\nfalse\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\n",
+        );
+
+        let (p_glob, pdiags) = parse("let LIMIT = 10\nfn main() { println(LIMIT) }\n");
+        assert!(pdiags.is_empty());
+        let err = compile_to_object(&p_glob).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|d| d.message.contains("top-level global `LIMIT` is not yet supported")),
+            "expected capability-specific diagnostic for top-level global, got: {err:?}"
+        );
     }
 }
