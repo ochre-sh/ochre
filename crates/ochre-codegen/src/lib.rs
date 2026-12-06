@@ -1219,6 +1219,93 @@ int main(void) {
 }
 "#;
 
+/// Compute a deterministic 64-bit FNV-1a hash for cache-keying the compiled C runtime object.
+fn runtime_cache_key() -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [
+        OCHRE_RUNTIME_C.as_bytes(),
+        b"\0",
+        std::env::consts::ARCH.as_bytes(),
+        b"\0",
+        std::env::consts::OS.as_bytes(),
+    ] {
+        for &b in part {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!(
+        "ochre_rt_{}_{}_{:016x}.o",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        hash
+    )
+}
+
+/// Return a path to a compiled `ochre_rt.o`, compiling and atomically caching it on first use.
+/// Returns `(path, should_delete_after_link)`.
+fn ensure_runtime_object(
+    tmp_dir: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<(std::path::PathBuf, bool), Vec<Diagnostic>> {
+    let cached_path = tmp_dir.join(runtime_cache_key());
+    if let Ok(meta) = std::fs::metadata(&cached_path) {
+        if meta.is_file() && meta.len() > 0 {
+            return Ok((cached_path, false));
+        }
+    }
+
+    let rt_c_path = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.c"));
+    let rt_tmp_obj = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.o"));
+
+    std::fs::write(&rt_c_path, OCHRE_RUNTIME_C).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("failed to write runtime shim: {e}"),
+            Span::default(),
+        )]
+    })?;
+
+    let status = Command::new("cc")
+        .arg("-O2")
+        .arg("-c")
+        .arg(&rt_c_path)
+        .arg("-o")
+        .arg(&rt_tmp_obj)
+        .status();
+
+    let _ = std::fs::remove_file(&rt_c_path);
+
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            let _ = std::fs::remove_file(&rt_tmp_obj);
+            return Err(vec![Diagnostic::error(
+                format!("C compiler `cc` exited with status {s} while compiling runtime shim"),
+                Span::default(),
+            )]);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&rt_tmp_obj);
+            return Err(vec![Diagnostic::error(
+                format!("failed to invoke system compiler `cc`: {e}"),
+                Span::default(),
+            )
+            .with_help("install gcc or clang (`sudo apt install build-essential`)")]);
+        }
+    }
+
+    // Atomically publish into the shared temp cache; if rename fails, use the temporary object.
+    if std::fs::rename(&rt_tmp_obj, &cached_path).is_ok() {
+        Ok((cached_path, false))
+    } else if cached_path.is_file() {
+        let _ = std::fs::remove_file(&rt_tmp_obj);
+        Ok((cached_path, false))
+    } else {
+        Ok((rt_tmp_obj, true))
+    }
+}
+
 /// Compile an Ochre `Program` and link it into a standalone native executable using `cc`.
 pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec<Diagnostic>> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1230,24 +1317,30 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
     let pid = std::process::id();
     let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
     let obj_path = tmp_dir.join(format!("ochre_build_{pid}_{seq}.o"));
-    let rt_path = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.c"));
 
     std::fs::write(&obj_path, &obj_bytes)
         .map_err(|e| vec![Diagnostic::error(format!("failed to write object file: {e}"), Span::default())])?;
-    std::fs::write(&rt_path, OCHRE_RUNTIME_C)
-        .map_err(|e| vec![Diagnostic::error(format!("failed to write runtime shim: {e}"), Span::default())])?;
+
+    let (rt_obj_path, cleanup_rt_obj) = match ensure_runtime_object(&tmp_dir, pid, seq) {
+        Ok(res) => res,
+        Err(diags) => {
+            let _ = std::fs::remove_file(&obj_path);
+            return Err(diags);
+        }
+    };
 
     let status = Command::new("cc")
-        .arg("-O2")
         .arg(&obj_path)
-        .arg(&rt_path)
+        .arg(&rt_obj_path)
         .arg("-lm")
         .arg("-o")
         .arg(output_path)
         .status();
 
     let _ = std::fs::remove_file(&obj_path);
-    let _ = std::fs::remove_file(&rt_path);
+    if cleanup_rt_obj {
+        let _ = std::fs::remove_file(&rt_obj_path);
+    }
 
     match status {
         Ok(s) if s.success() => Ok(()),
