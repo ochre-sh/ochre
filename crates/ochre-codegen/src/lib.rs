@@ -1,7 +1,7 @@
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    types, AbiParam, Block as ClifBlock, InstBuilder, Signature, Type as ClifType, UserFuncName,
-    Value as ClifValue,
+    types, AbiParam, Block as ClifBlock, InstBuilder, Signature, TrapCode, Type as ClifType,
+    UserFuncName, Value as ClifValue,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -50,6 +50,11 @@ struct RuntimeFns {
     println_bool: FuncId,
     print_str: FuncId,
     println_str: FuncId,
+    fmod: FuncId,
+    panic_div_zero: FuncId,
+    panic_mod_zero: FuncId,
+    panic_div_overflow: FuncId,
+    panic_mod_overflow: FuncId,
 }
 
 struct LoopBlocks {
@@ -65,33 +70,123 @@ struct FnLowerer<'a, 'b> {
     rt: &'b RuntimeFns,
     str_counter: &'b mut usize,
     next_var: usize,
-    vars: HashMap<String, (Variable, NativeTy)>,
+    scopes: Vec<HashMap<String, (Variable, NativeTy)>>,
     loops: Vec<LoopBlocks>,
     terminated: bool,
 }
 
 impl<'a, 'b> FnLowerer<'a, 'b> {
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn define_var(&mut self, name: String, var: Variable, ty: NativeTy) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, (var, ty));
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(Variable, NativeTy)> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(&entry) = scope.get(name) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
     fn alloc_var(&mut self, ty: ClifType) -> Variable {
         let v = Variable::from_u32(self.next_var as u32);
         self.next_var += 1;
         self.builder.declare_var(v, ty);
         v
     }
-    fn lower_block(&mut self, block: &Block) -> Result<(Option<ClifValue>, NativeTy), Diagnostic> {
-        for stmt in &block.stmts {
-            if self.terminated {
-                break;
-            }
-            self.lower_stmt(stmt)?;
-        }
-        if self.terminated {
-            return Ok((None, NativeTy::Void));
-        }
-        if let Some(tail) = &block.tail {
-            self.lower_expr(tail)
+
+    fn lower_checked_int_div_or_mod(
+        &mut self,
+        l: ClifValue,
+        r: ClifValue,
+        is_mod: bool,
+    ) -> ClifValue {
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let is_zero = self.builder.ins().icmp(IntCC::Equal, r, zero);
+        let zero_blk = self.builder.create_block();
+        let check_ovf_blk = self.builder.create_block();
+        let ovf_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+
+        self.builder
+            .ins()
+            .brif(is_zero, zero_blk, &[], check_ovf_blk, &[]);
+
+        // Division / remainder by zero trap
+        self.builder.switch_to_block(zero_blk);
+        self.builder.seal_block(zero_blk);
+        let zero_fn = if is_mod {
+            self.rt.panic_mod_zero
         } else {
-            Ok((None, NativeTy::Void))
+            self.rt.panic_div_zero
+        };
+        let zref = self.module.declare_func_in_func(zero_fn, self.builder.func);
+        self.builder.ins().call(zref, &[]);
+        self.builder.ins().trap(TrapCode::unwrap_user(1));
+
+        // Signed overflow check: i64::MIN / -1 or i64::MIN % -1
+        self.builder.switch_to_block(check_ovf_blk);
+        self.builder.seal_block(check_ovf_blk);
+        let min_val = self.builder.ins().iconst(types::I64, i64::MIN);
+        let neg_one = self.builder.ins().iconst(types::I64, -1);
+        let is_min = self.builder.ins().icmp(IntCC::Equal, l, min_val);
+        let is_neg1 = self.builder.ins().icmp(IntCC::Equal, r, neg_one);
+        let is_ovf = self.builder.ins().band(is_min, is_neg1);
+        self.builder
+            .ins()
+            .brif(is_ovf, ovf_blk, &[], ok_blk, &[]);
+
+        self.builder.switch_to_block(ovf_blk);
+        self.builder.seal_block(ovf_blk);
+        let ovf_fn = if is_mod {
+            self.rt.panic_mod_overflow
+        } else {
+            self.rt.panic_div_overflow
+        };
+        let oref = self.module.declare_func_in_func(ovf_fn, self.builder.func);
+        self.builder.ins().call(oref, &[]);
+        self.builder.ins().trap(TrapCode::unwrap_user(2));
+
+        self.builder.switch_to_block(ok_blk);
+        self.builder.seal_block(ok_blk);
+        if is_mod {
+            self.builder.ins().srem(l, r)
+        } else {
+            self.builder.ins().sdiv(l, r)
         }
+    }
+
+    fn lower_block(&mut self, block: &Block) -> Result<(Option<ClifValue>, NativeTy), Diagnostic> {
+        self.push_scope();
+        let res = (|| {
+            for stmt in &block.stmts {
+                if self.terminated {
+                    break;
+                }
+                self.lower_stmt(stmt)?;
+            }
+            if self.terminated {
+                return Ok((None, NativeTy::Void));
+            }
+            if let Some(tail) = &block.tail {
+                self.lower_expr(tail)
+            } else {
+                Ok((None, NativeTy::Void))
+            }
+        })();
+        self.pop_scope();
+        res
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
@@ -101,7 +196,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 if let (Some(v), Some(cty)) = (val, ty.to_clif(self.ptr_ty)) {
                     let var = self.alloc_var(cty);
                     self.builder.def_var(var, v);
-                    self.vars.insert(name.clone(), (var, ty));
+                    self.define_var(name.clone(), var, ty);
                 }
                 Ok(())
             }
@@ -113,9 +208,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     )
                     .with_help("run this program with `ochre <file.och>` (VM mode)"));
                 };
-                let &(var, ty) = self
-                    .vars
-                    .get(name)
+                let (var, ty) = self
+                    .lookup_var(name)
                     .ok_or_else(|| Diagnostic::error(format!("undefined variable `{name}`"), *span))?;
                 let (rhs_opt, _) = self.lower_expr(value)?;
                 let rhs = rhs_opt.ok_or_else(|| {
@@ -129,7 +223,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         (NativeTy::Int, AssignOp::AddAssign) => self.builder.ins().iadd(cur, rhs),
                         (NativeTy::Int, AssignOp::SubAssign) => self.builder.ins().isub(cur, rhs),
                         (NativeTy::Int, AssignOp::MulAssign) => self.builder.ins().imul(cur, rhs),
-                        (NativeTy::Int, AssignOp::DivAssign) => self.builder.ins().sdiv(cur, rhs),
+                        (NativeTy::Int, AssignOp::DivAssign) => {
+                            self.lower_checked_int_div_or_mod(cur, rhs, false)
+                        }
                         (NativeTy::Float, AssignOp::AddAssign) => self.builder.ins().fadd(cur, rhs),
                         (NativeTy::Float, AssignOp::SubAssign) => self.builder.ins().fsub(cur, rhs),
                         (NativeTy::Float, AssignOp::MulAssign) => self.builder.ins().fmul(cur, rhs),
@@ -211,7 +307,8 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.builder.def_var(idx_var, sv);
                 let end_var = self.alloc_var(types::I64);
                 self.builder.def_var(end_var, ev);
-                let prev_binding = self.vars.insert(var.clone(), (idx_var, NativeTy::Int));
+                self.push_scope();
+                self.define_var(var.clone(), idx_var, NativeTy::Int);
 
                 let header = self.builder.create_block();
                 let body_block = self.builder.create_block();
@@ -234,8 +331,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     break_block: exit_block,
                 });
                 self.terminated = false;
-                self.lower_block(body)?;
+                let body_res = self.lower_block(body);
                 self.loops.pop();
+                self.pop_scope();
+                body_res?;
                 if !self.terminated {
                     self.builder.ins().jump(step_block, &[]);
                 }
@@ -252,12 +351,6 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.builder.switch_to_block(exit_block);
                 self.builder.seal_block(exit_block);
                 self.terminated = false;
-
-                if let Some(prev) = prev_binding {
-                    self.vars.insert(var.clone(), prev);
-                } else {
-                    self.vars.remove(var);
-                }
                 Ok(())
             }
             StmtKind::Break => {
@@ -300,8 +393,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok((Some(ptr), NativeTy::Str))
             }
             ExprKind::Ident(name) => {
-                let &(var, ty) = self.vars.get(name).ok_or_else(|| {
+                let (var, ty) = self.lookup_var(name).ok_or_else(|| {
                     Diagnostic::error(format!("undefined local `{name}`"), expr.span)
+                        .with_help("top-level variables accessed across functions are not yet supported in native `ochre build`; run with `ochre <file.och>` (VM mode)")
                 })?;
                 Ok((Some(self.builder.use_var(var)), ty))
             }
@@ -382,8 +476,14 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             BinaryOp::Add => (self.builder.ins().iadd(l, r), NativeTy::Int),
                             BinaryOp::Sub => (self.builder.ins().isub(l, r), NativeTy::Int),
                             BinaryOp::Mul => (self.builder.ins().imul(l, r), NativeTy::Int),
-                            BinaryOp::Div => (self.builder.ins().sdiv(l, r), NativeTy::Int),
-                            BinaryOp::Mod => (self.builder.ins().srem(l, r), NativeTy::Int),
+                            BinaryOp::Div => (
+                                self.lower_checked_int_div_or_mod(l, r, false),
+                                NativeTy::Int,
+                            ),
+                            BinaryOp::Mod => (
+                                self.lower_checked_int_div_or_mod(l, r, true),
+                                NativeTy::Int,
+                            ),
                             BinaryOp::Eq => (self.builder.ins().icmp(IntCC::Equal, l, r), NativeTy::Bool),
                             BinaryOp::Neq => (self.builder.ins().icmp(IntCC::NotEqual, l, r), NativeTy::Bool),
                             BinaryOp::Lt => (self.builder.ins().icmp(IntCC::SignedLessThan, l, r), NativeTy::Bool),
@@ -405,6 +505,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                             BinaryOp::Sub => (self.builder.ins().fsub(l, r), NativeTy::Float),
                             BinaryOp::Mul => (self.builder.ins().fmul(l, r), NativeTy::Float),
                             BinaryOp::Div => (self.builder.ins().fdiv(l, r), NativeTy::Float),
+                            BinaryOp::Mod => {
+                                let fref = self
+                                    .module
+                                    .declare_func_in_func(self.rt.fmod, self.builder.func);
+                                let call = self.builder.ins().call(fref, &[l, r]);
+                                (self.builder.inst_results(call)[0], NativeTy::Float)
+                            }
                             BinaryOp::Eq => (self.builder.ins().fcmp(FloatCC::Equal, l, r), NativeTy::Bool),
                             BinaryOp::Neq => (self.builder.ins().fcmp(FloatCC::NotEqual, l, r), NativeTy::Bool),
                             BinaryOp::Lt => (self.builder.ins().fcmp(FloatCC::LessThan, l, r), NativeTy::Bool),
@@ -651,71 +758,118 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
     .map_err(|e| vec![Diagnostic::error(e.to_string(), Span::default())])?;
     let mut module = ObjectModule::new(obj_builder);
 
-    // Declare C runtime print helpers
-    let mut decl_rt = |name: &str, param_ty: ClifType| -> Result<FuncId, Vec<Diagnostic>> {
+    // Declare C runtime helpers
+    let mut decl_rt = |name: &str,
+                       params: &[ClifType],
+                       ret: Option<ClifType>|
+     -> Result<FuncId, Vec<Diagnostic>> {
         let mut sig = Signature::new(call_conv);
-        sig.params.push(AbiParam::new(param_ty));
+        for &p in params {
+            sig.params.push(AbiParam::new(p));
+        }
+        if let Some(r) = ret {
+            sig.returns.push(AbiParam::new(r));
+        }
         module
             .declare_function(name, Linkage::Import, &sig)
             .map_err(|e| vec![Diagnostic::error(e.to_string(), Span::default())])
     };
     let rt = RuntimeFns {
-        print_int: decl_rt("ochre_print_int", types::I64)?,
-        println_int: decl_rt("ochre_println_int", types::I64)?,
-        print_float: decl_rt("ochre_print_float", types::F64)?,
-        println_float: decl_rt("ochre_println_float", types::F64)?,
-        print_bool: decl_rt("ochre_print_bool", types::I8)?,
-        println_bool: decl_rt("ochre_println_bool", types::I8)?,
-        print_str: decl_rt("ochre_print_str", ptr_ty)?,
-        println_str: decl_rt("ochre_println_str", ptr_ty)?,
+        print_int: decl_rt("ochre_print_int", &[types::I64], None)?,
+        println_int: decl_rt("ochre_println_int", &[types::I64], None)?,
+        print_float: decl_rt("ochre_print_float", &[types::F64], None)?,
+        println_float: decl_rt("ochre_println_float", &[types::F64], None)?,
+        print_bool: decl_rt("ochre_print_bool", &[types::I8], None)?,
+        println_bool: decl_rt("ochre_println_bool", &[types::I8], None)?,
+        print_str: decl_rt("ochre_print_str", &[ptr_ty], None)?,
+        println_str: decl_rt("ochre_println_str", &[ptr_ty], None)?,
+        fmod: decl_rt("fmod", &[types::F64, types::F64], Some(types::F64))?,
+        panic_div_zero: decl_rt("ochre_panic_div_zero", &[], None)?,
+        panic_mod_zero: decl_rt("ochre_panic_mod_zero", &[], None)?,
+        panic_div_overflow: decl_rt("ochre_panic_div_overflow", &[], None)?,
+        panic_mod_overflow: decl_rt("ochre_panic_mod_overflow", &[], None)?,
     };
 
-    // Pass 1: declare all Ochre functions
+    // Pass 1: declare all Ochre functions and collect top-level statements
     let mut funcs: HashMap<String, FnSigInfo> = HashMap::new();
     let mut fn_defs: Vec<&FnDef> = Vec::new();
+    let mut top_stmts: Vec<&Stmt> = Vec::new();
     for item in &program.items {
-        if let Item::Fn(f) = item {
-            fn_defs.push(f);
-            let mut param_tys = Vec::with_capacity(f.params.len());
-            let mut sig = Signature::new(call_conv);
-            for p in &f.params {
-                let nt = resolve_native_ty(Some(&p.ty)).map_err(|d| vec![d])?;
-                param_tys.push(nt);
-                if let Some(ct) = nt.to_clif(ptr_ty) {
-                    sig.params.push(AbiParam::new(ct));
+        match item {
+            Item::Fn(f) => {
+                if f.name == "main" {
+                    if !f.params.is_empty() {
+                        return Err(vec![Diagnostic::error(
+                            "`main` function cannot take parameters",
+                            f.name_span,
+                        )
+                        .with_help("use `args()` to read command-line arguments")]);
+                    }
+                    if f.return_type.is_some() {
+                        let is_void = matches!(
+                            &f.return_type.as_ref().unwrap().kind,
+                            TypeExprKind::Named(n) if n == "Void"
+                        );
+                        if !is_void {
+                            return Err(vec![Diagnostic::error(
+                                "fallible or non-Void `main` return type is not yet supported in native `ochre build`",
+                                f.return_type.as_ref().unwrap().span,
+                            )
+                            .with_help("run this program with `ochre <file.och>` (VM mode)")]);
+                        }
+                    }
                 }
+                fn_defs.push(f);
+                let mut param_tys = Vec::with_capacity(f.params.len());
+                let mut sig = Signature::new(call_conv);
+                for p in &f.params {
+                    let nt = resolve_native_ty(Some(&p.ty)).map_err(|d| vec![d])?;
+                    param_tys.push(nt);
+                    if let Some(ct) = nt.to_clif(ptr_ty) {
+                        sig.params.push(AbiParam::new(ct));
+                    }
+                }
+                let ret_ty = resolve_native_ty(f.return_type.as_ref()).map_err(|d| vec![d])?;
+                if let Some(ct) = ret_ty.to_clif(ptr_ty) {
+                    sig.returns.push(AbiParam::new(ct));
+                }
+                let symbol_name = if f.name == "main" {
+                    "ochre_user_main".to_string()
+                } else {
+                    format!("ochre_fn_{}", f.name)
+                };
+                let func_id = module
+                    .declare_function(&symbol_name, Linkage::Export, &sig)
+                    .map_err(|e| vec![Diagnostic::error(e.to_string(), f.span)])?;
+                funcs.insert(
+                    f.name.clone(),
+                    FnSigInfo {
+                        func_id,
+                        params: param_tys,
+                        ret: ret_ty,
+                    },
+                );
             }
-            let ret_ty = resolve_native_ty(f.return_type.as_ref()).map_err(|d| vec![d])?;
-            if let Some(ct) = ret_ty.to_clif(ptr_ty) {
-                sig.returns.push(AbiParam::new(ct));
-            }
-            let symbol_name = if f.name == "main" {
-                "ochre_main".to_string()
-            } else {
-                format!("ochre_fn_{}", f.name)
-            };
-            let func_id = module
-                .declare_function(&symbol_name, Linkage::Export, &sig)
-                .map_err(|e| vec![Diagnostic::error(e.to_string(), f.span)])?;
-            funcs.insert(
-                f.name.clone(),
-                FnSigInfo {
-                    func_id,
-                    params: param_tys,
-                    ret: ret_ty,
-                },
-            );
+            Item::Stmt(s) => top_stmts.push(s),
+            _ => {}
         }
     }
 
-    if !funcs.contains_key("main") {
+    if !funcs.contains_key("main") && top_stmts.is_empty() {
         return Err(vec![Diagnostic::error(
-            "`ochre build` requires a `fn main()` entry point",
+            "`ochre build` requires a `fn main()` entry point or top-level statements",
             Span::default(),
         )]);
     }
 
-    // Pass 2: lower each function body to Cranelift IR
+    // Declare the C-called `ochre_main()` entrypoint which runs top-level statements
+    // in source order and then calls `ochre_user_main()` if defined.
+    let entry_sig = Signature::new(call_conv);
+    let entry_func_id = module
+        .declare_function("ochre_main", Linkage::Export, &entry_sig)
+        .map_err(|e| vec![Diagnostic::error(e.to_string(), Span::default())])?;
+
+    // Pass 2: lower each user function body to Cranelift IR
     let mut ctx = module.make_context();
     let mut fn_builder_ctx = FunctionBuilderContext::new();
     let mut str_counter = 0usize;
@@ -744,7 +898,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
             builder.switch_to_block(entry);
             builder.seal_block(entry);
 
-            let mut vars = HashMap::new();
+            let mut root_scope = HashMap::new();
             let mut next_var = 0usize;
             let block_params: Vec<ClifValue> = builder.block_params(entry).to_vec();
             for ((p, &pt), val) in f
@@ -758,7 +912,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                     next_var += 1;
                     builder.declare_var(var, ct);
                     builder.def_var(var, val);
-                    vars.insert(p.name.clone(), (var, pt));
+                    root_scope.insert(p.name.clone(), (var, pt));
                 }
             }
 
@@ -770,7 +924,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                 rt: &rt,
                 str_counter: &mut str_counter,
                 next_var,
-                vars,
+                scopes: vec![root_scope],
                 loops: Vec::new(),
                 terminated: false,
             };
@@ -797,6 +951,60 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
         module.clear_context(&mut ctx);
     }
 
+    // Pass 3: lower synthetic `ochre_main()` entrypoint (top-level statements + optional `main()`)
+    {
+        let sig = Signature::new(call_conv);
+        ctx.func = cranelift_codegen::ir::Function::with_name_signature(
+            UserFuncName::user(0, fn_defs.len() as u32),
+            sig,
+        );
+        {
+            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_builder_ctx);
+            let entry = builder.create_block();
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+
+            let mut lowerer = FnLowerer {
+                builder,
+                module: &mut module,
+                ptr_ty,
+                funcs: &funcs,
+                rt: &rt,
+                str_counter: &mut str_counter,
+                next_var: 0,
+                scopes: vec![HashMap::new()],
+                loops: Vec::new(),
+                terminated: false,
+            };
+
+            for stmt in &top_stmts {
+                if lowerer.terminated {
+                    break;
+                }
+                lowerer.lower_stmt(stmt).map_err(|d| vec![d])?;
+            }
+            if !lowerer.terminated {
+                if let Some(main_info) = funcs.get("main") {
+                    let fref = lowerer
+                        .module
+                        .declare_func_in_func(main_info.func_id, lowerer.builder.func);
+                    lowerer.builder.ins().call(fref, &[]);
+                }
+                lowerer.builder.ins().return_(&[]);
+            }
+            lowerer.builder.finalize();
+        }
+        module
+            .define_function(entry_func_id, &mut ctx)
+            .map_err(|e| {
+                vec![Diagnostic::error(
+                    format!("Cranelift verify error in entrypoint: {e:?}"),
+                    Span::default(),
+                )]
+            })?;
+        module.clear_context(&mut ctx);
+    }
+
     let product = module.finish();
     product
         .emit()
@@ -804,19 +1012,77 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
 }
 
 const OCHRE_RUNTIME_C: &str = r#"
-#include <stdio.h>
+#include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 extern void ochre_main(void);
 
+static void ochre_write_float(double v, int newline) {
+    if (isnan(v)) {
+        printf(newline ? "NaN\n" : "NaN");
+        return;
+    }
+    if (isinf(v)) {
+        if (v < 0) {
+            printf(newline ? "-inf\n" : "-inf");
+        } else {
+            printf(newline ? "inf\n" : "inf");
+        }
+        return;
+    }
+    if (v == 0.0) {
+        if (signbit(v)) {
+            printf(newline ? "-0.0\n" : "-0.0");
+        } else {
+            printf(newline ? "0.0\n" : "0.0");
+        }
+        return;
+    }
+    char buf[64];
+    for (int prec = 1; prec <= 17; prec++) {
+        snprintf(buf, sizeof(buf), "%.*g", prec, v);
+        if (strtod(buf, NULL) == v) {
+            break;
+        }
+    }
+    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
+        strncat(buf, ".0", sizeof(buf) - strlen(buf) - 1);
+    }
+    if (newline) {
+        printf("%s\n", buf);
+    } else {
+        printf("%s", buf);
+    }
+}
+
 void ochre_print_int(int64_t v) { printf("%lld", (long long)v); }
 void ochre_println_int(int64_t v) { printf("%lld\n", (long long)v); }
-void ochre_print_float(double v) { printf("%g", v); }
-void ochre_println_float(double v) { printf("%g\n", v); }
+void ochre_print_float(double v) { ochre_write_float(v, 0); }
+void ochre_println_float(double v) { ochre_write_float(v, 1); }
 void ochre_print_bool(int8_t v) { printf("%s", v ? "true" : "false"); }
 void ochre_println_bool(int8_t v) { printf("%s\n", v ? "true" : "false"); }
 void ochre_print_str(const char* s) { printf("%s", s); }
 void ochre_println_str(const char* s) { printf("%s\n", s); }
+
+void ochre_panic_div_zero(void) {
+    fprintf(stderr, "Error: integer division by zero\n");
+    exit(1);
+}
+void ochre_panic_mod_zero(void) {
+    fprintf(stderr, "Error: modulo by zero\n");
+    exit(1);
+}
+void ochre_panic_div_overflow(void) {
+    fprintf(stderr, "Error: integer division overflow\n");
+    exit(1);
+}
+void ochre_panic_mod_overflow(void) {
+    fprintf(stderr, "Error: integer remainder overflow\n");
+    exit(1);
+}
 
 int main(void) {
     ochre_main();
@@ -846,6 +1112,7 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
         .arg("-O2")
         .arg(&obj_path)
         .arg(&rt_path)
+        .arg("-lm")
         .arg("-o")
         .arg(output_path)
         .status();
@@ -968,5 +1235,122 @@ mod tests {
             }
         "#;
         assert_vm_matches_aot("fib_raw", src, "33\n{\"ok\": true}\n");
+    }
+
+    #[test]
+    fn d1_differential_lexical_block_shadowing() {
+        let src = r#"
+            fn main() {
+                let interval = 3
+                if false {
+                    let interval = 4
+                    println(interval)
+                }
+                println(interval)
+
+                if true {
+                    let interval = 9
+                    println(interval)
+                }
+                println(interval)
+
+                if true {
+                    let interval = "shadowed_str"
+                    println(interval)
+                }
+                println(interval)
+
+                var count = 10
+                if true {
+                    var count = 99
+                    count += 1
+                    println(count)
+                }
+                count += 5
+                println(count)
+            }
+        "#;
+        assert_vm_matches_aot("d1_shadowing", src, "3\n9\n3\nshadowed_str\n3\n100\n15\n");
+    }
+
+    #[test]
+    fn d10_differential_top_level_and_main() {
+        let src = r#"
+            println(4)
+            fn main() {
+                println(7)
+            }
+        "#;
+        assert_vm_matches_aot("d10_mixed", src, "4\n7\n");
+
+        let script_only = r#"
+            let a = 2
+            let b = 5
+            println(a * b)
+        "#;
+        assert_vm_matches_aot("d10_script", script_only, "10\n");
+    }
+
+    #[test]
+    fn d11_and_float_parity_between_vm_and_aot() {
+        // Float precision, special values, and float remainder
+        let float_src = r#"
+            fn main() {
+                println(1.123456789012345)
+                println(2.0)
+                println(0.0)
+                println(-0.0)
+                println(1.0 / 0.0)
+                println(-1.0 / 0.0)
+                println(0.0 / 0.0)
+                println(5.5 % 2.0)
+            }
+        "#;
+        assert_vm_matches_aot(
+            "float_parity",
+            float_src,
+            "1.123456789012345\n2.0\n0.0\n-0.0\ninf\n-inf\nNaN\n1.5\n",
+        );
+
+        // Controlled integer division by zero (exit 1, not SIGILL)
+        let div0_src = "fn main() {\n    let zero = 0\n    println(3 / zero)\n}\n";
+        let (prog, pdiags) = parse(div0_src);
+        assert!(pdiags.is_empty());
+        let bin_path =
+            std::env::temp_dir().join(format!("ochre_diff_div0_{}", std::process::id()));
+        build_executable(&prog, &bin_path).expect("AOT build failed");
+        let output = Command::new(&bin_path).output().unwrap();
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(output.status.code(), Some(1), "expected exit code 1, got {:?}", output.status);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("integer division by zero"),
+            "expected div-by-zero diagnostic, got: {stderr}"
+        );
+
+        // Controlled i64::MIN / -1 overflow (exit 1, not SIGILL)
+        let ovf_src = "fn main() {\n    let m = -9223372036854775808\n    let d = -1\n    println(m / d)\n}\n";
+        let (prog2, pdiags2) = parse(ovf_src);
+        assert!(pdiags2.is_empty());
+        let bin_path2 =
+            std::env::temp_dir().join(format!("ochre_diff_ovf_{}", std::process::id()));
+        build_executable(&prog2, &bin_path2).expect("AOT build failed");
+        let output2 = Command::new(&bin_path2).output().unwrap();
+        let _ = std::fs::remove_file(&bin_path2);
+        assert_eq!(output2.status.code(), Some(1), "expected exit code 1, got {:?}", output2.status);
+        let stderr2 = String::from_utf8_lossy(&output2.stderr);
+        assert!(
+            stderr2.contains("integer division overflow"),
+            "expected overflow diagnostic, got: {stderr2}"
+        );
+    }
+
+    #[test]
+    fn d9_and_fallible_main_rejected_in_native_build() {
+        let (p1, _) = parse("fn main(x: Int) { println(x) }");
+        assert!(compile_to_object(&p1).is_err(), "parameterized main must fail native build");
+
+        let (p2, _) = parse("fn main() -> Int!Str { return Ok(0) }");
+        assert!(compile_to_object(&p2).is_err(), "fallible main must fail native build explicitly");
     }
 }
