@@ -278,3 +278,36 @@ fn cli_import_diagnostics_report_actual_file_and_nested_imports() {
         "diagnostic should not blame main.och, got:\n{stderr}"
     );
 }
+
+#[test]
+fn cli_fallible_main_sets_exit_status_and_stderr() {
+    let err_script = write_temp_script(
+        "main_err",
+        "fn main() -> Int!Str {\n    return Err(\"ledger: invalid row\")\n}\n",
+    );
+    let out_err = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&err_script)
+        .output()
+        .expect("failed to run err script");
+    let _ = std::fs::remove_file(&err_script);
+    assert!(!out_err.status.success(), "Err main should exit non-zero");
+    let stderr = String::from_utf8_lossy(&out_err.stderr);
+    assert!(
+        stderr.contains("ledger: invalid row"),
+        "expected error message on stderr, got: {stderr}"
+    );
+
+    let ok_script = write_temp_script(
+        "main_ok",
+        "fn main() -> Int!Str {\n    println(\"ok\")\n    return Ok(1)\n}\n",
+    );
+    let out_ok = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&ok_script)
+        .output()
+        .expect("failed to run ok script");
+    let _ = std::fs::remove_file(&ok_script);
+    assert!(out_ok.status.success(), "Ok main should exit 0");
+    assert_eq!(String::from_utf8_lossy(&out_ok.stdout).trim(), "ok");
+}

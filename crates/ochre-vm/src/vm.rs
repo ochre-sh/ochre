@@ -242,10 +242,10 @@ impl Vm {
                         (Value::Int(_), Value::Int(0)) => {
                             return Err(Diagnostic::error("integer division by zero", span))
                         }
-                        (Value::Int(x), Value::Int(y)) => Value::Int(x / y),
-                        (Value::Float(_), Value::Float(y)) if y == 0.0 => {
-                            return Err(Diagnostic::error("float division by zero", span))
+                        (Value::Int(i64::MIN), Value::Int(-1)) => {
+                            return Err(Diagnostic::error("integer division overflow", span))
                         }
+                        (Value::Int(x), Value::Int(y)) => Value::Int(x / y),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x / y),
                         (x, y) => {
                             return Err(Diagnostic::error(
@@ -267,6 +267,9 @@ impl Vm {
                         (Value::Int(_), Value::Int(0)) => {
                             return Err(Diagnostic::error("modulo by zero", span))
                         }
+                        (Value::Int(i64::MIN), Value::Int(-1)) => {
+                            return Err(Diagnostic::error("integer remainder overflow", span))
+                        }
                         (Value::Int(x), Value::Int(y)) => Value::Int(x % y),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x % y),
                         (x, y) => {
@@ -285,7 +288,7 @@ impl Vm {
                 Op::Neg => {
                     let v = self.pop(span)?;
                     let res = match v {
-                        Value::Int(x) => Value::Int(-x),
+                        Value::Int(x) => Value::Int(x.wrapping_neg()),
                         Value::Float(x) => Value::Float(-x),
                         other => {
                             return Err(Diagnostic::error(

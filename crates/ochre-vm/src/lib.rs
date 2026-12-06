@@ -4,7 +4,7 @@ pub mod stdlib;
 pub mod value;
 pub mod vm;
 
-pub use compiler::{compile, compile_for_test};
+pub use compiler::{compile, compile_for_repl, compile_for_test};
 pub use value::Value;
 pub use vm::Vm;
 
@@ -307,5 +307,50 @@ mod tests {
         m418.insert("body".into(), Value::Str(Arc::new("tea".into())));
         let r418 = format_http_response(Ok(Value::Map(Arc::new(m418))));
         assert!(r418.starts_with("HTTP/1.1 418\r\n"), "{r418}");
+    }
+
+    #[test]
+    fn d10_runs_top_level_statements_then_main() {
+        let out = run_and_capture(
+            r#"
+            println(4)
+            fn main() {
+                println(7)
+            }
+        "#,
+        );
+        assert_eq!(out, "4\n7\n");
+    }
+
+    #[test]
+    fn ieee754_float_div_and_int_overflow_safety() {
+        let out = run_and_capture(
+            r#"
+            fn main() {
+                println(1.0 / 0.0)
+                println(-1.0 / 0.0)
+                println(0.0 / 0.0)
+                let min = -9223372036854775808
+                println(-min)
+            }
+        "#,
+        );
+        assert_eq!(out, "inf\n-inf\nNaN\n-9223372036854775808\n");
+
+        // i64::MIN / -1 must produce a controlled runtime error, not a Rust panic
+        let (prog, diags) = parse("fn main() { let x = -9223372036854775808\n println(x / -1) }");
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut buf = Vec::new();
+        let err = vm.run(compile(&prog), &mut buf).unwrap_err();
+        assert!(err.message.contains("overflow"), "unexpected error: {}", err.message);
+
+        // i64::MIN % -1 must produce a controlled runtime error, not a Rust panic
+        let (prog2, diags2) = parse("fn main() { let x = -9223372036854775808\n println(x % -1) }");
+        assert!(diags2.is_empty());
+        let mut vm2 = Vm::new();
+        let mut buf2 = Vec::new();
+        let err2 = vm2.run(compile(&prog2), &mut buf2).unwrap_err();
+        assert!(err2.message.contains("overflow"), "unexpected error: {}", err2.message);
     }
 }

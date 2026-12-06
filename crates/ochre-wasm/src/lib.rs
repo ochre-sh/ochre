@@ -1,7 +1,7 @@
 use ochre_diagnostics::Diagnostic;
 use ochre_syntax::{format_source, parse};
 use ochre_types::check;
-use ochre_vm::{compile, Vm};
+use ochre_vm::{compile, Value, Vm};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -69,6 +69,14 @@ pub fn run_ochre(source: &str) -> String {
     let mut vm = Vm::new();
     let mut buf = Vec::new();
     match vm.run(compiled, &mut buf) {
+        Ok(Value::Result(Err(err_val))) => {
+            let resp = RunResponse {
+                ok: false,
+                output: String::from_utf8_lossy(&buf).into_owned(),
+                error: Some(format!("Error: {err_val}")),
+            };
+            serde_json::to_string(&resp).unwrap_or_default()
+        }
         Ok(_) => {
             let resp = RunResponse {
                 ok: true,

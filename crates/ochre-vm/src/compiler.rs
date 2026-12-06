@@ -229,14 +229,14 @@ impl<'a> FnCompiler<'a> {
                 self.pop_scope();
             }
             StmtKind::Break => {
-                let j = self.chunk.emit(Op::Jump(0), stmt.span);
                 if let Some(ctx) = self.loops.last_mut() {
+                    let j = self.chunk.emit(Op::Jump(0), stmt.span);
                     ctx.break_jumps.push(j);
                 }
             }
             StmtKind::Continue => {
-                let j = self.chunk.emit(Op::Jump(0), stmt.span);
                 if let Some(ctx) = self.loops.last_mut() {
+                    let j = self.chunk.emit(Op::Jump(0), stmt.span);
                     ctx.continue_jumps.push(j);
                 }
             }
@@ -764,14 +764,22 @@ impl<'a> FnCompiler<'a> {
 }
 
 pub fn compile(program: &Program) -> CompiledProgram {
-    compile_with_options(program, true)
+    compile_with_options(program, true, false)
 }
 
 pub fn compile_for_test(program: &Program) -> CompiledProgram {
-    compile_with_options(program, false)
+    compile_with_options(program, false, false)
 }
 
-fn compile_with_options(program: &Program, auto_run_main: bool) -> CompiledProgram {
+pub fn compile_for_repl(program: &Program) -> CompiledProgram {
+    compile_with_options(program, false, true)
+}
+
+fn compile_with_options(
+    program: &Program,
+    auto_run_main: bool,
+    repl_mode: bool,
+) -> CompiledProgram {
     let mut functions = Vec::new();
     let mut fn_indices = HashMap::new();
 
@@ -851,11 +859,12 @@ fn compile_with_options(program: &Program, auto_run_main: bool) -> CompiledProgr
 
     let mut script_compiler = FnCompiler::new(true, &mut extra_fns, base_fn_count);
 
-    // Top-level statements: keep last expression value (useful for REPL!)
+    // Top-level statements always execute in source order.
+    // In REPL mode only, keep the last expression's value for interactive display.
     let mut has_tail = false;
     for (i, stmt) in top_stmts.iter().enumerate() {
         let is_last = i + 1 == top_stmts.len();
-        if is_last {
+        if repl_mode && is_last {
             if let StmtKind::Expr(e) = &stmt.kind {
                 script_compiler.compile_expr(e);
                 has_tail = true;
@@ -865,8 +874,8 @@ fn compile_with_options(program: &Program, auto_run_main: bool) -> CompiledProgr
         script_compiler.compile_stmt(stmt);
     }
 
-    // If `main` function exists and there was no top-level expression tail, call `main()` automatically
-    if auto_run_main && fn_indices.contains_key("main") && !has_tail {
+    // In normal program execution, invoke `main()` after top-level statements if defined.
+    if auto_run_main && fn_indices.contains_key("main") {
         script_compiler
             .chunk
             .emit(Op::GetGlobal("main".into()), Span::default());
