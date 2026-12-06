@@ -2520,13 +2520,28 @@ impl TypeChecker {
                 }
                 let req_ty = Type::Map(Box::new(Type::Str), Box::new(Type::Any));
                 if let Some(ret_ty) = self.check_callable_arg(&args[1], &[req_ty], "http_serve") {
-                    if !matches!(ret_ty, Type::Map(_, _) | Type::Any) {
-                        self.diagnostics.push(Diagnostic::error(
-                            format!(
-                                "`http_serve` handler must return a response `Map`, found `{ret_ty}`"
-                            ),
-                            args[1].span,
-                        ));
+                    let resolved_ret = self.resolve(&ret_ty);
+                    match resolved_ret {
+                        Type::Map(k, _) => {
+                            if self.unify(&Type::Str, &k).is_err() {
+                                let shown_k = self.resolve(&k);
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!(
+                                        "`http_serve` handler response `Map` must have `Str` keys, found `{shown_k}`"
+                                    ),
+                                    args[1].span,
+                                ));
+                            }
+                        }
+                        Type::Any | Type::Var(_) => {}
+                        other => {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "`http_serve` handler must return a response `Map`, found `{other}`"
+                                ),
+                                args[1].span,
+                            ));
+                        }
                     }
                 }
                 Type::Result(Box::new(Type::Void), Box::new(Type::Str))
@@ -2865,6 +2880,19 @@ mod tests {
 
         let ok_int = check_src("fn main() { let _ = http_serve(8080, (req) => #{ \"status\": 204 }) }");
         assert!(ok_int.is_empty(), "unexpected diagnostics: {ok_int:?}");
+
+        let d_int_keys = check_src(r#"
+            fn handle(req: Map<Str, Str>) -> Map<Int, Str> {
+                return #{1: "not a response field"}
+            }
+            fn main() {
+                let _ = http_serve(8080, handle)
+            }
+        "#);
+        assert!(
+            !d_int_keys.is_empty(),
+            "expected error for Map<Int, Str> http_serve response map"
+        );
     }
 
     #[test]

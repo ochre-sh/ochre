@@ -463,4 +463,103 @@ mod tests {
             "Ok(105)\nErr(missing)\nOk(15)\nErr(missing)\n105\n-1\nErr(missing)\n"
         );
     }
+
+    #[test]
+    fn http_head_205_and_malformed_response_loopback() {
+        use crate::vm::format_http_response_for_method;
+        use std::collections::BTreeMap;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // Unit checks for HEAD, 205, malformed content_type, and non-Map return
+        let mut m205 = BTreeMap::new();
+        m205.insert("status".into(), Value::Int(205));
+        m205.insert("body".into(), Value::Str(Arc::new("reset".into())));
+        let r205 = format_http_response_for_method(Ok(Value::Map(Arc::new(m205))), "GET");
+        assert_eq!(
+            r205,
+            "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+
+        let mut m200 = BTreeMap::new();
+        m200.insert("body".into(), Value::Str(Arc::new("hello".into())));
+        let r_head = format_http_response_for_method(Ok(Value::Map(Arc::new(m200))), "HEAD");
+        assert_eq!(
+            r_head,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+        );
+
+        let r_nonmap = format_http_response_for_method(Ok(Value::Int(42)), "GET");
+        assert!(r_nonmap.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+
+        let mut mbadct = BTreeMap::new();
+        mbadct.insert("content_type".into(), Value::Int(123));
+        let r_badct = format_http_response_for_method(Ok(Value::Map(Arc::new(mbadct))), "GET");
+        assert!(r_badct.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+
+        // Real loopback server test
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let src = format!(
+            r#"
+            fn handle(req: Map<Str, Str>) -> Map<Str, Str> {{
+                let path = req["path"] ?? "/"
+                if path == "/reset" {{
+                    return #{{"status": "205", "body": "should_not_appear"}}
+                }}
+                if path == "/nocontent" {{
+                    return #{{"status": "204", "body": "nope"}}
+                }}
+                return #{{"body": "hello"}}
+            }}
+            fn main() {{
+                let _ = http_serve({port}, handle)
+            }}
+        "#
+        );
+        let (prog, diags) = parse(&src);
+        assert!(diags.is_empty());
+        let compiled = compile(&prog);
+        std::thread::spawn(move || {
+            let mut vm = Vm::new();
+            let mut sink = Vec::new();
+            let _ = vm.run(compiled, &mut sink);
+        });
+
+        let send_raw = |req: &str| -> String {
+            for _ in 0..30 {
+                if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    s.write_all(req.as_bytes()).unwrap();
+                    let mut buf = String::new();
+                    s.read_to_string(&mut buf).unwrap();
+                    return buf;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("failed to connect to loopback test server on port {port}");
+        };
+
+        let head_resp = send_raw("HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (head_hdr, head_body) = head_resp.split_once("\r\n\r\n").unwrap();
+        assert!(head_hdr.starts_with("HTTP/1.1 200 OK"), "{head_hdr}");
+        assert!(head_hdr.contains("Content-Length: 5"), "{head_hdr}");
+        assert_eq!(head_body, "", "HEAD response must have empty body");
+
+        let reset_resp =
+            send_raw("GET /reset HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (reset_hdr, reset_body) = reset_resp.split_once("\r\n\r\n").unwrap();
+        assert!(reset_hdr.starts_with("HTTP/1.1 205 Reset Content"), "{reset_hdr}");
+        assert!(reset_hdr.contains("Content-Length: 0"), "{reset_hdr}");
+        assert_eq!(reset_body, "", "205 response must have empty body");
+
+        let get_resp = send_raw("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let (get_hdr, get_body) = get_resp.split_once("\r\n\r\n").unwrap();
+        assert!(get_hdr.starts_with("HTTP/1.1 200 OK"), "{get_hdr}");
+        assert_eq!(get_body, "hello");
+    }
 }

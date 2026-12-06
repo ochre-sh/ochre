@@ -1063,6 +1063,7 @@ pub fn http_reason_phrase(status: u16) -> &'static str {
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        205 => "Reset Content",
         206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
@@ -1119,15 +1120,39 @@ fn parse_http_status(val: Option<&Value>) -> Result<u16, String> {
     Ok(code as u16)
 }
 
-/// Build an HTTP/1.1 wire response from a handler result.
-/// Never leaks internal runtime errors to HTTP clients; enforces body-less `204`/`304`.
+/// Build an HTTP/1.1 wire response from a handler result (defaults to `"GET"`).
 pub fn format_http_response(result: Result<Value, Diagnostic>) -> String {
+    format_http_response_for_method(result, "GET")
+}
+
+/// Build an HTTP/1.1 wire response from a handler result for a specific HTTP method.
+/// Never leaks internal runtime errors to HTTP clients; enforces RFC 9110 body-less
+/// rules for `204`, `304`, `205`, and case-sensitive `HEAD` requests.
+pub fn format_http_response_for_method(result: Result<Value, Diagnostic>, method: &str) -> String {
+    let internal_err = || {
+        (
+            500u16,
+            "text/plain; charset=utf-8".to_string(),
+            "Internal Server Error".to_string(),
+        )
+    };
+
     let (status, content_type, resp_body) = match result {
         Ok(Value::Map(m)) => match parse_http_status(m.get("status")) {
             Ok(st) => {
                 let ct = match m.get("content_type") {
                     Some(Value::Str(s)) => (**s).clone(),
-                    _ => "text/plain; charset=utf-8".to_string(),
+                    None => "text/plain; charset=utf-8".to_string(),
+                    Some(other) => {
+                        eprintln!(
+                            "[ochre http] invalid response `content_type` of type `{}` (expected Str)",
+                            other.type_name()
+                        );
+                        return format_http_response_for_method(
+                            Err(Diagnostic::error("invalid content_type", Span::default())),
+                            method,
+                        );
+                    }
                 };
                 let b = match m.get("body") {
                     Some(v) => v.to_string(),
@@ -1137,21 +1162,19 @@ pub fn format_http_response(result: Result<Value, Diagnostic>) -> String {
             }
             Err(err) => {
                 eprintln!("[ochre http] {err}");
-                (
-                    500,
-                    "text/plain; charset=utf-8".to_string(),
-                    "Internal Server Error".to_string(),
-                )
+                internal_err()
             }
         },
-        Ok(val) => (200, "text/plain; charset=utf-8".to_string(), val.to_string()),
+        Ok(other) => {
+            eprintln!(
+                "[ochre http] invalid handler response of type `{}` (expected Map)",
+                other.type_name()
+            );
+            internal_err()
+        }
         Err(diag) => {
             eprintln!("[ochre http] handler error: {}", diag.message);
-            (
-                500,
-                "text/plain; charset=utf-8".to_string(),
-                "Internal Server Error".to_string(),
-            )
+            internal_err()
         }
     };
 
@@ -1165,6 +1188,20 @@ pub fn format_http_response(result: Result<Value, Diagnostic>) -> String {
     // RFC 9110: 204 No Content and 304 Not Modified MUST NOT contain a message body.
     if status == 204 || status == 304 {
         return format!("{status_line}\r\nConnection: close\r\n\r\n");
+    }
+
+    // RFC 9110 Section 15.3.6: 205 Reset Content MUST NOT contain message content.
+    if status == 205 {
+        return format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+
+    // RFC 9110 Section 9.3.2: HEAD responses MUST NOT contain a message body,
+    // while preserving representation metadata (Content-Type, Content-Length).
+    if method == "HEAD" {
+        return format!(
+            "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp_body.len()
+        );
     }
 
     format!(
@@ -1212,6 +1249,7 @@ fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler: Value) {
         }
     }
 
+    let method_for_resp = method.clone();
     let mut req_map = BTreeMap::new();
     req_map.insert("method".into(), Value::Str(Arc::new(method)));
     req_map.insert("path".into(), Value::Str(Arc::new(path)));
@@ -1224,7 +1262,7 @@ fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler: Value) {
         Span::default(),
         &mut out,
     );
-    let response = format_http_response(res);
+    let response = format_http_response_for_method(res, &method_for_resp);
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
 }
