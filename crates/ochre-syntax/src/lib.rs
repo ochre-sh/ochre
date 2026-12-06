@@ -505,4 +505,28 @@ fn main() {
         let (_p_over, d_over) = parse("fn main() {\n    println(-9223372036854775809)\n}");
         assert!(!d_over.is_empty(), "-9223372036854775809 should be rejected");
     }
+
+    #[test]
+    fn formatter_preserves_inline_operand_and_else_block_comments() {
+        let src = r#"fn main() {
+    println(1 /* inline operand note */ + 2)
+    if true {
+        println(1)
+    } /* before else */ else {
+        println(2)
+    }
+}
+"#;
+        let once = format_source(src).expect("format_source failed");
+        assert!(
+            once.contains("1 /* inline operand note */ + 2"),
+            "inline operand block comment moved:\n{once}"
+        );
+        assert!(
+            once.contains("} /* before else */ else {"),
+            "inline else block comment moved:\n{once}"
+        );
+        let twice = format_source(&once).expect("second format_source failed");
+        assert_eq!(once, twice, "inline block comment formatting not idempotent");
+    }
 }

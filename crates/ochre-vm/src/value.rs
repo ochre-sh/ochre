@@ -29,18 +29,28 @@ impl TaskHandle {
         }
     }
 
-    pub fn join(&self) -> Result<Value, String> {
+    pub fn join_diag(&self, join_span: ochre_diagnostics::Span) -> Result<Value, Diagnostic> {
         let handle = self
             .inner
             .lock()
-            .map_err(|_| "task mutex poisoned".to_string())?
+            .map_err(|_| Diagnostic::error("task mutex poisoned", join_span))?
             .take()
-            .ok_or_else(|| "task was already joined".to_string())?;
+            .ok_or_else(|| Diagnostic::error("task was already joined", join_span))?;
         match handle.join() {
             Ok(Ok(val)) => Ok(val),
-            Ok(Err(diag)) => Err(diag.message),
-            Err(_) => Err("spawned task panicked".to_string()),
+            Ok(Err(mut diag)) => {
+                if diag.help.is_none() {
+                    diag = diag.with_help("error originated inside a spawned task");
+                }
+                Err(diag)
+            }
+            Err(_) => Err(Diagnostic::error("spawned task panicked", join_span)),
         }
+    }
+
+    pub fn join(&self) -> Result<Value, String> {
+        self.join_diag(ochre_diagnostics::Span::default())
+            .map_err(|d| d.message)
     }
 }
 

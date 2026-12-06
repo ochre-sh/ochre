@@ -39,6 +39,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let _init_params = connection.initialize(caps)?;
     let mut docs: HashMap<Uri, DocState> = HashMap::new();
+    let mut published_imports: HashMap<Uri, HashSet<Uri>> = HashMap::new();
 
     for msg in &connection.receiver {
         match msg {
@@ -109,7 +110,8 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok(params) => {
                         let uri = params.text_document.uri;
                         let text = params.text_document.text;
-                        let state = check_and_publish(&connection, &uri, text)?;
+                        let state =
+                            check_and_publish(&connection, &uri, text, &mut published_imports)?;
                         docs.insert(uri, state);
                         continue;
                     }
@@ -121,7 +123,12 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok(params) => {
                         let uri = params.text_document.uri;
                         if let Some(change) = params.content_changes.into_iter().last() {
-                            let state = check_and_publish(&connection, &uri, change.text)?;
+                            let state = check_and_publish(
+                                &connection,
+                                &uri,
+                                change.text,
+                                &mut published_imports,
+                            )?;
                             docs.insert(uri, state);
                         }
                         continue;
@@ -145,16 +152,23 @@ fn uri_to_file_path(uri: &Uri) -> Option<PathBuf> {
     Some(PathBuf::from(stripped))
 }
 
+fn file_path_to_uri(path: &Path) -> Option<Uri> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = format!("file://{}", canonical.to_string_lossy());
+    s.parse::<Uri>().ok()
+}
+
 fn load_imported_module(
     file: &Path,
     import_span: Span,
     visited: &mut HashSet<PathBuf>,
     sources: &mut SourceMap,
+    file_uris: &mut HashMap<u32, Uri>,
     out_items: &mut Vec<Item>,
     parse_diags: &mut Vec<Diagnostic>,
 ) {
     let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    if !visited.insert(canonical) {
+    if !visited.insert(canonical.clone()) {
         return;
     }
     let Ok(src) = std::fs::read_to_string(file) else {
@@ -164,7 +178,10 @@ fn load_imported_module(
         ));
         return;
     };
-    let file_id = sources.add_file(file.display().to_string(), src.clone());
+    let file_id = sources.add_file(canonical.display().to_string(), src.clone());
+    if let Some(u) = file_path_to_uri(&canonical) {
+        file_uris.insert(file_id, u);
+    }
     let (prog, mut diags) = parse_with_file(&src, file_id);
     parse_diags.append(&mut diags);
 
@@ -178,6 +195,7 @@ fn load_imported_module(
                     span,
                     visited,
                     sources,
+                    file_uris,
                     out_items,
                     parse_diags,
                 );
@@ -192,12 +210,14 @@ fn check_and_publish(
     connection: &Connection,
     uri: &Uri,
     text: String,
+    published_imports: &mut HashMap<Uri, HashSet<Uri>>,
 ) -> Result<DocState, Box<dyn std::error::Error + Send + Sync>> {
     let mut sources = SourceMap::new();
+    let mut file_uris: HashMap<u32, Uri> = HashMap::new();
     let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
+    file_uris.insert(root_id, uri.clone());
     let (root_prog, mut diags) = parse_with_file(&text, root_id);
 
-    let mut import_spans: Vec<(String, Span)> = Vec::new();
     let mut merged_items = Vec::new();
     let mut visited = HashSet::new();
     let root_path = uri_to_file_path(uri);
@@ -209,7 +229,6 @@ fn check_and_publish(
     for item in root_prog.items {
         match item {
             Item::Import { path, span } => {
-                import_spans.push((path.clone(), span));
                 if let Some(ref rp) = root_path {
                     let base = rp.parent().unwrap_or_else(|| Path::new("."));
                     load_imported_module(
@@ -217,6 +236,7 @@ fn check_and_publish(
                         span,
                         &mut visited,
                         &mut sources,
+                        &mut file_uris,
                         &mut merged_items,
                         &mut diags,
                     );
@@ -237,59 +257,66 @@ fn check_and_publish(
     };
     diags.extend(type_diags);
 
-    let fallback_import_span = import_spans
-        .first()
-        .map(|(_, s)| *s)
-        .unwrap_or_default();
+    // Group diagnostics by originating file URI
+    let mut by_uri: HashMap<Uri, Vec<lsp_types::Diagnostic>> = HashMap::new();
+    by_uri.insert(uri.clone(), Vec::new());
 
-    let lsp_diags: Vec<lsp_types::Diagnostic> = diags
-        .into_iter()
-        .map(|d| {
-            let severity = match d.severity {
-                Severity::Error => DiagnosticSeverity::ERROR,
-                Severity::Warning => DiagnosticSeverity::WARNING,
+    for d in diags {
+        let severity = match d.severity {
+            Severity::Error => DiagnosticSeverity::ERROR,
+            Severity::Warning => DiagnosticSeverity::WARNING,
+        };
+        let target_uri = file_uris
+            .get(&d.span.file_id)
+            .cloned()
+            .unwrap_or_else(|| uri.clone());
+        let src_text = sources
+            .get(d.span.file_id)
+            .map(|f| f.source.as_str())
+            .unwrap_or(text.as_str());
+        let start = offset_to_position(src_text, d.span.start);
+        let end = offset_to_position(src_text, d.span.end.max(d.span.start));
+        by_uri
+            .entry(target_uri)
+            .or_default()
+            .push(lsp_types::Diagnostic {
+                range: Range::new(start, end),
+                severity: Some(severity),
+                source: Some("ochre".to_string()),
+                message: d.message,
+                ..Default::default()
+            });
+    }
+
+    // Track current imported URIs with diagnostics and clear stale ones
+    let mut new_imported_uris: HashSet<Uri> = HashSet::new();
+    for target_uri in by_uri.keys() {
+        if target_uri != uri {
+            new_imported_uris.insert(target_uri.clone());
+        }
+    }
+    if let Some(prev_set) = published_imports.get(uri) {
+        for stale_uri in prev_set.difference(&new_imported_uris) {
+            let clear_params = PublishDiagnosticsParams {
+                uri: stale_uri.clone(),
+                diagnostics: Vec::new(),
+                version: None,
             };
-            if d.span.file_id == root_id {
-                let start = offset_to_position(&text, d.span.start);
-                let end = offset_to_position(&text, d.span.end.max(d.span.start));
-                lsp_types::Diagnostic {
-                    range: Range::new(start, end),
-                    severity: Some(severity),
-                    source: Some("ochre".to_string()),
-                    message: d.message,
-                    ..Default::default()
-                }
-            } else {
-                let (origin_name, origin_pos) = sources
-                    .get(d.span.file_id)
-                    .map(|f| {
-                        let p = offset_to_position(&f.source, d.span.start);
-                        (f.name.clone(), format!("{}:{}", p.line + 1, p.character + 1))
-                    })
-                    .unwrap_or_else(|| ("<imported>".to_string(), "1:1".to_string()));
-                let start = offset_to_position(&text, fallback_import_span.start);
-                let end = offset_to_position(
-                    &text,
-                    fallback_import_span.end.max(fallback_import_span.start),
-                );
-                lsp_types::Diagnostic {
-                    range: Range::new(start, end),
-                    severity: Some(severity),
-                    source: Some("ochre".to_string()),
-                    message: format!("in `{origin_name}:{origin_pos}`: {}", d.message),
-                    ..Default::default()
-                }
-            }
-        })
-        .collect();
+            let notif = Notification::new(PublishDiagnostics::METHOD.to_string(), clear_params);
+            connection.sender.send(Message::Notification(notif))?;
+        }
+    }
+    published_imports.insert(uri.clone(), new_imported_uris);
 
-    let params = PublishDiagnosticsParams {
-        uri: uri.clone(),
-        diagnostics: lsp_diags,
-        version: None,
-    };
-    let notif = Notification::new(PublishDiagnostics::METHOD.to_string(), params);
-    connection.sender.send(Message::Notification(notif))?;
+    for (target_uri, lsp_diags) in by_uri {
+        let params = PublishDiagnosticsParams {
+            uri: target_uri,
+            diagnostics: lsp_diags,
+            version: None,
+        };
+        let notif = Notification::new(PublishDiagnostics::METHOD.to_string(), params);
+        connection.sender.send(Message::Notification(notif))?;
+    }
 
     Ok(DocState { text, symbols })
 }

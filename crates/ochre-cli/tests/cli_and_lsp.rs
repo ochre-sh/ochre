@@ -373,3 +373,68 @@ fn main() {
     assert_eq!(String::from_utf8(out_ex.stdout).unwrap(), "out\n");
     assert_eq!(String::from_utf8(out_ex.stderr).unwrap(), "err_msg\n");
 }
+
+#[test]
+fn lsp_publishes_imported_diagnostics_against_imported_uri() {
+    let dir = std::env::temp_dir().join(format!("ochre_lsp_imp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = dir.join("helper.och");
+    let main_file = dir.join("main.och");
+    std::fs::write(
+        &helper,
+        "fn bad() -> Int {\n    let x: Int = \"oops\"\n    return x\n}\n",
+    )
+    .unwrap();
+    let main_src = "import \"./helper.och\"\nfn main() {\n    println(bad())\n}\n";
+    std::fs::write(&main_file, main_src).unwrap();
+
+    let mut child = Command::new(ochre_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ochre lsp");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
+
+    let main_uri = format!("file://{}", main_file.display());
+    let escaped_src = main_src.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let did_open = format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"ochre","version":1,"text":"{escaped_src}"}}}}}}"#
+    );
+    send_lsp_msg(&mut stdin, &did_open);
+
+    // Expect two publishDiagnostics notifications (one for main.och, one for helper.och)
+    let m1 = read_lsp_msg(&mut reader);
+    let m2 = read_lsp_msg(&mut reader);
+    let combined = format!("{m1}\n{m2}");
+    assert!(
+        combined.contains("helper.och") && combined.contains("type mismatch"),
+        "expected publishDiagnostics directly for helper.och URI, got:\n{combined}"
+    );
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    );
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

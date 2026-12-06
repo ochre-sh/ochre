@@ -824,6 +824,27 @@ impl Vm {
                                 stack_base: self.stack.len(),
                             });
                         }
+                        Value::NativeFn(ref name) if name == "join" => {
+                            let val = match args.first() {
+                                Some(Value::Task(handle)) => handle.join_diag(span)?,
+                                Some(other) => {
+                                    return Err(Diagnostic::error(
+                                        format!(
+                                            "`join` expects Task, found `{}`",
+                                            other.type_name()
+                                        ),
+                                        span,
+                                    ));
+                                }
+                                None => {
+                                    return Err(Diagnostic::error(
+                                        "`join` expects 1 argument",
+                                        span,
+                                    ));
+                                }
+                            };
+                            self.stack.push(val);
+                        }
                         Value::NativeFn(ref name) if name == "exit" => {
                             if args.len() != 1 {
                                 return Err(Diagnostic::error(

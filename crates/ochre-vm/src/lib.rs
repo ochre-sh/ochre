@@ -668,4 +668,31 @@ mod tests {
             err_w.message
         );
     }
+
+    #[test]
+    fn worker_runtime_error_preserves_originating_worker_span() {
+        let src = r#"fn main() {
+    let worker = spawn {
+        let ch: Channel<Int> = channel()
+        close(ch)
+        send(ch, 33)
+        return 9
+    }
+    println(join(worker))
+}
+"#;
+        let (prog, diags) = parse(src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut buf = Vec::new();
+        let err = vm.run(compile(&prog), &mut buf).unwrap_err();
+        assert!(err.message.contains("closed channel"), "{}", err.message);
+        let send_offset = src.find("send(ch, 33)").unwrap();
+        let join_offset = src.find("join(worker)").unwrap();
+        assert_eq!(
+            err.span.start, send_offset,
+            "expected span at send(ch, 33) ({send_offset}), not join ({join_offset}), got {:?}",
+            err.span
+        );
+    }
 }

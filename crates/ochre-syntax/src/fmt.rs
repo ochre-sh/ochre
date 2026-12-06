@@ -109,6 +109,18 @@ impl<'a> Formatter<'a> {
         emitted
     }
 
+    /// Emit any unconsumed inline block comments (`/* ... */`) that appear before `pos`.
+    fn emit_inline_block_comments_before(&mut self, pos: usize) {
+        while let Some(c) = self.comments.get(self.comment_idx) {
+            if c.span.start >= pos || c.is_line {
+                break;
+            }
+            self.out.push(' ');
+            self.out.push_str(&c.text);
+            self.comment_idx += 1;
+        }
+    }
+
     /// Emit a trailing inline comment if the next comment appears on the same line as `node_end`.
     fn emit_trailing_comment(&mut self, node_end: usize) {
         if self.source.is_empty() {
@@ -408,6 +420,8 @@ impl<'a> Formatter<'a> {
                     self.fmt_expr(left, level);
                 }
 
+                self.emit_inline_block_comments_before(right.span.start);
+
                 let sym = match op {
                     BinaryOp::Add => " + ",
                     BinaryOp::Sub => " - ",
@@ -550,6 +564,7 @@ impl<'a> Formatter<'a> {
                 self.out.push(' ');
                 self.fmt_block(then_branch, level);
                 if let Some(eb) = else_branch {
+                    self.emit_inline_block_comments_before(eb.span.start);
                     self.out.push_str(" else ");
                     self.fmt_expr(eb, level);
                 }
