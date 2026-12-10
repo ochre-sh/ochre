@@ -1824,10 +1824,23 @@ impl TypeChecker {
                     ));
                     return (Type::Any, ControlFlow::Fallthrough);
                 };
-                let mut seen = HashSet::new();
+                let mut seen: HashMap<String, Span> = HashMap::new();
                 for (fname, fexpr) in fields {
                     let fty = self.check_expr(fexpr);
-                    seen.insert(fname.clone());
+                    if let Some(&first_span) = seen.get(fname) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("duplicate field `{fname}` in struct `{name}` initializer"),
+                                fexpr.span,
+                            )
+                            .with_related(
+                                first_span,
+                                format!("field `{fname}` was first initialized here"),
+                            ),
+                        );
+                    } else {
+                        seen.insert(fname.clone(), fexpr.span);
+                    }
                     if let Some(expected) = sinfo.fields.get(fname) {
                         if self.unify(expected, &fty).is_err() {
                             let shown_e = self.resolve(expected);
@@ -1847,7 +1860,7 @@ impl TypeChecker {
                     }
                 }
                 for req in sinfo.fields.keys() {
-                    if !seen.contains(req) {
+                    if !seen.contains_key(req) {
                         self.diagnostics.push(Diagnostic::error(
                             format!("missing field `{req}` in struct `{name}`"),
                             expr.span,
@@ -3808,5 +3821,43 @@ mod tests {
             }
         "#);
         assert!(ok_poly.is_empty(), "valid polymorphic/checked patterns must pass: {ok_poly:?}");
+    }
+
+    #[test]
+    fn rejects_duplicate_struct_initializer_fields_with_secondary_span() {
+        let dup = check_src(r#"
+            struct Point { x: Int, y: Int }
+            fn main() {
+                let p = Point { x: 1, y: 2, x: 3 }
+                println(p.x)
+            }
+        "#);
+        assert_eq!(dup.len(), 1, "expected 1 duplicate field diagnostic: {dup:?}");
+        assert!(
+            dup[0].message.contains("duplicate field `x` in struct `Point` initializer"),
+            "unexpected message: {}",
+            dup[0].message
+        );
+        assert_eq!(
+            dup[0].related.len(),
+            1,
+            "expected secondary span pointing to first initializer: {:?}",
+            dup[0]
+        );
+        assert!(dup[0].span.start > dup[0].related[0].0.start);
+
+        // Valid initializer with lexical shadowing of local variable matching field name must pass
+        let ok = check_src(r#"
+            struct Point { x: Int, y: Int }
+            fn main() {
+                let x = 10
+                {
+                    let x = 20
+                    let p = Point { x: x, y: 30 }
+                    println(p.x + p.y)
+                }
+            }
+        "#);
+        assert!(ok.is_empty(), "valid initializer with shadowing must pass: {ok:?}");
     }
 }
