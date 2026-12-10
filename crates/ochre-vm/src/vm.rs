@@ -1,11 +1,14 @@
 use crate::bytecode::{Chunk, CompiledFn, CompiledProgram, Op};
 use crate::stdlib::{call_native, BUILTIN_NAMES};
-use crate::value::{EnumVal, StructVal, TaskHandle, Value};
+use crate::value::{
+    EnumVal, ExecContext, JoinStop, RecvStop, StructVal, TaskOutcome, TeardownReport, Value,
+};
 use ochre_diagnostics::{Diagnostic, Span};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Authoritative outcome of a VM execution.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +22,7 @@ pub enum VmOutcome {
 enum ExecStop {
     Exit(u8),
     Error(Diagnostic),
+    Cancelled,
 }
 
 impl ExecStop {
@@ -49,7 +53,7 @@ pub struct Vm {
     script_args: Vec<String>,
     allow_exit: bool,
     captured_stderr: Option<Vec<u8>>,
-    spawned_tasks: Vec<TaskHandle>,
+    ctx: Arc<ExecContext>,
 }
 
 impl Vm {
@@ -69,38 +73,19 @@ impl Vm {
             script_args,
             allow_exit: true,
             captured_stderr: None,
-            spawned_tasks: Vec::new(),
+            ctx: ExecContext::new(),
         }
     }
 
-    /// Join and drain any spawned tasks that were not explicitly joined during execution.
-    /// Returns `(unjoined_count, first_error)` so test runners can prevent background task leaks.
-    pub fn reap_unjoined_tasks(&mut self) -> (usize, Option<Diagnostic>) {
-        let tasks = std::mem::take(&mut self.spawned_tasks);
-        let mut unjoined = 0usize;
-        let mut first_err: Option<Diagnostic> = None;
-        for task in tasks {
-            if let Some(handle) = task.try_take_unjoined() {
-                unjoined += 1;
-                match handle.join() {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(diag)) => {
-                        if first_err.is_none() {
-                            first_err = Some(diag);
-                        }
-                    }
-                    Err(_) => {
-                        if first_err.is_none() {
-                            first_err = Some(Diagnostic::error(
-                                "spawned task panicked",
-                                Span::default(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        (unjoined, first_err)
+    /// Cancel and drain any spawned tasks (direct or nested descendants) that were not explicitly
+    /// joined before execution ended, waiting up to `grace_period` for workers to stop cleanly.
+    pub fn teardown_tasks(&mut self, grace_period: Duration) -> TeardownReport {
+        self.ctx.teardown(grace_period)
+    }
+
+    /// Access this VM's shared execution context (e.g. for independent-context cancellation tests).
+    pub fn exec_context(&self) -> Arc<ExecContext> {
+        self.ctx.clone()
     }
 
     pub fn enable_stderr_capture(&mut self) {
@@ -140,7 +125,7 @@ impl Vm {
             script_args: self.script_args.clone(),
             allow_exit: false,
             captured_stderr: None,
-            spawned_tasks: Vec::new(),
+            ctx: self.ctx.clone(),
         }
     }
 
@@ -149,6 +134,10 @@ impl Vm {
             Ok(v) => Ok(VmOutcome::Value(v)),
             Err(ExecStop::Exit(code)) => Ok(VmOutcome::Exit(code)),
             Err(ExecStop::Error(diag)) => Err(diag),
+            Err(ExecStop::Cancelled) => Err(Diagnostic::error(
+                "execution cancelled",
+                Span::default(),
+            )),
         }
     }
 
@@ -283,6 +272,9 @@ impl Vm {
         mut frames: Vec<CallFrame>,
         stdout: &mut dyn Write,
     ) -> Result<Value, ExecStop> {
+        if self.ctx.is_cancelled() {
+            return Err(ExecStop::Cancelled);
+        }
         loop {
             let (op, span) = {
                 let frame = frames.last_mut().unwrap();
@@ -766,9 +758,15 @@ impl Vm {
                     }
                 }
                 Op::Jump(target) => {
+                    if self.ctx.is_cancelled() {
+                        return Err(ExecStop::Cancelled);
+                    }
                     frames.last_mut().unwrap().ip = target;
                 }
                 Op::JumpIfFalse(target) => {
+                    if self.ctx.is_cancelled() {
+                        return Err(ExecStop::Cancelled);
+                    }
                     let v = self.pop(span)?;
                     match v {
                         Value::Bool(false) => frames.last_mut().unwrap().ip = target,
@@ -790,6 +788,9 @@ impl Vm {
                     });
                 }
                 Op::CallMethod(method_name, argc) => {
+                    if self.ctx.is_cancelled() {
+                        return Err(ExecStop::Cancelled);
+                    }
                     let args_start = self.stack.len().saturating_sub(argc);
                     let mut args: Vec<Value> = self.stack.drain(args_start..).collect();
                     let receiver = self.pop(span)?;
@@ -850,27 +851,35 @@ impl Vm {
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
+                        if self.ctx.is_cancelled() {
+                            return Err(ExecStop::Cancelled);
+                        }
                         let args_start = self.stack.len().saturating_sub(argc);
                         let args: Vec<Value> = self.stack.drain(args_start..).collect();
                         let mut child_vm = self.spawn_child();
                         let target_fn_id = base_fn_id + local_fn_id;
-                        let handle = std::thread::spawn(move || {
-                            let mut out = std::io::stdout();
-                            match child_vm.call_fn_id(target_fn_id, args, &mut out) {
-                                Ok(VmOutcome::Value(v)) => Ok(v),
-                                Ok(VmOutcome::Exit(_)) => Err(Diagnostic::error(
-                                    "`exit` cannot be called inside a spawned task or HTTP handler",
-                                    span,
-                                )),
-                                Err(diag) => Err(diag),
-                            }
-                        });
-                        let task_handle = TaskHandle::new(handle);
-                        self.spawned_tasks.push(task_handle.clone());
+                        let task_handle = self
+                            .ctx
+                            .spawn_task(move || {
+                                let mut out = std::io::stdout();
+                                match child_vm.call_fn_id_inner(target_fn_id, args, &mut out) {
+                                    Ok(v) => TaskOutcome::Value(v),
+                                    Err(ExecStop::Cancelled) => TaskOutcome::Cancelled,
+                                    Err(ExecStop::Exit(_)) => TaskOutcome::Error(Diagnostic::error(
+                                        "`exit` cannot be called inside a spawned task or HTTP handler",
+                                        span,
+                                    )),
+                                    Err(ExecStop::Error(diag)) => TaskOutcome::Error(diag),
+                                }
+                            })
+                            .map_err(|()| ExecStop::Cancelled)?;
                         self.stack.push(Value::Task(task_handle));
                     }
                 }
                 Op::Call(argc) => {
+                    if self.ctx.is_cancelled() {
+                        return Err(ExecStop::Cancelled);
+                    }
                     let args_start = self.stack.len().saturating_sub(argc);
                     let args: Vec<Value> = self.stack.drain(args_start..).collect();
                     let callee = self.pop(span)?;
@@ -955,13 +964,52 @@ impl Vm {
     ) -> Result<Value, ExecStop> {
         match name {
             "join" => match args.first() {
-                Some(Value::Task(handle)) => Ok(handle.join_diag(span)?),
+                Some(Value::Task(handle)) => match handle.join_cancellable(&self.ctx, span) {
+                    Ok(val) => Ok(val),
+                    Err(JoinStop::Cancelled) => Err(ExecStop::Cancelled),
+                    Err(JoinStop::Error(diag)) => Err(ExecStop::Error(diag)),
+                },
                 Some(other) => Err(Diagnostic::error(
                     format!("`join` expects Task, found `{}`", other.type_name()),
                     span,
                 )
                 .into()),
                 None => Err(Diagnostic::error("`join` expects 1 argument", span).into()),
+            },
+            "recv" => match args.first() {
+                Some(Value::Channel(ch)) => match ch.recv_cancellable(&self.ctx) {
+                    Ok(opt) => Ok(Value::Option(opt.map(Box::new))),
+                    Err(RecvStop::Cancelled) => Err(ExecStop::Cancelled),
+                    Err(RecvStop::Error(msg)) => Err(ExecStop::error(msg, span)),
+                },
+                _ => Err(ExecStop::error("`recv` expects 1 Channel argument", span)),
+            },
+            "sleep" => match args.first() {
+                Some(Value::Int(ms)) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        if *ms > 0 {
+                            if !self
+                                .ctx
+                                .sleep_cancellable(Duration::from_millis(*ms as u64))
+                            {
+                                return Err(ExecStop::Cancelled);
+                            }
+                        } else if self.ctx.is_cancelled() {
+                            return Err(ExecStop::Cancelled);
+                        }
+                        Ok(Value::Void)
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = ms;
+                        Err(ExecStop::error(
+                            "`sleep` is not supported in WebAssembly (use the native Ochre CLI)",
+                            span,
+                        ))
+                    }
+                }
+                _ => Err(ExecStop::error("`sleep` expects Int milliseconds", span)),
             },
             "exit" => {
                 if args.len() != 1 {
@@ -1159,6 +1207,9 @@ impl Vm {
         let func = args[1].clone();
         let mut out = Vec::with_capacity(list.len());
         for item in list.iter() {
+            if self.ctx.is_cancelled() {
+                return Err(ExecStop::Cancelled);
+            }
             out.push(self.call_callable(&func, vec![item.clone()], span, stdout)?);
         }
         Ok(Value::List(Arc::new(out)))
@@ -1186,6 +1237,9 @@ impl Vm {
         let func = args[1].clone();
         let mut out = Vec::new();
         for item in list.iter() {
+            if self.ctx.is_cancelled() {
+                return Err(ExecStop::Cancelled);
+            }
             let keep = self.call_callable(&func, vec![item.clone()], span, stdout)?;
             match keep {
                 Value::Bool(true) => out.push(item.clone()),
@@ -1227,6 +1281,9 @@ impl Vm {
         let mut acc = args[1].clone();
         let func = args[2].clone();
         for item in list.iter() {
+            if self.ctx.is_cancelled() {
+                return Err(ExecStop::Cancelled);
+            }
             acc = self.call_callable(&func, vec![acc, item.clone()], span, stdout)?;
         }
         Ok(acc)
@@ -1474,6 +1531,7 @@ fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler: Value) {
             "`exit` cannot be called inside a spawned task or HTTP handler",
             Span::default(),
         )),
+        Err(ExecStop::Cancelled) => Err(Diagnostic::error("request cancelled", Span::default())),
         Err(ExecStop::Error(d)) => Err(d),
     };
     let response = format_http_response_for_method(res, &method_for_resp);

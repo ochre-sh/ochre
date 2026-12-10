@@ -5,7 +5,7 @@ use ochre_diagnostics::{
 use ochre_syntax::ast::{Item, Program, TypeExprKind};
 use ochre_syntax::{format_source, parse, parse_with_file};
 use ochre_types::check;
-use ochre_vm::{compile, compile_for_repl, compile_for_test, Value, Vm, VmOutcome};
+use ochre_vm::{compile, compile_for_repl, compile_for_test, TeardownReport, Value, Vm, VmOutcome};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use std::collections::HashSet;
@@ -13,7 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
@@ -368,6 +368,8 @@ fn format_span_location(sources: &SourceMap, span: Span) -> String {
     format!("{}:{}:{}", file.name, line, col)
 }
 
+const TASK_TEARDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
 enum TestOutcome {
     Pass,
     AssertionFail(Diagnostic),
@@ -375,7 +377,7 @@ enum TestOutcome {
     UnexpectedExit { code: u8, during_init: bool },
     ReturnedErr(String),
     UnsupportedSignature(String),
-    LeakedTask { count: usize, first_error: Option<Diagnostic> },
+    LeakedTask(TeardownReport),
 }
 
 struct DiscoveredTest {
@@ -456,15 +458,15 @@ fn run_tests(path: &Path) -> ExitCode {
 
         for tf in test_fns {
             let t0 = Instant::now();
-            let outcome = if let Some(sig_err) = tf.signature_error {
-                TestOutcome::UnsupportedSignature(sig_err)
+            let (outcome, secondary_teardown) = if let Some(sig_err) = tf.signature_error {
+                (TestOutcome::UnsupportedSignature(sig_err), None)
             } else {
                 // Execute each test in a fresh VM (isolated execution state, operand stack,
-                // globals, captured stderr, and task tracking) after running module-level init.
+                // globals, captured stderr, and shared task execution context) after module init.
                 let mut vm = Vm::new();
                 vm.enable_stderr_capture();
                 let mut init_out = Vec::new();
-                let mut outcome = match vm.run(compiled.clone(), &mut init_out) {
+                let outcome = match vm.run(compiled.clone(), &mut init_out) {
                     Ok(VmOutcome::Exit(code)) => TestOutcome::UnexpectedExit {
                         code,
                         during_init: true,
@@ -492,17 +494,20 @@ fn run_tests(path: &Path) -> ExitCode {
                     }
                 };
 
-                let (unjoined, first_err) = vm.reap_unjoined_tasks();
-                if matches!(outcome, TestOutcome::Pass) && unjoined > 0 {
-                    outcome = TestOutcome::LeakedTask {
-                        count: unjoined,
-                        first_error: first_err,
-                    };
+                let teardown = vm.teardown_tasks(TASK_TEARDOWN_GRACE_PERIOD);
+                let has_leak = teardown.unjoined_count > 0 || teardown.still_running > 0;
+                if matches!(outcome, TestOutcome::Pass) && has_leak {
+                    (TestOutcome::LeakedTask(teardown), None)
+                } else if has_leak {
+                    // Preserve the primary failure diagnostic while also reporting task cleanup.
+                    (outcome, Some(teardown))
+                } else {
+                    (outcome, None)
                 }
-                outcome
             };
 
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut abort_suite_unstoppable = 0usize;
             match outcome {
                 TestOutcome::Pass => {
                     passed += 1;
@@ -543,21 +548,56 @@ fn run_tests(path: &Path) -> ExitCode {
                     let loc = format_span_location(&sources, tf.span);
                     println!("  FAIL {} [signature] ({loc}): {msg}", tf.name);
                 }
-                TestOutcome::LeakedTask { count, first_error } => {
+                TestOutcome::LeakedTask(report) => {
                     failed += 1;
+                    abort_suite_unstoppable = report.still_running;
                     let loc = format_span_location(&sources, tf.span);
-                    if let Some(err) = first_error {
+                    if report.still_running > 0 {
                         println!(
-                            "  FAIL {} [leaked-task] ({loc}): {count} spawned task(s) not joined before test returned (task error: {})",
-                            tf.name, err.message
+                            "  FAIL {} [leaked-task] ({loc}): {} spawned task(s) not joined before test returned; {} task(s) did not stop within {}ms teardown grace period",
+                            tf.name,
+                            report.unjoined_count.max(report.still_running),
+                            report.still_running,
+                            TASK_TEARDOWN_GRACE_PERIOD.as_millis()
+                        );
+                    } else if let Some(err) = report.first_error {
+                        println!(
+                            "  FAIL {} [leaked-task] ({loc}): {} spawned task(s) not joined before test returned (cancelled and stopped; task error: {})",
+                            tf.name, report.unjoined_count, err.message
                         );
                     } else {
                         println!(
-                            "  FAIL {} [leaked-task] ({loc}): {count} spawned task(s) not joined before test returned",
-                            tf.name
+                            "  FAIL {} [leaked-task] ({loc}): {} spawned task(s) not joined before test returned (cancelled and stopped)",
+                            tf.name, report.unjoined_count
                         );
                     }
                 }
+            }
+
+            if let Some(teardown) = secondary_teardown {
+                abort_suite_unstoppable = abort_suite_unstoppable.max(teardown.still_running);
+                if teardown.still_running > 0 {
+                    println!(
+                        "    note: cleanup found {} unjoined task(s); {} task(s) did not stop within {}ms teardown grace period",
+                        teardown.unjoined_count.max(teardown.still_running),
+                        teardown.still_running,
+                        TASK_TEARDOWN_GRACE_PERIOD.as_millis()
+                    );
+                } else {
+                    println!(
+                        "    note: cleanup cancelled and stopped {} unjoined task(s)",
+                        teardown.unjoined_count
+                    );
+                }
+            }
+
+            if abort_suite_unstoppable > 0 {
+                eprintln!(
+                    "error: aborting remaining tests because {abort_suite_unstoppable} background task(s) from `{}` could not be stopped safely within {}ms",
+                    tf.name,
+                    TASK_TEARDOWN_GRACE_PERIOD.as_millis()
+                );
+                return ExitCode::FAILURE;
             }
         }
     }

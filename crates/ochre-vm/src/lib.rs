@@ -5,7 +5,7 @@ pub mod value;
 pub mod vm;
 
 pub use compiler::{compile, compile_for_repl, compile_for_test};
-pub use value::Value;
+pub use value::{TeardownReport, Value};
 pub use vm::{Vm, VmOutcome};
 
 #[cfg(test)]
@@ -912,5 +912,52 @@ fn main() {
             json_to_ochre(serde_json::from_str("9223372036854775808").unwrap()),
             Value::Float(_)
         ));
+    }
+
+    #[test]
+    fn independent_exec_contexts_do_not_cancel_each_other() {
+        let src_a = r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                let _t = spawn { let _ = recv(ch) }
+            }
+        "#;
+        let src_b = r#"
+            fn main() {
+                let t = spawn {
+                    sleep(40)
+                    99
+                }
+                println(join(t))
+            }
+        "#;
+        let (prog_a, d_a) = parse(src_a);
+        assert!(d_a.is_empty());
+        let (prog_b, d_b) = parse(src_b);
+        assert!(d_b.is_empty());
+
+        let comp_a = compile(&prog_a);
+        let comp_b = compile(&prog_b);
+
+        let mut vm_a = Vm::new();
+        let mut vm_b = Vm::new();
+
+        let h_b = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            vm_b.run(comp_b, &mut out).expect("vm_b should succeed");
+            let report = vm_b.teardown_tasks(std::time::Duration::from_secs(2));
+            assert_eq!(report.unjoined_count, 0);
+            assert_eq!(report.still_running, 0);
+            String::from_utf8(out).unwrap()
+        });
+
+        let mut out_a = Vec::new();
+        vm_a.run(comp_a, &mut out_a).expect("vm_a should run");
+        let report_a = vm_a.teardown_tasks(std::time::Duration::from_secs(2));
+        assert_eq!(report_a.unjoined_count, 1);
+        assert_eq!(report_a.still_running, 0);
+
+        let out_b = h_b.join().expect("vm_b thread should finish");
+        assert_eq!(out_b.trim(), "99");
     }
 }
