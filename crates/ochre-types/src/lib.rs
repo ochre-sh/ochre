@@ -74,7 +74,11 @@ pub enum Type {
     Var(u32),
     /// Bottom / diverging type (produced by `return`, `break`, `continue`, or exhaustive diverging branches).
     Never,
-    /// Dynamic escape hatch (e.g., `json_parse`, `http_serve` request map, or error recovery).
+    /// Dynamically typed runtime value (e.g., `json_parse`, `as_list`, `as_map`); requires checked extraction (`as_*`) before becoming a concrete type.
+    Dynamic,
+    /// Error-recovery poison type to prevent cascading diagnostics after an earlier type error.
+    Error,
+    /// Internal polymorphic parameter wildcard for stdlib builtins (`println`, `str`, `type_of`, `json_stringify`, `as_*`).
     Any,
 }
 
@@ -101,19 +105,37 @@ impl fmt::Display for Type {
             Type::Builtin(b) => write!(f, "{b}"),
             Type::Var(_) => write!(f, "_"),
             Type::Never => write!(f, "Never"),
+            Type::Dynamic => write!(f, "<dynamic>"),
+            Type::Error => write!(f, "<error>"),
             Type::Any => write!(f, "_"),
         }
     }
 }
 
 impl Type {
+    pub fn contains_dynamic(&self) -> bool {
+        match self {
+            Type::Dynamic => true,
+            Type::List(t) | Type::Option(t) | Type::Task(t) | Type::Channel(t) => {
+                t.contains_dynamic()
+            }
+            Type::Map(k, v) => k.contains_dynamic() || v.contains_dynamic(),
+            Type::Result(ok, err) => ok.contains_dynamic() || err.contains_dynamic(),
+            Type::Fn { params, ret } => {
+                params.iter().any(|p| p.contains_dynamic()) || ret.contains_dynamic()
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_compatible(&self, other: &Type) -> bool {
-        if matches!(self, Type::Any | Type::Never | Type::Var(_))
-            || matches!(other, Type::Any | Type::Never | Type::Var(_))
+        if matches!(self, Type::Any | Type::Error | Type::Never | Type::Var(_))
+            || matches!(other, Type::Any | Type::Error | Type::Never | Type::Var(_))
         {
             return true;
         }
         match (self, other) {
+            (Type::Dynamic, Type::Dynamic) => true,
             (Type::List(a), Type::List(b)) => a.is_compatible(b),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
             (Type::Option(a), Type::Option(b)) => a.is_compatible(b),
@@ -291,9 +313,38 @@ impl TypeChecker {
         }
     }
 
+    fn dynamic_conversion_help(expected: &Type, found: &Type) -> Option<&'static str> {
+        if !expected.contains_dynamic() && !found.contains_dynamic() {
+            return None;
+        }
+        let target = if found.contains_dynamic() && !expected.contains_dynamic() {
+            expected
+        } else {
+            found
+        };
+        Some(match target {
+            Type::Int => "dynamic values require explicit checked extraction; use `as_int(...)`",
+            Type::Float => {
+                "dynamic values require explicit checked extraction; use `as_float(...)`"
+            }
+            Type::Str => "dynamic values require explicit checked extraction; use `as_str(...)`",
+            Type::Bool => "dynamic values require explicit checked extraction; use `as_bool(...)`",
+            Type::List(_) => {
+                "dynamic values require explicit checked extraction; use `as_list(...)` and extract elements with `as_*`"
+            }
+            Type::Map(_, _) => {
+                "dynamic values require explicit checked extraction; use `as_map(...)` and extract values with `as_*`"
+            }
+            _ => {
+                "dynamic values cannot be implicitly converted to concrete types; use `as_int`, `as_float`, `as_str`, `as_bool`, `as_list`, or `as_map`"
+            }
+        })
+    }
+
     /// Unify two types, binding inference variables invariantly.
-    /// `Type::Never` unifies with any type to yield the other type.
-    /// `Type::Any` (dynamic JSON / error recovery) is compatible without poisoning `Type::Var`.
+    /// `Type::Never` and `Type::Error` unify with any type to yield the other type.
+    /// `Type::Any` is reserved for polymorphic stdlib parameters.
+    /// `Type::Dynamic` never implicitly unifies with concrete types and binds `Type::Var` to `Type::Dynamic`.
     fn unify(&mut self, a: &Type, b: &Type) -> Result<Type, ()> {
         let a = self.resolve(a);
         let b = self.resolve(b);
@@ -302,6 +353,7 @@ impl TypeChecker {
         }
         match (a, b) {
             (Type::Never, other) | (other, Type::Never) => Ok(other),
+            (Type::Error, other) | (other, Type::Error) => Ok(other),
             (Type::Any, other) | (other, Type::Any) => Ok(other),
             (Type::Var(id1), Type::Var(id2)) => {
                 if id1 != id2 {
@@ -316,6 +368,7 @@ impl TypeChecker {
                 self.type_vars[id as usize] = Some(other.clone());
                 Ok(other)
             }
+            (Type::Dynamic, _) | (_, Type::Dynamic) => Err(()),
             (Type::List(x), Type::List(y)) => Ok(Type::List(Box::new(self.unify(&x, &y)?))),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => Ok(Type::Map(
                 Box::new(self.unify(&k1, &k2)?),
@@ -456,7 +509,7 @@ impl TypeChecker {
             "json_parse".into(),
             (
                 vec![Type::Str],
-                Type::Result(Box::new(Type::Any), Box::new(Type::Str)),
+                Type::Result(Box::new(Type::Dynamic), Box::new(Type::Str)),
             ),
         );
         self.functions
@@ -525,7 +578,7 @@ impl TypeChecker {
             (
                 vec![Type::Any],
                 Type::Result(
-                    Box::new(Type::List(Box::new(Type::Any))),
+                    Box::new(Type::List(Box::new(Type::Dynamic))),
                     Box::new(Type::Str),
                 ),
             ),
@@ -535,7 +588,7 @@ impl TypeChecker {
             (
                 vec![Type::Any],
                 Type::Result(
-                    Box::new(Type::Map(Box::new(Type::Str), Box::new(Type::Any))),
+                    Box::new(Type::Map(Box::new(Type::Str), Box::new(Type::Dynamic))),
                     Box::new(Type::Str),
                 ),
             ),
@@ -1096,13 +1149,15 @@ impl TypeChecker {
                     let ann_ty = self.resolve_type(ann);
                     if self.unify(&ann_ty, &val_ty).is_err() {
                         let shown = self.resolve(&val_ty);
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                format!("type mismatch: expected `{ann_ty}`, found `{shown}`"),
-                                value.span,
-                            )
-                            .with_label(format!("expected `{ann_ty}`")),
-                        );
+                        let mut diag = Diagnostic::error(
+                            format!("type mismatch: expected `{ann_ty}`, found `{shown}`"),
+                            value.span,
+                        )
+                        .with_label(format!("expected `{ann_ty}`"));
+                        if let Some(help) = Self::dynamic_conversion_help(&ann_ty, &shown) {
+                            diag = diag.with_help(help);
+                        }
+                        self.diagnostics.push(diag);
                     }
                     ann_ty
                 } else {
@@ -1339,7 +1394,7 @@ impl TypeChecker {
                 let elem_ty = match ity {
                     Type::Range => Type::Int,
                     Type::List(t) => *t,
-                    Type::Any => Type::Any,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("cannot iterate over `{other}`"),
@@ -1684,7 +1739,8 @@ impl TypeChecker {
                         }
                         self.resolve(&ret)
                     }
-                    Type::Any => Type::Any,
+                    Type::Dynamic => Type::Dynamic,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("cannot call value of type `{other}`"),
@@ -1713,7 +1769,8 @@ impl TypeChecker {
                         }
                         Type::Any
                     }
-                    Type::Any => Type::Any,
+                    Type::Dynamic => Type::Dynamic,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("cannot access field `{field}` on type `{other}`"),
@@ -1748,7 +1805,8 @@ impl TypeChecker {
                         }
                         Type::Option(Box::new(self.resolve(&v)))
                     }
-                    Type::Any => Type::Any,
+                    Type::Dynamic => Type::Dynamic,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("cannot index into type `{other}`"),
@@ -1951,26 +2009,39 @@ impl TypeChecker {
                 let rt = self.check_expr(right);
                 match lt {
                     Type::Option(inner) | Type::Result(inner, _) => {
-                        match self.unify(&inner, &rt) {
-                            Ok(merged) => merged,
-                            Err(()) => {
-                                let shown_i = self.resolve(&inner);
-                                let shown_r = self.resolve(&rt);
-                                self.diagnostics.push(Diagnostic::error(
-                                    format!("`??` fallback type mismatch: expected `{shown_i}`, found `{shown_r}`"),
-                                    right.span,
-                                ));
-                                shown_i
+                        let resolved_inner = self.resolve(&inner);
+                        if resolved_inner == Type::Dynamic {
+                            // Preserve dynamic typing through fallback rather than silently erasing it to concrete `rt`.
+                            Type::Dynamic
+                        } else if resolved_inner == Type::Error {
+                            rt
+                        } else {
+                            match self.unify(&inner, &rt) {
+                                Ok(merged) => merged,
+                                Err(()) => {
+                                    let shown_i = self.resolve(&inner);
+                                    let shown_r = self.resolve(&rt);
+                                    let mut diag = Diagnostic::error(
+                                        format!("`??` fallback type mismatch: expected `{shown_i}`, found `{shown_r}`"),
+                                        right.span,
+                                    );
+                                    if let Some(help) = Self::dynamic_conversion_help(&shown_i, &shown_r) {
+                                        diag = diag.with_help(help);
+                                    }
+                                    self.diagnostics.push(diag);
+                                    shown_i
+                                }
                             }
                         }
                     }
-                    Type::Any | Type::Var(_) => rt,
+                    Type::Dynamic => Type::Dynamic,
+                    Type::Error | Type::Any | Type::Var(_) => rt,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`??` requires `Option` or `Result` on left, found `{other}`"),
                             left.span,
                         ));
-                        rt
+                        Type::Error
                     }
                 }
             }
@@ -2354,7 +2425,7 @@ impl TypeChecker {
         let mut seen_params: HashMap<String, Span> = HashMap::new();
         self.push_scope();
         for (i, p) in params.iter().enumerate() {
-            let hint = param_hints.get(i).cloned().unwrap_or(Type::Any);
+            let hint = param_hints.get(i).cloned().unwrap_or_else(|| self.fresh_var());
             let ty = p
                 .ty
                 .as_ref()
@@ -2647,7 +2718,7 @@ impl TypeChecker {
                 let list_ty = self.check_expr(&args[0]);
                 let elem_ty = match list_ty {
                     Type::List(elem) => *elem,
-                    Type::Any => Type::Any,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`map` expects a `List`, found `{other}`"),
@@ -2671,7 +2742,7 @@ impl TypeChecker {
                 let list_ty = self.check_expr(&args[0]);
                 let elem_ty = match list_ty {
                     Type::List(elem) => *elem,
-                    Type::Any => Type::Any,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`filter` expects a `List`, found `{other}`"),
@@ -2700,7 +2771,7 @@ impl TypeChecker {
                 let list_ty = self.check_expr(&args[0]);
                 let elem_ty = match list_ty {
                     Type::List(elem) => *elem,
-                    Type::Any => Type::Any,
+                    Type::Error | Type::Any => Type::Error,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             format!("`reduce` expects a `List`, found `{other}`"),
@@ -2741,10 +2812,14 @@ impl TypeChecker {
                         if self.unify(&inner, &val_ty).is_err() {
                             let shown_i = self.resolve(&inner);
                             let shown_v = self.resolve(&val_ty);
-                            self.diagnostics.push(Diagnostic::error(
+                            let mut diag = Diagnostic::error(
                                 format!("cannot send `{shown_v}` on `Channel<{shown_i}>`"),
                                 args[1].span,
-                            ));
+                            );
+                            if let Some(help) = Self::dynamic_conversion_help(&shown_i, &shown_v) {
+                                diag = diag.with_help(help);
+                            }
+                            self.diagnostics.push(diag);
                         }
                     }
                     Type::Any | Type::Var(_) => {}
@@ -2827,7 +2902,7 @@ impl TypeChecker {
                         args[0].span,
                     ));
                 }
-                let req_ty = Type::Map(Box::new(Type::Str), Box::new(Type::Any));
+                let req_ty = Type::Map(Box::new(Type::Str), Box::new(Type::Str));
                 if let Some(ret_ty) = self.check_callable_arg(&args[1], &[req_ty], "http_serve") {
                     let resolved_ret = self.resolve(&ret_ty);
                     match resolved_ret {
@@ -3653,5 +3728,85 @@ mod tests {
             }
         "#);
         assert!(ok.is_empty(), "valid shadowing & method named len must pass: {ok:?}");
+    }
+
+    #[test]
+    fn issue_12_explicit_dynamic_to_concrete_boundaries() {
+        // 1. Chet's exact Channel<Int> dynamic-send repro MUST be rejected with actionable `as_int` help
+        let d_chan = check_src(r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                let object = json_parse('{"quantity":"twenty"}') ?? #{}
+                let quantity = object["quantity"] ?? 1
+                send(ch, quantity)
+                let value: Int = recv(ch) ?? 0
+                println(value)
+            }
+        "#);
+        assert!(!d_chan.is_empty(), "dynamic value must not enter Channel<Int> implicitly");
+        assert!(
+            d_chan.iter().any(|d| d.help.as_deref().is_some_and(|h| h.contains("as_int"))),
+            "expected actionable as_int help: {d_chan:?}"
+        );
+
+        // 2. Checked extraction via as_int() passes cleanly
+        let ok_chan = check_src(r#"
+            fn main() {
+                let ch: Channel<Int> = channel()
+                let raw = json_parse('{"quantity":20}') ?? #{}
+                let obj = as_map(raw) ?? #{}
+                let qty = as_int(obj["quantity"] ?? None) ?? 1
+                send(ch, qty)
+                let value: Int = recv(ch) ?? 0
+                println(value)
+            }
+        "#);
+        assert!(ok_chan.is_empty(), "checked extraction into Channel<Int> must pass: {ok_chan:?}");
+
+        // 3. Direct let annotation, reassignment, fn arg, fn return, struct field, enum payload, branch merge
+        let rejected_cases = [
+            "fn main() { let d = json_parse('1') ?? 0\n let x: Int = d }",
+            "fn main() { var x = 1\n let d = json_parse('1') ?? 0\n x = d }",
+            "fn takes_int(x: Int) {}\nfn main() { let d = json_parse('1') ?? 0\n takes_int(d) }",
+            "fn ret_int() -> Int { let d = json_parse('1') ?? 0\n return d }",
+            "struct Boxed { v: Int }\nfn main() { let d = json_parse('1') ?? 0\n let _ = Boxed { v: d } }",
+            "enum E { Num(Int) }\nfn main() { let d = json_parse('1') ?? 0\n let _ = E.Num(d) }",
+            "fn main() { let d = json_parse('1') ?? 0\n let _ = if true { 1 } else { d } }",
+            // Nested type laundering: List<Dynamic> -> List<Int>, Map<Str, Dynamic> -> Map<Str, Int>
+            "fn main() { let xs = as_list(json_parse('[1]') ?? []) ?? []\n let ys: List<Int> = xs }",
+            "fn main() { let m = as_map(json_parse('{}') ?? #{}) ?? #{}\n let m2: Map<Str, Int> = m }",
+            // Dynamic channel inference laundering: unannotated channel() + dynamic send -> Channel<Int>
+            "fn main() { let ch = channel()\n let d = json_parse('1') ?? 0\n send(ch, d)\n let ci: Channel<Int> = ch }",
+            // Dynamic list inference laundering: [] + push(xs, dyn) -> List<Int>
+            "fn main() { let xs = []\n let d = json_parse('1') ?? 0\n let ys = push(xs, d)\n let zs: List<Int> = ys }",
+        ];
+        for (idx, src) in rejected_cases.iter().enumerate() {
+            let diags = check_src(src);
+            assert!(
+                !diags.is_empty(),
+                "case {idx} should reject implicit dynamic-to-concrete conversion:\n{src}"
+            );
+        }
+
+        // 4. Positive controls: polymorphic builtins, examples/json_and_tests.och pattern, empty inference, http_serve
+        let ok_poly = check_src(r#"
+            fn extract_name(raw: Str) -> Str!Str {
+                let data = json_parse(raw)?
+                let name = data["name"] ?? "anonymous"
+                return Ok(str(name))
+            }
+            fn handle(req: Map<Str, Str>) -> Map<Str, Str> {
+                return #{"body": req["path"] ?? "/"}
+            }
+            fn main() {
+                let xs: List<Int> = []
+                let ys = push(xs, 1)
+                let doubled = map(ys, (n: Int) => n * 2)
+                println(doubled)
+                let _ = http_serve(8080, handle)
+                println(extract_name('{"name":"ochre"}'))
+            }
+        "#);
+        assert!(ok_poly.is_empty(), "valid polymorphic/checked patterns must pass: {ok_poly:?}");
     }
 }
