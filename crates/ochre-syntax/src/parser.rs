@@ -187,7 +187,7 @@ impl Parser {
 
     fn parse_struct(&mut self) -> Option<StructDef> {
         let start = self.expect(&TokenKind::Struct)?.span;
-        let (name, _) = self.expect_ident("struct name")?;
+        let (name, name_span) = self.expect_ident("struct name")?;
         self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
@@ -207,6 +207,7 @@ impl Parser {
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some(StructDef {
             name,
+            name_span,
             fields,
             span: start.merge(end),
         })
@@ -214,7 +215,7 @@ impl Parser {
 
     fn parse_enum(&mut self) -> Option<EnumDef> {
         let start = self.expect(&TokenKind::Enum)?.span;
-        let (name, _) = self.expect_ident("enum name")?;
+        let (name, name_span) = self.expect_ident("enum name")?;
         self.expect(&TokenKind::LBrace)?;
         let mut variants = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at_eof() {
@@ -242,6 +243,7 @@ impl Parser {
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some(EnumDef {
             name,
+            name_span,
             variants,
             span: start.merge(end),
         })

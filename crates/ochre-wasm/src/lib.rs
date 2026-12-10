@@ -26,6 +26,10 @@ fn format_diags_plain(source: &str, diags: &[Diagnostic]) -> String {
     for d in diags {
         let (line, col) = offset_to_line_col(source, d.span.start);
         let mut msg = format!("error[{line}:{col}]: {}", d.message);
+        for (rel_span, rel_msg) in &d.related {
+            let (rl, rc) = offset_to_line_col(source, rel_span.start);
+            msg.push_str(&format!("\n  note[{rl}:{rc}]: {rel_msg}"));
+        }
         if let Some(help) = &d.help {
             msg.push_str(&format!("\n  help: {help}"));
         }

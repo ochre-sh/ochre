@@ -402,6 +402,7 @@ fn main() {
                     Item::Fn(f) => Item::Fn(norm_fn(f)),
                     Item::Struct(s) => Item::Struct(StructDef {
                         name: s.name.clone(),
+                        name_span: norm_span(),
                         fields: s
                             .fields
                             .iter()
@@ -415,6 +416,7 @@ fn main() {
                     }),
                     Item::Enum(e) => Item::Enum(EnumDef {
                         name: e.name.clone(),
+                        name_span: norm_span(),
                         variants: e
                             .variants
                             .iter()

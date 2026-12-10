@@ -49,6 +49,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
     pub name: String,
+    pub name_span: Span,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -63,6 +64,7 @@ pub struct FieldDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDef {
     pub name: String,
+    pub name_span: Span,
     pub variants: Vec<VariantDef>,
     pub span: Span,
 }

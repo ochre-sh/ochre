@@ -705,3 +705,65 @@ fn cli_init_refuses_overwrite_preserves_bytes_quotes_paths_and_handles_races() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_rejects_conflicting_imported_declarations_and_allows_diamond_imports() {
+    let dir = std::env::temp_dir().join(format!("ochre_dup_imp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Conflicting imports in both orders must fail check with both filenames reported
+    std::fs::write(dir.join("left.och"), "fn fee() -> Int { return 10 }\n").unwrap();
+    std::fs::write(dir.join("right.och"), "fn fee() -> Int { return 20 }\n").unwrap();
+    let main_lr = dir.join("main_lr.och");
+    std::fs::write(
+        &main_lr,
+        "import \"./left.och\"\nimport \"./right.och\"\nfn main() { println(fee()) }\n",
+    )
+    .unwrap();
+    let out_lr = Command::new(ochre_bin())
+        .args(["check"])
+        .arg(&main_lr)
+        .output()
+        .unwrap();
+    assert!(!out_lr.status.success(), "conflicting imports must fail check");
+    let err_lr = String::from_utf8(out_lr.stderr).unwrap();
+    assert!(
+        err_lr.contains("duplicate function declaration `fee`")
+            && err_lr.contains("left.och")
+            && err_lr.contains("right.och"),
+        "expected both conflicting files in diagnostic:\n{err_lr}"
+    );
+
+    // Diamond import of the SAME canonical module must remain valid
+    std::fs::write(dir.join("base.och"), "fn shared() -> Int { return 42 }\n").unwrap();
+    std::fs::write(
+        dir.join("a.och"),
+        "import \"./base.och\"\nfn from_a() -> Int { return shared() + 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.och"),
+        "import \"./base.och\"\nfn from_b() -> Int { return shared() + 2 }\n",
+    )
+    .unwrap();
+    let main_diamond = dir.join("diamond.och");
+    std::fs::write(
+        &main_diamond,
+        "import \"./a.och\"\nimport \"./b.och\"\nfn main() { println(from_a() + from_b()) }\n",
+    )
+    .unwrap();
+    let out_d = Command::new(ochre_bin())
+        .args(["run"])
+        .arg(&main_diamond)
+        .output()
+        .unwrap();
+    assert!(
+        out_d.status.success(),
+        "diamond import must succeed, stderr:\n{}",
+        String::from_utf8_lossy(&out_d.stderr)
+    );
+    assert_eq!(String::from_utf8(out_d.stdout).unwrap(), "87\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

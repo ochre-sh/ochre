@@ -96,6 +96,7 @@ pub struct Diagnostic {
     pub span: Span,
     pub label: Option<String>,
     pub help: Option<String>,
+    pub related: Vec<(Span, String)>,
 }
 
 impl Diagnostic {
@@ -106,6 +107,7 @@ impl Diagnostic {
             span,
             label: None,
             help: None,
+            related: Vec::new(),
         }
     }
 
@@ -116,6 +118,7 @@ impl Diagnostic {
             span,
             label: None,
             help: None,
+            related: Vec::new(),
         }
     }
 
@@ -127,6 +130,21 @@ impl Diagnostic {
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
         self
+    }
+
+    pub fn with_related(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.related.push((span, message.into()));
+        self
+    }
+}
+
+fn clamp_span_range(span: Span, src_len: usize) -> Range<usize> {
+    let start = span.start.min(src_len);
+    let end = span.end.min(src_len).max(start);
+    if start == end && start < src_len {
+        start..(start + 1)
+    } else {
+        start..end
     }
 }
 
@@ -141,14 +159,7 @@ fn render_one(filename: &str, source: &str, diag: &Diagnostic, out: &mut Vec<u8>
         Severity::Warning => Color::Yellow,
     };
 
-    let start = diag.span.start.min(src_len);
-    let end = diag.span.end.min(src_len).max(start);
-    let range = if start == end && start < src_len {
-        start..(start + 1)
-    } else {
-        start..end
-    };
-
+    let range = clamp_span_range(diag.span, src_len);
     let mut builder = Report::build(kind, (filename, range.clone())).with_message(&diag.message);
 
     let label_msg = diag
@@ -161,6 +172,17 @@ fn render_one(filename: &str, source: &str, diag: &Diagnostic, out: &mut Vec<u8>
             .with_message(label_msg)
             .with_color(color),
     );
+
+    for (rel_span, rel_msg) in &diag.related {
+        if rel_span.file_id == diag.span.file_id {
+            let rel_range = clamp_span_range(*rel_span, src_len);
+            builder = builder.with_label(
+                Label::new((filename, rel_range))
+                    .with_message(rel_msg.clone())
+                    .with_color(Color::Blue),
+            );
+        }
+    }
 
     if let Some(help) = &diag.help {
         builder = builder.with_help(help);
@@ -182,12 +204,85 @@ pub fn render_to_string(filename: &str, source: &str, diagnostics: &[Diagnostic]
 /// Render diagnostics across multiple files using each diagnostic's `Span::file_id`.
 pub fn render_to_string_with_sources(sources: &SourceMap, diagnostics: &[Diagnostic]) -> String {
     let mut out = Vec::new();
+    let entries: Vec<(u32, &str)> = sources
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i as u32, f.source.as_str()))
+        .collect();
     for diag in diagnostics {
-        if let Some(file) = sources.get(diag.span.file_id).or_else(|| sources.first()) {
-            render_one(&file.name, &file.source, diag, &mut out);
+        let primary_file_id = if sources.get(diag.span.file_id).is_some() {
+            diag.span.file_id
+        } else if !sources.files.is_empty() {
+            0
         } else {
             render_one("<unknown>", "", diag, &mut out);
+            continue;
+        };
+        let primary_len = sources
+            .get(primary_file_id)
+            .map(|f| f.source.len())
+            .unwrap_or(0);
+        let kind = match diag.severity {
+            Severity::Error => ReportKind::Error,
+            Severity::Warning => ReportKind::Warning,
+        };
+        let color = match diag.severity {
+            Severity::Error => Color::Red,
+            Severity::Warning => Color::Yellow,
+        };
+        let range = clamp_span_range(diag.span, primary_len);
+        let mut builder =
+            Report::build(kind, (primary_file_id, range.clone())).with_message(&diag.message);
+        let label_msg = diag
+            .label
+            .clone()
+            .unwrap_or_else(|| diag.message.clone());
+        builder = builder.with_label(
+            Label::new((primary_file_id, range))
+                .with_message(label_msg)
+                .with_color(color),
+        );
+        for (rel_span, rel_msg) in &diag.related {
+            if let Some(rel_file) = sources.get(rel_span.file_id) {
+                let rel_range = clamp_span_range(*rel_span, rel_file.source.len());
+                builder = builder.with_label(
+                    Label::new((rel_span.file_id, rel_range))
+                        .with_message(rel_msg.clone())
+                        .with_color(Color::Blue),
+                );
+            }
         }
+        if let Some(help) = &diag.help {
+            builder = builder.with_help(help);
+        }
+        let report = builder.finish();
+        struct MapCache<'a> {
+            sources: &'a SourceMap,
+            cache: std::collections::HashMap<u32, Source<&'a str>>,
+        }
+        impl<'a> ariadne::Cache<u32> for MapCache<'a> {
+            type Storage = &'a str;
+            fn fetch(
+                &mut self,
+                id: &u32,
+            ) -> Result<&Source<Self::Storage>, impl std::fmt::Debug> {
+                self.cache
+                    .get(id)
+                    .ok_or_else(|| format!("unknown file_id {id}"))
+            }
+            fn display<'b>(&self, id: &'b u32) -> Option<impl std::fmt::Display + 'b> {
+                self.sources.get(*id).map(|f| f.name.clone())
+            }
+        }
+        let mut cache = MapCache {
+            sources,
+            cache: entries
+                .iter()
+                .map(|(id, src)| (*id, Source::from(*src)))
+                .collect(),
+        };
+        let _ = report.write(&mut cache, &mut out);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
