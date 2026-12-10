@@ -767,3 +767,182 @@ fn cli_rejects_conflicting_imported_declarations_and_allows_diamond_imports() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_open_document_overlays_transitive_close_and_versions_issue_10() {
+    let dir = std::env::temp_dir().join(format!("ochre_lsp_overlay_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("my dir");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let leaf = sub.join("leaf.och");
+    let mid = sub.join("mid.och");
+    let main_file = sub.join("main.och");
+    let unsaved_new = sub.join("virtual.och");
+
+    let leaf_bad = "fn imported() -> Int { let x: Int = \"bad\"; return x }\n";
+    let leaf_good = "fn imported() -> Int { let x: Int = 7; return x }\n";
+    let mid_src = "import \"./leaf.och\"\nfn via_mid() -> Int { return imported() + 1 }\n";
+    let main_src = "import \"./mid.och\"\nfn main() { println(via_mid()) }\n";
+
+    std::fs::write(&leaf, leaf_bad).unwrap();
+    std::fs::write(&mid, mid_src).unwrap();
+    std::fs::write(&main_file, main_src).unwrap();
+
+    let to_uri = |p: &std::path::Path| -> String {
+        format!("file://{}", p.display().to_string().replace(' ', "%20"))
+    };
+    let esc = |s: &str| -> String {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+    };
+
+    let leaf_uri = to_uri(&leaf);
+    let main_uri = to_uri(&main_file);
+    let virtual_uri = to_uri(&unsaved_new);
+
+    let mut child = Command::new(ochre_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ochre lsp");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
+
+    // 1. Open leaf (broken on disk) and main (transitively imports leaf via mid)
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{leaf_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(leaf_bad)
+        ),
+    );
+    let _ = read_lsp_msg(&mut reader); // leaf diagnostics (1 error)
+
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(main_src)
+        ),
+    );
+    let _ = read_lsp_msg(&mut reader);
+    let _ = read_lsp_msg(&mut reader);
+
+    // 2. Fix leaf in memory (unsaved, version 2) -> both leaf and main become clean
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{leaf_uri}","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(leaf_good)
+        ),
+    );
+    let m_a = read_lsp_msg(&mut reader);
+    let m_b = read_lsp_msg(&mut reader);
+    let combined_fix = format!("{m_a}\n{m_b}");
+    assert!(
+        !combined_fix.contains("type mismatch"),
+        "expected cleared diagnostics after unsaved leaf fix:\n{combined_fix}"
+    );
+
+    // 3. Edit main (version 2) -> MUST NOT resurrect stale disk error on leaf!
+    let main_src2 = format!("{main_src}\n");
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{main_uri}","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(&main_src2)
+        ),
+    );
+    let after_main_edit = read_lsp_msg(&mut reader);
+    assert!(
+        !after_main_edit.contains("type mismatch"),
+        "editing importer resurrected stale disk error:\n{after_main_edit}"
+    );
+
+    // 4. Stale version (version 1 <= 2) on leaf must be ignored
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{leaf_uri}","version":1}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(leaf_bad)
+        ),
+    );
+
+    // 5. Open an unsaved virtual file that does NOT exist on disk, and import it from main
+    let virtual_src = "fn from_virtual() -> Int { return 99 }\n";
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{virtual_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(virtual_src)
+        ),
+    );
+    let v_msg = read_lsp_msg(&mut reader);
+    assert!(v_msg.contains("\"diagnostics\":[]"), "{v_msg}");
+
+    let main_imp_virt = "import \"./virtual.och\"\nfn main() { println(from_virtual()) }\n";
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{main_uri}","version":3}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(main_imp_virt)
+        ),
+    );
+    let virt_imp_msg = read_lsp_msg(&mut reader);
+    assert!(
+        virt_imp_msg.contains("\"diagnostics\":[]"),
+        "importing unsaved non-disk buffer should succeed:\n{virt_imp_msg}"
+    );
+
+    // 6. Switch main back to mid and close leaf -> disk's broken leaf error returns on leaf URI
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{main_uri}","version":4}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(main_src)
+        ),
+    );
+    let _ = read_lsp_msg(&mut reader);
+
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didClose","params":{{"textDocument":{{"uri":"{leaf_uri}"}}}}}}"#
+        ),
+    );
+    let close_m1 = read_lsp_msg(&mut reader);
+    let close_m2 = read_lsp_msg(&mut reader);
+    let close_combined = format!("{close_m1}\n{close_m2}");
+    assert!(
+        close_combined.contains("leaf.och") && close_combined.contains("type mismatch"),
+        "closing unsaved leaf should restore disk-backed diagnostics:\n{close_combined}"
+    );
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    );
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
