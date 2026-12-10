@@ -12,6 +12,8 @@ struct RunResponse {
     stderr: String,
     error: Option<String>,
     exit_code: Option<u8>,
+    phase: &'static str,
+    outcome: &'static str,
 }
 
 #[derive(Serialize)]
@@ -58,17 +60,30 @@ fn offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
 
 #[wasm_bindgen]
 pub fn run_ochre(source: &str) -> String {
-    let (program, mut diags) = parse(source);
-    if diags.is_empty() {
-        diags.extend(check(&program));
-    }
-    if !diags.is_empty() {
+    let (program, parse_diags) = parse(source);
+    if !parse_diags.is_empty() {
         let resp = RunResponse {
             ok: false,
             output: String::new(),
             stderr: String::new(),
-            error: Some(format_diags_plain(source, &diags)),
+            error: Some(format_diags_plain(source, &parse_diags)),
             exit_code: Some(1),
+            phase: "parse",
+            outcome: "parse_error",
+        };
+        return serde_json::to_string(&resp).unwrap_or_default();
+    }
+
+    let type_diags = check(&program);
+    if !type_diags.is_empty() {
+        let resp = RunResponse {
+            ok: false,
+            output: String::new(),
+            stderr: String::new(),
+            error: Some(format_diags_plain(source, &type_diags)),
+            exit_code: Some(1),
+            phase: "typecheck",
+            outcome: "type_error",
         };
         return serde_json::to_string(&resp).unwrap_or_default();
     }
@@ -88,6 +103,8 @@ pub fn run_ochre(source: &str) -> String {
                 stderr,
                 error: None,
                 exit_code: Some(code),
+                phase: "execute",
+                outcome: "exit",
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
@@ -98,6 +115,8 @@ pub fn run_ochre(source: &str) -> String {
                 stderr,
                 error: Some(format!("Error: {err_val}")),
                 exit_code: Some(1),
+                phase: "execute",
+                outcome: "runtime_error",
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
@@ -108,6 +127,8 @@ pub fn run_ochre(source: &str) -> String {
                 stderr,
                 error: None,
                 exit_code: Some(0),
+                phase: "execute",
+                outcome: "ok",
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
@@ -118,6 +139,8 @@ pub fn run_ochre(source: &str) -> String {
                 stderr,
                 error: Some(format_diags_plain(source, &[err])),
                 exit_code: Some(1),
+                phase: "execute",
+                outcome: "runtime_error",
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
@@ -143,5 +166,48 @@ pub fn format_ochre(source: &str) -> String {
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_ochre_reports_accurate_phase_and_outcome() {
+        let parse_err: serde_json::Value =
+            serde_json::from_str(&run_ochre("println(")).unwrap();
+        assert_eq!(parse_err["ok"], false);
+        assert_eq!(parse_err["phase"], "parse");
+        assert_eq!(parse_err["outcome"], "parse_error");
+
+        let type_err: serde_json::Value =
+            serde_json::from_str(&run_ochre("let x: Int = \"oops\"")).unwrap();
+        assert_eq!(type_err["ok"], false);
+        assert_eq!(type_err["phase"], "typecheck");
+        assert_eq!(type_err["outcome"], "type_error");
+
+        let rt_err: serde_json::Value = serde_json::from_str(&run_ochre(
+            "fn main() -> Int!Str { eprintln(\"before\"); return Err(\"boom\") }",
+        ))
+        .unwrap();
+        assert_eq!(rt_err["ok"], false);
+        assert_eq!(rt_err["phase"], "execute");
+        assert_eq!(rt_err["outcome"], "runtime_error");
+        assert_eq!(rt_err["stderr"], "before\n");
+
+        let exit_nonzero: serde_json::Value =
+            serde_json::from_str(&run_ochre("fn main() { println(\"hi\"); exit(7) }")).unwrap();
+        assert_eq!(exit_nonzero["ok"], false);
+        assert_eq!(exit_nonzero["phase"], "execute");
+        assert_eq!(exit_nonzero["outcome"], "exit");
+        assert_eq!(exit_nonzero["exit_code"], 7);
+
+        let ok_res: serde_json::Value =
+            serde_json::from_str(&run_ochre("println(7)")).unwrap();
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["phase"], "execute");
+        assert_eq!(ok_res["outcome"], "ok");
+        assert_eq!(ok_res["output"], "7\n");
     }
 }
