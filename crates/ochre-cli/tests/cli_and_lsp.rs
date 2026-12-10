@@ -583,3 +583,125 @@ fn test_13_still_runs_after_exit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_init_refuses_overwrite_preserves_bytes_quotes_paths_and_handles_races() {
+    let dir = std::env::temp_dir().join(format!("ochre_init_safe_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Fresh init with spaces, Unicode, and braces
+    let proj = "a project ☕ {demo}";
+    let out1 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["init", proj])
+        .output()
+        .expect("first init");
+    assert!(
+        out1.status.success(),
+        "first init failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let stdout1 = String::from_utf8(out1.stdout).unwrap();
+    assert!(
+        stdout1.contains(&format!("ochre '{proj}/src/main.och'")),
+        "expected quoted command, got:\n{stdout1}"
+    );
+
+    // Generated main.och must compile and run cleanly even with `{demo}` in name
+    let main_path = dir.join(proj).join("src").join("main.och");
+    let run_out = Command::new(ochre_bin())
+        .arg("run")
+        .arg(&main_path)
+        .output()
+        .expect("run generated main");
+    assert!(
+        run_out.status.success(),
+        "generated main failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(run_out.stdout).unwrap(),
+        format!("Hello from {proj}!\n")
+    );
+
+    // 2. Modify both files + add an unrelated file, then re-run init -> must fail and preserve exact bytes
+    let custom_main = b"fn main() { println(\"my existing program\") }\n";
+    let custom_toml = b"# my existing metadata\n";
+    let unrelated = dir.join(proj).join("notes.txt");
+    let custom_notes = b"keep me untouched\n";
+    std::fs::write(&main_path, custom_main).unwrap();
+    std::fs::write(dir.join(proj).join("ochre.toml"), custom_toml).unwrap();
+    std::fs::write(&unrelated, custom_notes).unwrap();
+
+    let out2 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["init", proj])
+        .output()
+        .expect("second init");
+    assert!(!out2.status.success(), "second init must refuse overwrite");
+    let err2 = String::from_utf8(out2.stderr).unwrap();
+    assert!(err2.contains("ochre.toml") && err2.contains("main.och"), "{err2}");
+    assert_eq!(std::fs::read(&main_path).unwrap(), custom_main);
+    assert_eq!(std::fs::read(dir.join(proj).join("ochre.toml")).unwrap(), custom_toml);
+    assert_eq!(std::fs::read(&unrelated).unwrap(), custom_notes);
+
+    // 3. Partial conflict: only src/main.och exists -> ochre.toml must NOT be created
+    let partial = dir.join("partial");
+    std::fs::create_dir_all(partial.join("src")).unwrap();
+    std::fs::write(partial.join("src/main.och"), b"// existing\n").unwrap();
+    let out_partial = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["init", "partial"])
+        .output()
+        .expect("partial init");
+    assert!(!out_partial.status.success());
+    assert!(!partial.join("ochre.toml").exists(), "must not create ochre.toml on conflict");
+    assert_eq!(std::fs::read(partial.join("src/main.och")).unwrap(), b"// existing\n");
+
+    // 4. Symlink conflict on Unix: must refuse and leave target untouched
+    #[cfg(unix)]
+    {
+        let target = dir.join("symlink_target.txt");
+        std::fs::write(&target, b"secret").unwrap();
+        let sym_proj = dir.join("sym_proj");
+        std::fs::create_dir_all(&sym_proj).unwrap();
+        std::os::unix::fs::symlink(&target, sym_proj.join("ochre.toml")).unwrap();
+        let out_sym = Command::new(ochre_bin())
+            .current_dir(&dir)
+            .args(["init", "sym_proj"])
+            .output()
+            .expect("symlink init");
+        assert!(!out_sym.status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+    }
+
+    // 5. Concurrent init race: two processes targeting same new directory
+    let race_name = "race_proj";
+    let c1 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["init", race_name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["init", race_name])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let r1 = c1.wait_with_output().unwrap();
+    let r2 = c2.wait_with_output().unwrap();
+    assert!(
+        r1.status.success() ^ r2.status.success(),
+        "exactly one concurrent init should succeed (r1={}, r2={})",
+        r1.status,
+        r2.status
+    );
+    assert!(dir.join(race_name).join("ochre.toml").is_file());
+    assert!(dir.join(race_name).join("src/main.och").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

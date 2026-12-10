@@ -584,41 +584,240 @@ fn run_tests(path: &Path) -> ExitCode {
     }
 }
 
+fn escape_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_ochre_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_single_line_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
+fn quote_shell_arg(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let safe = s.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '@' | ',')
+    });
+    if safe {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn create_dir_tracking(path: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path == Path::new(".") {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while !cur.as_os_str().is_empty() && cur != Path::new(".") {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("`{}` exists and is not a directory", cur.display()),
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match fs::create_dir(&d) {
+            Ok(()) => created_dirs.push(d),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Another process may have created the directory concurrently; ensure it's a real dir.
+                let meta = fs::symlink_metadata(&d)?;
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("`{}` exists and is not a directory", d.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn rollback_init(created_files: &[PathBuf], created_dirs: &[PathBuf]) {
+    for f in created_files.iter().rev() {
+        let _ = fs::remove_file(f);
+    }
+    for d in created_dirs.iter().rev() {
+        // `remove_dir` only removes empty directories, so pre-existing or concurrent files are never deleted.
+        let _ = fs::remove_dir(d);
+    }
+}
+
 fn init_project(name: Option<String>) -> ExitCode {
+    use std::io::Write;
+
     let dir = match &name {
         Some(n) => PathBuf::from(n),
         None => PathBuf::from("."),
     };
-    let proj_name = name.unwrap_or_else(|| {
-        std::env::current_dir()
-            .ok()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "ochre-app".to_string())
-    });
+    let proj_name = name
+        .as_deref()
+        .and_then(|n| Path::new(n).file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ochre-app".to_string());
 
-    if let Err(e) = fs::create_dir_all(dir.join("src")) {
+    let src_dir = dir.join("src");
+    let manifest_path = dir.join("ochre.toml");
+    let main_path = src_dir.join("main.och");
+
+    // Pre-flight validation: inspect all target paths before creating or writing anything.
+    let mut conflicts = Vec::new();
+    if dir != Path::new(".") {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                conflicts.push(format!("`{}` (exists and is not a directory)", dir.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("error: could not inspect `{}`: {e}", dir.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match fs::symlink_metadata(&src_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            conflicts.push(format!(
+                "`{}` (exists and is not a directory)",
+                src_dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("error: could not inspect `{}`: {e}", src_dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    for target in [&manifest_path, &main_path] {
+        match fs::symlink_metadata(target) {
+            Ok(_) => conflicts.push(format!("`{}` (already exists)", target.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                eprintln!("error: could not inspect `{}`: {e}", target.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if !conflicts.is_empty() {
+        eprintln!(
+            "error: refusing to initialize project in `{}` because conflicting path(s) already exist:",
+            dir.display()
+        );
+        for c in conflicts {
+            eprintln!("  - {c}");
+        }
+        eprintln!("hint: remove or move the conflicting file(s), or initialize in a new directory");
+        return ExitCode::FAILURE;
+    }
+
+    let mut created_dirs = Vec::new();
+    let mut created_files = Vec::new();
+
+    if let Err(e) = create_dir_tracking(&src_dir, &mut created_dirs) {
+        rollback_init(&created_files, &created_dirs);
         eprintln!("error: could not create project directory: {e}");
         return ExitCode::FAILURE;
     }
 
+    let toml_name = escape_toml_basic_string(&proj_name);
+    let ochre_name = escape_ochre_string_literal(&proj_name);
+    let comment_name = sanitize_single_line_comment(&proj_name);
     let manifest = format!(
-        "[package]\nname = \"{proj_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
+        "[package]\nname = \"{toml_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
     );
     let main_och = format!(
-        "// {proj_name} — Ochre project\n\nfn main() {{\n    println(\"Hello from {proj_name}!\")\n}}\n"
+        "// {comment_name} — Ochre project\n\nfn main() {{\n    println(\"Hello from {ochre_name}!\")\n}}\n"
     );
 
-    if let Err(e) = fs::write(dir.join("ochre.toml"), manifest) {
-        eprintln!("error: could not write ochre.toml: {e}");
+    let write_exclusive = |path: &Path, content: &str, created: &mut Vec<PathBuf>| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        created.push(path.to_path_buf());
+        f.write_all(content.as_bytes())?;
+        f.flush()
+    };
+
+    if let Err(e) = write_exclusive(&manifest_path, &manifest, &mut created_files) {
+        rollback_init(&created_files, &created_dirs);
+        eprintln!("error: could not create `{}`: {e}", manifest_path.display());
         return ExitCode::FAILURE;
     }
-    if let Err(e) = fs::write(dir.join("src/main.och"), main_och) {
-        eprintln!("error: could not write src/main.och: {e}");
+    if let Err(e) = write_exclusive(&main_path, &main_och, &mut created_files) {
+        rollback_init(&created_files, &created_dirs);
+        eprintln!("error: could not create `{}`: {e}", main_path.display());
         return ExitCode::FAILURE;
     }
 
+    let run_target = main_path.to_string_lossy();
+    let quoted_target = quote_shell_arg(&run_target);
     println!("✓ initialized Ochre project `{proj_name}`");
-    println!("  run it with: ochre {}/src/main.och", dir.display());
+    println!("  run it with: ochre {quoted_target}");
     ExitCode::SUCCESS
 }
 
