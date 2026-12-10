@@ -1,8 +1,10 @@
-use ochre_diagnostics::Diagnostic;
+use ochre_diagnostics::{Diagnostic, Span};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructVal {
@@ -17,44 +19,456 @@ pub struct EnumVal {
     pub fields: Vec<Value>,
 }
 
-#[derive(Clone)]
-pub struct TaskHandle {
-    inner: Arc<Mutex<Option<JoinHandle<Result<Value, Diagnostic>>>>>,
+/// Result of a spawned task execution.
+#[derive(Debug)]
+pub enum TaskOutcome {
+    Value(Value),
+    Error(Diagnostic),
+    Cancelled,
+    Panicked,
 }
 
-impl TaskHandle {
-    pub fn new(handle: JoinHandle<Result<Value, Diagnostic>>) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Some(handle))),
+enum TaskState {
+    Running,
+    Finished(TaskOutcome),
+}
+
+struct TaskInner {
+    state: Mutex<TaskState>,
+    done_cvar: Condvar,
+    /// Marked true when user code invokes `join(task)`.
+    explicitly_joined: AtomicBool,
+    /// Underlying OS thread handle, reaped once `state` transitions to `Finished`.
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// Error returned by cancellation-aware `TaskHandle::join_cancellable`.
+#[derive(Debug)]
+pub enum JoinStop {
+    Cancelled,
+    Error(Diagnostic),
+}
+
+/// Error returned by cancellation-aware `ChannelHandle::recv_cancellable`.
+#[derive(Debug)]
+pub enum RecvStop {
+    Cancelled,
+    Error(String),
+}
+
+/// Outcome of draining and cancelling tasks in an `ExecContext`.
+#[derive(Debug, Default)]
+pub struct TeardownReport {
+    /// Number of tasks spawned in this execution context (direct or nested) that were not explicitly joined.
+    pub unjoined_count: usize,
+    /// Number of tasks that did NOT stop within the teardown grace period.
+    pub still_running: usize,
+    /// First non-cancellation error produced by an unjoined task, if any.
+    pub first_error: Option<Diagnostic>,
+}
+
+struct TaskRegistry {
+    cancelled: bool,
+    tasks: Vec<TaskHandle>,
+}
+
+type ChannelShared = (Mutex<ChannelState>, Condvar);
+
+/// Shared execution context owned by a root `Vm` and inherited by all spawned descendant tasks.
+///
+/// Lock hierarchy (no two locks are ever held simultaneously):
+/// - `registry` (brief snapshot/register/cancel flag)
+/// - `channels` (brief weak-ref registration/snapshot)
+/// - leaf locks: `cancel_lock`, `task_done_lock`, `TaskInner::state`, `TaskInner::join_handle`, `ChannelState`
+pub struct ExecContext {
+    cancelled: AtomicBool,
+    registry: Mutex<TaskRegistry>,
+    cancel_lock: Mutex<()>,
+    cancel_cvar: Condvar,
+    task_done_lock: Mutex<()>,
+    task_done_cvar: Condvar,
+    channels: Mutex<Vec<Weak<ChannelShared>>>,
+}
+
+impl ExecContext {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            registry: Mutex::new(TaskRegistry {
+                cancelled: false,
+                tasks: Vec::new(),
+            }),
+            cancel_lock: Mutex::new(()),
+            cancel_cvar: Condvar::new(),
+            task_done_lock: Mutex::new(()),
+            task_done_cvar: Condvar::new(),
+            channels: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Register a channel so `cancel()` can wake any worker blocked in `recv()`.
+    fn register_channel(&self, ch: &Arc<ChannelShared>) {
+        if let Ok(mut list) = self.channels.lock() {
+            // Prune dead weak references lazily to keep the list bounded.
+            list.retain(|w| w.strong_count() > 0);
+            let target = Arc::as_ptr(ch);
+            if !list.iter().any(|w| w.as_ptr() == target) {
+                list.push(Arc::downgrade(ch));
+            }
         }
     }
 
-    pub fn join_diag(&self, join_span: ochre_diagnostics::Span) -> Result<Value, Diagnostic> {
-        let handle = self
-            .inner
-            .lock()
-            .map_err(|_| Diagnostic::error("task mutex poisoned", join_span))?
-            .take()
-            .ok_or_else(|| Diagnostic::error("task was already joined", join_span))?;
-        match handle.join() {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(mut diag)) => {
-                if diag.help.is_none() {
-                    diag = diag.with_help("error originated inside a spawned task");
+    /// Notify teardown waiters that a task has transitioned to `Finished`.
+    fn notify_task_finished(&self) {
+        let _guard = self.task_done_lock.lock();
+        self.task_done_cvar.notify_all();
+    }
+
+    /// Atomically check cancellation, spawn a task thread, and register it in this context.
+    /// Returns `Err(())` if cancellation has already been requested.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn spawn_task<F>(self: &Arc<Self>, f: F) -> Result<TaskHandle, ()>
+    where
+        F: FnOnce() -> TaskOutcome + Send + 'static,
+    {
+        let mut reg = self.registry.lock().map_err(|_| ())?;
+        if reg.cancelled {
+            return Err(());
+        }
+
+        let inner = Arc::new(TaskInner {
+            state: Mutex::new(TaskState::Running),
+            done_cvar: Condvar::new(),
+            explicitly_joined: AtomicBool::new(false),
+            join_handle: Mutex::new(None),
+        });
+
+        let inner_worker = inner.clone();
+        let ctx_worker = self.clone();
+
+        struct CompletionGuard {
+            inner: Arc<TaskInner>,
+            ctx: Arc<ExecContext>,
+            completed: bool,
+        }
+        impl CompletionGuard {
+            fn finish(mut self, outcome: TaskOutcome) {
+                self.completed = true;
+                if let Ok(mut st) = self.inner.state.lock() {
+                    *st = TaskState::Finished(outcome);
+                    self.inner.done_cvar.notify_all();
                 }
-                Err(diag)
+                self.ctx.notify_task_finished();
             }
-            Err(_) => Err(Diagnostic::error("spawned task panicked", join_span)),
+        }
+        impl Drop for CompletionGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    if let Ok(mut st) = self.inner.state.lock() {
+                        *st = TaskState::Finished(TaskOutcome::Panicked);
+                        self.inner.done_cvar.notify_all();
+                    }
+                    self.ctx.notify_task_finished();
+                }
+            }
+        }
+
+        let join_handle = std::thread::spawn(move || {
+            let guard = CompletionGuard {
+                inner: inner_worker,
+                ctx: ctx_worker,
+                completed: false,
+            };
+            let outcome = f();
+            guard.finish(outcome);
+        });
+
+        if let Ok(mut jh) = inner.join_handle.lock() {
+            *jh = Some(join_handle);
+        }
+
+        let handle = TaskHandle { inner };
+        reg.tasks.push(handle.clone());
+        Ok(handle)
+    }
+
+    /// Signal cooperative cancellation to all tasks in this execution context and wake all
+    /// cancellation-aware waiters (sleep, channel recv, task join) without missed wakeups.
+    pub fn cancel(&self) {
+        let tasks = {
+            let mut reg = match self.registry.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            reg.cancelled = true;
+            self.cancelled.store(true, Ordering::SeqCst);
+            reg.tasks.clone()
+        };
+
+        // 1. Wake sleeping workers.
+        {
+            let _guard = self.cancel_lock.lock();
+            self.cancel_cvar.notify_all();
+        }
+
+        // 2. Wake workers blocked in `ChannelHandle::recv_cancellable`.
+        let live_channels: Vec<Arc<ChannelShared>> = {
+            let mut list = match self.channels.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut live = Vec::new();
+            list.retain(|w| {
+                if let Some(arc) = w.upgrade() {
+                    live.push(arc);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for ch in live_channels {
+            let (lock, cvar) = &*ch;
+            let _guard = lock.lock();
+            cvar.notify_all();
+        }
+
+        // 3. Wake workers blocked in `TaskHandle::join_cancellable`.
+        for task in tasks {
+            let _guard = task.inner.state.lock();
+            task.inner.done_cvar.notify_all();
+        }
+    }
+
+    /// Cancellation-aware sleep. Returns `true` if completed normally, `false` if cancelled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sleep_cancellable(&self, duration: Duration) -> bool {
+        if duration.is_zero() {
+            return !self.is_cancelled();
+        }
+        let deadline = std::time::Instant::now() + duration;
+        let mut guard = match self.cancel_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if self.is_cancelled() {
+                return false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (g, _) = match self.cancel_cvar.wait_timeout(guard, remaining) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = g;
+        }
+    }
+
+    /// Inspect all tasks (direct and nested) registered in this context. If any task was not
+    /// explicitly joined or is still running, cooperatively cancel the entire context and wait
+    /// up to `grace_period` for all workers to terminate and be reaped.
+    pub fn teardown(&self, grace_period: Duration) -> TeardownReport {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = grace_period;
+            return TeardownReport::default();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let snapshot: Vec<TaskHandle> = match self.registry.lock() {
+                Ok(reg) => reg.tasks.clone(),
+                Err(poisoned) => poisoned.into_inner().tasks.clone(),
+            };
+            if snapshot.is_empty() {
+                return TeardownReport::default();
+            }
+
+            let needs_cancel = snapshot
+                .iter()
+                .any(|t| !t.is_explicitly_joined() || t.is_running());
+
+            if !needs_cancel {
+                for t in &snapshot {
+                    t.reap_thread_if_finished();
+                }
+                return TeardownReport::default();
+            }
+
+            // Trigger cooperative cancellation and re-snapshot after `reg.cancelled = true`
+            // so no task spawned concurrently just before cancellation can escape.
+            self.cancel();
+
+            let tasks: Vec<TaskHandle> = match self.registry.lock() {
+                Ok(reg) => reg.tasks.clone(),
+                Err(poisoned) => poisoned.into_inner().tasks.clone(),
+            };
+
+            let deadline = std::time::Instant::now() + grace_period;
+            {
+                let mut guard = match self.task_done_lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                loop {
+                    if tasks.iter().all(|t| !t.is_running()) {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let (g, _) = match self.task_done_cvar.wait_timeout(guard, remaining) {
+                        Ok(res) => res,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard = g;
+                }
+            }
+
+            let mut report = TeardownReport::default();
+            for t in &tasks {
+                if !t.is_explicitly_joined() {
+                    report.unjoined_count += 1;
+                }
+                if t.is_running() {
+                    report.still_running += 1;
+                } else {
+                    t.reap_thread_if_finished();
+                    if !t.is_explicitly_joined() && report.first_error.is_none() {
+                        report.first_error = t.finished_error();
+                    }
+                }
+            }
+            report
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TaskHandle {
+    inner: Arc<TaskInner>,
+}
+
+impl TaskHandle {
+    pub fn is_explicitly_joined(&self) -> bool {
+        self.inner.explicitly_joined.load(Ordering::Acquire)
+    }
+
+    pub fn is_running(&self) -> bool {
+        match self.inner.state.lock() {
+            Ok(st) => matches!(*st, TaskState::Running),
+            Err(poisoned) => matches!(*poisoned.into_inner(), TaskState::Running),
+        }
+    }
+
+    fn finished_error(&self) -> Option<Diagnostic> {
+        let st = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match &*st {
+            TaskState::Finished(TaskOutcome::Error(diag)) => Some(diag.clone()),
+            TaskState::Finished(TaskOutcome::Panicked) => Some(Diagnostic::error(
+                "spawned task panicked",
+                Span::default(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Reap the underlying OS `JoinHandle` once the task has finished.
+    pub fn reap_thread_if_finished(&self) {
+        if self.is_running() {
+            return;
+        }
+        let handle = match self.inner.join_handle.lock() {
+            Ok(mut jh) => jh.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    /// Wait for the task to finish, waking immediately if `ctx` is cancelled.
+    pub fn join_cancellable(&self, ctx: &ExecContext, join_span: Span) -> Result<Value, JoinStop> {
+        if self.inner.explicitly_joined.swap(true, Ordering::AcqRel) {
+            return Err(JoinStop::Error(Diagnostic::error(
+                "task was already joined",
+                join_span,
+            )));
+        }
+
+        let mut state = self.inner.state.lock().map_err(|_| {
+            JoinStop::Error(Diagnostic::error("task mutex poisoned", join_span))
+        })?;
+
+        loop {
+            match &*state {
+                TaskState::Finished(outcome) => {
+                    let result = match outcome {
+                        TaskOutcome::Value(val) => Ok(val.clone()),
+                        TaskOutcome::Error(diag) => {
+                            let mut d = diag.clone();
+                            if d.help.is_none() {
+                                d = d.with_help("error originated inside a spawned task");
+                            }
+                            Err(JoinStop::Error(d))
+                        }
+                        TaskOutcome::Cancelled => Err(JoinStop::Cancelled),
+                        TaskOutcome::Panicked => Err(JoinStop::Error(Diagnostic::error(
+                            "spawned task panicked",
+                            join_span,
+                        ))),
+                    };
+                    drop(state);
+                    self.reap_thread_if_finished();
+                    return result;
+                }
+                TaskState::Running => {
+                    if ctx.is_cancelled() {
+                        return Err(JoinStop::Cancelled);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        return Err(JoinStop::Error(Diagnostic::error(
+                            "`join` cannot block in WebAssembly",
+                            join_span,
+                        )));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        state = self.inner.done_cvar.wait(state).map_err(|_| {
+                            JoinStop::Error(Diagnostic::error("task mutex poisoned", join_span))
+                        })?;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn join_diag(&self, join_span: Span) -> Result<Value, Diagnostic> {
+        let dummy = ExecContext::new();
+        match self.join_cancellable(&dummy, join_span) {
+            Ok(v) => Ok(v),
+            Err(JoinStop::Error(d)) => Err(d),
+            Err(JoinStop::Cancelled) => Err(Diagnostic::error("task was cancelled", join_span)),
         }
     }
 
     pub fn join(&self) -> Result<Value, String> {
-        self.join_diag(ochre_diagnostics::Span::default())
-            .map_err(|d| d.message)
-    }
-
-    pub fn try_take_unjoined(&self) -> Option<JoinHandle<Result<Value, Diagnostic>>> {
-        self.inner.lock().ok()?.take()
+        self.join_diag(Span::default()).map_err(|d| d.message)
     }
 }
 
@@ -77,7 +491,7 @@ struct ChannelState {
 
 #[derive(Clone)]
 pub struct ChannelHandle {
-    inner: Arc<(Mutex<ChannelState>, Condvar)>,
+    inner: Arc<ChannelShared>,
 }
 
 impl ChannelHandle {
@@ -95,7 +509,9 @@ impl ChannelHandle {
 
     pub fn send(&self, val: Value) -> Result<(), String> {
         let (lock, cvar) = &*self.inner;
-        let mut state = lock.lock().map_err(|_| "channel mutex poisoned".to_string())?;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "channel mutex poisoned".to_string())?;
         if state.closed {
             return Err("cannot send on closed channel".to_string());
         }
@@ -105,9 +521,25 @@ impl ChannelHandle {
     }
 
     pub fn recv(&self) -> Result<Option<Value>, String> {
+        let dummy = ExecContext::new();
+        match self.recv_cancellable(&dummy) {
+            Ok(v) => Ok(v),
+            Err(RecvStop::Error(e)) => Err(e),
+            Err(RecvStop::Cancelled) => Err("channel receive cancelled".to_string()),
+        }
+    }
+
+    /// Receive the next value from the channel, waking immediately if `ctx` is cancelled.
+    pub fn recv_cancellable(&self, ctx: &ExecContext) -> Result<Option<Value>, RecvStop> {
+        ctx.register_channel(&self.inner);
         let (lock, cvar) = &*self.inner;
-        let mut state = lock.lock().map_err(|_| "channel mutex poisoned".to_string())?;
+        let mut state = lock
+            .lock()
+            .map_err(|_| RecvStop::Error("channel mutex poisoned".to_string()))?;
         loop {
+            if ctx.is_cancelled() {
+                return Err(RecvStop::Cancelled);
+            }
             if let Some(val) = state.queue.pop_front() {
                 return Ok(Some(val));
             }
@@ -117,23 +549,25 @@ impl ChannelHandle {
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = cvar;
-                return Err(
+                return Err(RecvStop::Error(
                     "`recv` cannot block on an empty open channel in WebAssembly (close the channel or use the native Ochre CLI)"
                         .to_string(),
-                );
+                ));
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 state = cvar
                     .wait(state)
-                    .map_err(|_| "channel mutex poisoned".to_string())?;
+                    .map_err(|_| RecvStop::Error("channel mutex poisoned".to_string()))?;
             }
         }
     }
 
     pub fn close(&self) -> Result<(), String> {
         let (lock, cvar) = &*self.inner;
-        let mut state = lock.lock().map_err(|_| "channel mutex poisoned".to_string())?;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "channel mutex poisoned".to_string())?;
         state.closed = true;
         cvar.notify_all();
         Ok(())
