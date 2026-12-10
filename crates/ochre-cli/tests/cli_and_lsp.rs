@@ -946,3 +946,202 @@ fn lsp_open_document_overlays_transitive_close_and_versions_issue_10() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_did_change_watched_files_refreshes_dependencies_and_preserves_overlays() {
+    let dir = std::env::temp_dir().join(format!(
+        "ochre_lsp_watched_files_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let leaf = dir.join("leaf.och");
+    let mid = dir.join("mid.och");
+    let imp_a = dir.join("imp_a.och");
+    let imp_b = dir.join("imp_b.och");
+
+    let leaf_good = "fn leaf_val() -> Int { return 42 }\n";
+    let leaf_bad = "fn leaf_val() -> Int { return \"bad\" }\n";
+    let mid_src = "import \"./leaf.och\"\nfn mid_val() -> Int { return leaf_val() }\n";
+    let imp_a_src = "import \"./mid.och\"\nfn main() { println(mid_val()) }\n";
+    let imp_b_src = "import \"./leaf.och\"\nfn main() { println(leaf_val()) }\n";
+
+    // Start with leaf.och MISSING on disk so we also test initial creation!
+    std::fs::write(&mid, mid_src).unwrap();
+    std::fs::write(&imp_a, imp_a_src).unwrap();
+    std::fs::write(&imp_b, imp_b_src).unwrap();
+
+    let to_uri = |p: &std::path::Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+
+    let leaf_uri = to_uri(&leaf);
+    let imp_a_uri = to_uri(&imp_a);
+    let imp_b_uri = to_uri(&imp_b);
+
+    let mut child = Command::new(ochre_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ochre lsp");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    );
+
+    // 1. Open imp_a (transitive via mid -> leaf) and imp_b (direct -> leaf) while leaf.och is missing.
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{imp_a_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(imp_a_src)
+        ),
+    );
+    let open_a_1 = read_lsp_msg(&mut reader);
+    let open_a_2 = read_lsp_msg(&mut reader);
+    let open_a_all = format!("{open_a_1}\n{open_a_2}");
+    assert!(
+        open_a_all.contains("could not read imported file"),
+        "expected missing-import diagnostic on imp_a/mid:\n{open_a_all}"
+    );
+
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{imp_b_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(imp_b_src)
+        ),
+    );
+    let open_b = read_lsp_msg(&mut reader);
+    assert!(
+        open_b.contains("could not read imported file"),
+        "expected missing-import diagnostic on imp_b:\n{open_b}"
+    );
+
+    // 2. Externally CREATE leaf.och on disk and send workspace/didChangeWatchedFiles (type=1 Created).
+    std::fs::write(&leaf, leaf_good).unwrap();
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{{"changes":[{{"uri":"{leaf_uri}","type":1}}]}}}}"#
+        ),
+    );
+    let mut created_msgs = String::new();
+    for _ in 0..3 {
+        created_msgs.push_str(&read_lsp_msg(&mut reader));
+        created_msgs.push('\n');
+    }
+    assert!(
+        created_msgs.contains(&imp_a_uri) && created_msgs.contains(&imp_b_uri),
+        "expected both importers refreshed on external creation:\n{created_msgs}"
+    );
+    assert!(
+        !created_msgs.contains("could not read imported file")
+            && !created_msgs.contains("type mismatch"),
+        "expected diagnostics cleared after external creation:\n{created_msgs}"
+    );
+
+    // 3. Externally DELETE leaf.och and notify (type=3 Deleted) -> importers get missing-import errors.
+    std::fs::remove_file(&leaf).unwrap();
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{{"changes":[{{"uri":"{leaf_uri}","type":3}}]}}}}"#
+        ),
+    );
+    let mut deleted_msgs = String::new();
+    for _ in 0..3 {
+        deleted_msgs.push_str(&read_lsp_msg(&mut reader));
+        deleted_msgs.push('\n');
+    }
+    assert!(
+        deleted_msgs.contains("could not read imported file"),
+        "expected missing-import error after external deletion:\n{deleted_msgs}"
+    );
+
+    // 4. Externally RECREATE leaf.och with valid code (type=1 Created) -> diagnostics clear again.
+    std::fs::write(&leaf, leaf_good).unwrap();
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{{"changes":[{{"uri":"{leaf_uri}","type":1}}]}}}}"#
+        ),
+    );
+    let mut recreated_msgs = String::new();
+    for _ in 0..3 {
+        recreated_msgs.push_str(&read_lsp_msg(&mut reader));
+        recreated_msgs.push('\n');
+    }
+    assert!(
+        !recreated_msgs.contains("could not read imported file")
+            && !recreated_msgs.contains("type mismatch"),
+        "expected diagnostics cleared after external recreation:\n{recreated_msgs}"
+    );
+
+    // 5. Open leaf.och with valid overlay, overwrite disk with broken leaf_bad, send watched-file
+    //    change -> open overlay MUST still take precedence (no type mismatch)!
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{leaf_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(leaf_good)
+        ),
+    );
+    let _ = read_lsp_msg(&mut reader);
+    let _ = read_lsp_msg(&mut reader);
+    let _ = read_lsp_msg(&mut reader);
+
+    std::fs::write(&leaf, leaf_bad).unwrap();
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{{"changes":[{{"uri":"{leaf_uri}","type":2}}]}}}}"#
+        ),
+    );
+
+    // Trigger a harmless edit on imp_b to verify overlay is still active and no disk error leaked.
+    let imp_b_src2 = format!("{imp_b_src}\n");
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"{imp_b_uri}","version":2}},"contentChanges":[{{"text":"{}"}}]}}}}"#,
+            esc(&imp_b_src2)
+        ),
+    );
+    let after_overlay_watch = read_lsp_msg(&mut reader);
+    assert!(
+        !after_overlay_watch.contains("type mismatch"),
+        "watched-file change must not override open editor overlay:\n{after_overlay_watch}"
+    );
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#,
+    );
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","method":"exit","params":null}"#,
+    );
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,7 +1,7 @@
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
-    Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
+    DidSaveTextDocument, Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{Completion, Formatting, HoverRequest};
 use lsp_types::{
@@ -221,7 +221,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Err(_) => continue,
                 };
 
-                let _notif = match cast_notif::<DidCloseTextDocument>(notif) {
+                let notif = match cast_notif::<DidCloseTextDocument>(notif) {
                     Ok(params) => {
                         let uri = params.text_document.uri;
                         let closed_path = ws
@@ -258,6 +258,42 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             }
                         }
                         publish_dirty_targets(&connection, &mut ws, &dirty_targets)?;
+                        continue;
+                    }
+                    Err(ExtractError::MethodMismatch(n)) => n,
+                    Err(_) => continue,
+                };
+
+                let _notif = match cast_notif::<DidChangeWatchedFiles>(notif) {
+                    Ok(params) => {
+                        let mut to_recheck: Vec<Uri> = Vec::new();
+                        let mut seen_recheck: HashSet<Uri> = HashSet::new();
+                        for change in params.changes {
+                            // Open editor buffers always take precedence over external disk changes.
+                            if ws.docs.contains_key(&change.uri) {
+                                continue;
+                            }
+                            let Some(path) = uri_to_file_path(&change.uri) else {
+                                continue;
+                            };
+                            if ws.path_to_uri.contains_key(&path) {
+                                continue;
+                            }
+                            for imp_uri in collect_transitive_importers(&ws, &path) {
+                                if ws.docs.contains_key(&imp_uri)
+                                    && seen_recheck.insert(imp_uri.clone())
+                                {
+                                    to_recheck.push(imp_uri);
+                                }
+                            }
+                        }
+                        if !to_recheck.is_empty() {
+                            let mut dirty_targets: HashSet<Uri> = HashSet::new();
+                            for imp_uri in to_recheck {
+                                dirty_targets.extend(check_single_doc(&mut ws, &imp_uri));
+                            }
+                            publish_dirty_targets(&connection, &mut ws, &dirty_targets)?;
+                        }
                         continue;
                     }
                     Err(ExtractError::MethodMismatch(n)) => n,
@@ -318,18 +354,37 @@ fn normalize_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    // Lexical normalization for unsaved / not-yet-on-disk files
-    let mut out = PathBuf::new();
+    // Lexical normalization first so `..` segments are resolved before ancestor lookup.
+    let mut lex = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                lex.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => lex.push(other.as_os_str()),
         }
     }
-    out
+    // Canonicalize the deepest existing ancestor so missing/deleted files under symlinked
+    // directories produce the exact same key before creation, while present, and after deletion.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        if let Some(parent) = cur.parent() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut out = canon_parent;
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return out;
+            }
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    lex
 }
 
 fn uri_to_file_path(uri: &Uri) -> Option<PathBuf> {
