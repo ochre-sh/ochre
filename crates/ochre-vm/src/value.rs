@@ -114,9 +114,20 @@ impl ChannelHandle {
             if state.closed {
                 return Ok(None);
             }
-            state = cvar
-                .wait(state)
-                .map_err(|_| "channel mutex poisoned".to_string())?;
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = cvar;
+                return Err(
+                    "`recv` cannot block on an empty open channel in WebAssembly (close the channel or use the native Ochre CLI)"
+                        .to_string(),
+                );
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state = cvar
+                    .wait(state)
+                    .map_err(|_| "channel mutex poisoned".to_string())?;
+            }
         }
     }
 

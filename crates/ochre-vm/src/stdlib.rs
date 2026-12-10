@@ -78,7 +78,7 @@ pub fn call_native(
             }
             #[cfg(target_arch = "wasm32")]
             {
-                Ok(Value::Float(0.0))
+                Err("`clock` is not supported in WebAssembly (use the native Ochre CLI)".into())
             }
         }
         "push" => {
@@ -143,12 +143,17 @@ pub fn call_native(
         "sleep" => match args.first() {
             Some(Value::Int(ms)) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if *ms > 0 {
-                    std::thread::sleep(Duration::from_millis(*ms as u64));
+                {
+                    if *ms > 0 {
+                        std::thread::sleep(Duration::from_millis(*ms as u64));
+                    }
+                    Ok(Value::Void)
                 }
                 #[cfg(target_arch = "wasm32")]
-                let _ = ms;
-                Ok(Value::Void)
+                {
+                    let _ = ms;
+                    Err("`sleep` is not supported in WebAssembly (use the native Ochre CLI)".into())
+                }
             }
             _ => Err("`sleep` expects Int milliseconds".into()),
         },
