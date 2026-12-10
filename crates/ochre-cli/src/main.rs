@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
-use ochre_diagnostics::{eprint_diagnostics, eprint_diagnostics_with_sources, SourceMap};
-use ochre_syntax::ast::{Item, Program};
+use ochre_diagnostics::{
+    eprint_diagnostics, eprint_diagnostics_with_sources, Diagnostic, SourceMap, Span,
+};
+use ochre_syntax::ast::{Item, Program, TypeExprKind};
 use ochre_syntax::{format_source, parse, parse_with_file};
 use ochre_types::check;
 use ochre_vm::{compile, compile_for_repl, compile_for_test, Value, Vm, VmOutcome};
@@ -345,9 +347,47 @@ fn collect_och_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn format_span_location(sources: &SourceMap, span: Span) -> String {
+    let Some(file) = sources.get(span.file_id).or_else(|| sources.first()) else {
+        return "<unknown>:1:1".to_string();
+    };
+    let clamped = span.start.min(file.source.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in file.source.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    format!("{}:{}:{}", file.name, line, col)
+}
+
+enum TestOutcome {
+    Pass,
+    AssertionFail(Diagnostic),
+    RuntimeFail(Diagnostic),
+    UnexpectedExit { code: u8, during_init: bool },
+    ReturnedErr(String),
+    UnsupportedSignature(String),
+    LeakedTask { count: usize, first_error: Option<Diagnostic> },
+}
+
+struct DiscoveredTest {
+    name: String,
+    span: Span,
+    signature_error: Option<String>,
+}
+
 fn run_tests(path: &Path) -> ExitCode {
     let mut files = Vec::new();
     collect_och_files(path, &mut files);
+    files.sort();
     if files.is_empty() {
         eprintln!("no `.och` files found in `{}`", path.display());
         return ExitCode::FAILURE;
@@ -355,6 +395,7 @@ fn run_tests(path: &Path) -> ExitCode {
 
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut discovered_total = 0usize;
     let start_all = Instant::now();
 
     for file in files {
@@ -369,12 +410,37 @@ fn run_tests(path: &Path) -> ExitCode {
             continue;
         }
 
-        let test_fns: Vec<String> = program
+        // Only discover `test_*` functions declared in the target file itself (`file_id == 0`)
+        // so imported helper modules' tests are not re-executed unintentionally.
+        let test_fns: Vec<DiscoveredTest> = program
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Fn(f) if f.name.starts_with("test_") && f.params.is_empty() => {
-                    Some(f.name.clone())
+                Item::Fn(f) if f.name.starts_with("test_") && f.span.file_id == 0 => {
+                    let signature_error = if !f.params.is_empty() {
+                        Some(format!(
+                            "test function `{}` must take 0 parameters, found {}",
+                            f.name,
+                            f.params.len()
+                        ))
+                    } else {
+                        match &f.return_type {
+                            None => None,
+                            Some(t) => match &t.kind {
+                                TypeExprKind::Named(n) if n == "Void" => None,
+                                TypeExprKind::Result(_, _) => None,
+                                _ => Some(format!(
+                                    "test function `{}` has unsupported return type (expected `Void` or `T!E`)",
+                                    f.name
+                                )),
+                            },
+                        }
+                    };
+                    Some(DiscoveredTest {
+                        name: f.name.clone(),
+                        span: f.name_span,
+                        signature_error,
+                    })
                 }
                 _ => None,
             })
@@ -383,34 +449,125 @@ fn run_tests(path: &Path) -> ExitCode {
         if test_fns.is_empty() {
             continue;
         }
+        discovered_total += test_fns.len();
 
         println!("running {} test(s) in `{name}`:", test_fns.len());
         let compiled = compile_for_test(&program);
-        let mut vm = Vm::new();
-        let mut sink = Vec::new();
-        if let Err(err) = vm.run(compiled, &mut sink) {
-            eprint_diagnostics_with_sources(&sources, &[err]);
-            failed += test_fns.len();
-            continue;
-        }
 
         for tf in test_fns {
             let t0 = Instant::now();
-            let mut out = Vec::new();
-            match vm.call_by_name(&tf, vec![], &mut out) {
-                Ok(_) => {
-                    passed += 1;
-                    println!(
-                        "  PASS {tf} ({:.2}ms)",
-                        t0.elapsed().as_secs_f64() * 1000.0
-                    );
+            let outcome = if let Some(sig_err) = tf.signature_error {
+                TestOutcome::UnsupportedSignature(sig_err)
+            } else {
+                // Execute each test in a fresh VM (isolated execution state, operand stack,
+                // globals, captured stderr, and task tracking) after running module-level init.
+                let mut vm = Vm::new();
+                vm.enable_stderr_capture();
+                let mut init_out = Vec::new();
+                let mut outcome = match vm.run(compiled.clone(), &mut init_out) {
+                    Ok(VmOutcome::Exit(code)) => TestOutcome::UnexpectedExit {
+                        code,
+                        during_init: true,
+                    },
+                    Err(err) => TestOutcome::RuntimeFail(err),
+                    Ok(VmOutcome::Value(_)) => {
+                        let mut out = Vec::new();
+                        match vm.call_by_name(&tf.name, vec![], &mut out) {
+                            Ok(VmOutcome::Exit(code)) => TestOutcome::UnexpectedExit {
+                                code,
+                                during_init: false,
+                            },
+                            Ok(VmOutcome::Value(Value::Result(Err(err_val)))) => {
+                                TestOutcome::ReturnedErr(err_val.to_string())
+                            }
+                            Ok(VmOutcome::Value(_)) => TestOutcome::Pass,
+                            Err(err) => {
+                                if err.message.starts_with("assertion failed") {
+                                    TestOutcome::AssertionFail(err)
+                                } else {
+                                    TestOutcome::RuntimeFail(err)
+                                }
+                            }
+                        }
+                    }
+                };
+
+                let (unjoined, first_err) = vm.reap_unjoined_tasks();
+                if matches!(outcome, TestOutcome::Pass) && unjoined > 0 {
+                    outcome = TestOutcome::LeakedTask {
+                        count: unjoined,
+                        first_error: first_err,
+                    };
                 }
-                Err(err) => {
+                outcome
+            };
+
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match outcome {
+                TestOutcome::Pass => {
+                    passed += 1;
+                    println!("  PASS {} ({elapsed_ms:.2}ms)", tf.name);
+                }
+                TestOutcome::AssertionFail(diag) => {
                     failed += 1;
-                    println!("  FAIL {tf}: {}", err.message);
+                    let loc = format_span_location(&sources, diag.span);
+                    println!("  FAIL {} [assertion] ({loc}): {}", tf.name, diag.message);
+                }
+                TestOutcome::RuntimeFail(diag) => {
+                    failed += 1;
+                    let loc = format_span_location(&sources, diag.span);
+                    println!("  FAIL {} [runtime] ({loc}): {}", tf.name, diag.message);
+                }
+                TestOutcome::UnexpectedExit { code, during_init } => {
+                    failed += 1;
+                    let loc = format_span_location(&sources, tf.span);
+                    if during_init {
+                        println!(
+                            "  FAIL {} [exit] ({loc}): module initialization unexpectedly called `exit({code})`",
+                            tf.name
+                        );
+                    } else {
+                        println!(
+                            "  FAIL {} [exit] ({loc}): test unexpectedly called `exit({code})` (tests must return normally instead of calling `exit`)",
+                            tf.name
+                        );
+                    }
+                }
+                TestOutcome::ReturnedErr(msg) => {
+                    failed += 1;
+                    let loc = format_span_location(&sources, tf.span);
+                    println!("  FAIL {} [err] ({loc}): returned Err({msg})", tf.name);
+                }
+                TestOutcome::UnsupportedSignature(msg) => {
+                    failed += 1;
+                    let loc = format_span_location(&sources, tf.span);
+                    println!("  FAIL {} [signature] ({loc}): {msg}", tf.name);
+                }
+                TestOutcome::LeakedTask { count, first_error } => {
+                    failed += 1;
+                    let loc = format_span_location(&sources, tf.span);
+                    if let Some(err) = first_error {
+                        println!(
+                            "  FAIL {} [leaked-task] ({loc}): {count} spawned task(s) not joined before test returned (task error: {})",
+                            tf.name, err.message
+                        );
+                    } else {
+                        println!(
+                            "  FAIL {} [leaked-task] ({loc}): {count} spawned task(s) not joined before test returned",
+                            tf.name
+                        );
+                    }
                 }
             }
         }
+    }
+
+    if discovered_total == 0 && failed == 0 {
+        eprintln!(
+            "error: no tests found in `{}` (expected parameterless `fn test_*()` or `fn test_*() -> T!E` functions)",
+            path.display()
+        );
+        return ExitCode::FAILURE;
     }
 
     println!(

@@ -438,3 +438,148 @@ fn lsp_publishes_imported_diagnostics_against_imported_uri() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_test_runner_outcomes_isolation_and_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("ochre_test_runner_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Mixed outcomes: Void pass, Result Ok, explicit Err, ?-propagated Err,
+    //    exit(7), exit(0), assertion failure, runtime error, unsupported signatures,
+    //    fresh VM global isolation, and leaked task detection.
+    let mixed = dir.join("mixed.och");
+    std::fs::write(
+        &mixed,
+        r#"var shared = 0
+
+fn fail_helper() -> Int!Str {
+    return Err("propagated boom")
+}
+
+fn test_01_void_pass() {
+    shared = 99
+    assert(shared == 99)
+}
+
+fn test_02_fresh_vm_isolation() {
+    assert(shared == 0)
+}
+
+fn test_03_result_ok() -> Int!Str {
+    return Ok(42)
+}
+
+fn test_04_result_err() -> Int!Str {
+    return Err("explicit failure")
+}
+
+fn test_05_propagated_err() -> Int!Str {
+    let v = fail_helper()?
+    assert(false)
+    return Ok(v)
+}
+
+fn test_06_exit_nonzero() {
+    exit(7)
+}
+
+fn test_07_exit_zero() {
+    exit(0)
+    assert(false)
+}
+
+fn test_08_assertion_fail() {
+    assert(1 == 2)
+}
+
+fn test_09_runtime_fail() {
+    let _x = 1 / 0
+}
+
+fn test_10_bad_param(x: Int) {
+    assert(x == 0)
+}
+
+fn test_11_bad_return() -> Int {
+    return 1
+}
+
+fn test_12_leaked_task() {
+    let _t = spawn { return 123 }
+}
+
+fn test_13_still_runs_after_exit() {
+    assert(true)
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(ochre_bin())
+        .arg("test")
+        .arg(&mixed)
+        .output()
+        .expect("run ochre test");
+    assert_eq!(out.status.code(), Some(1), "suite with failures must exit 1");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("PASS test_01_void_pass"), "{stdout}");
+    assert!(stdout.contains("PASS test_02_fresh_vm_isolation"), "{stdout}");
+    assert!(stdout.contains("PASS test_03_result_ok"), "{stdout}");
+    assert!(stdout.contains("FAIL test_04_result_err [err]"), "{stdout}");
+    assert!(stdout.contains("explicit failure"), "{stdout}");
+    assert!(stdout.contains("FAIL test_05_propagated_err [err]"), "{stdout}");
+    assert!(stdout.contains("propagated boom"), "{stdout}");
+    assert!(stdout.contains("FAIL test_06_exit_nonzero [exit]"), "{stdout}");
+    assert!(stdout.contains("exit(7)"), "{stdout}");
+    assert!(stdout.contains("FAIL test_07_exit_zero [exit]"), "{stdout}");
+    assert!(stdout.contains("exit(0)"), "{stdout}");
+    assert!(stdout.contains("FAIL test_08_assertion_fail [assertion]"), "{stdout}");
+    assert!(stdout.contains("FAIL test_09_runtime_fail [runtime]"), "{stdout}");
+    assert!(stdout.contains("FAIL test_10_bad_param [signature]"), "{stdout}");
+    assert!(stdout.contains("FAIL test_11_bad_return [signature]"), "{stdout}");
+    assert!(stdout.contains("FAIL test_12_leaked_task [leaked-task]"), "{stdout}");
+    assert!(stdout.contains("PASS test_13_still_runs_after_exit"), "{stdout}");
+    assert!(stdout.contains("test result: 4 passed, 9 failed"), "{stdout}");
+
+    // 2. Imported test_* functions must NOT be re-executed when running importer
+    let helper = dir.join("helper_tests.och");
+    let importer = dir.join("importer_tests.och");
+    std::fs::write(
+        &helper,
+        "fn helper_val() -> Int { return 7 }\nfn test_helper_only() { assert(false) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &importer,
+        "import \"./helper_tests.och\"\nfn test_importer_only() { assert(helper_val() == 7) }\n",
+    )
+    .unwrap();
+    let out_imp = Command::new(ochre_bin())
+        .arg("test")
+        .arg(&importer)
+        .output()
+        .expect("run importer test");
+    assert!(
+        out_imp.status.success(),
+        "importer should only run its own test, stdout: {}",
+        String::from_utf8_lossy(&out_imp.stdout)
+    );
+    let imp_stdout = String::from_utf8(out_imp.stdout).unwrap();
+    assert!(imp_stdout.contains("test result: 1 passed, 0 failed"), "{imp_stdout}");
+    assert!(!imp_stdout.contains("test_helper_only"), "{imp_stdout}");
+
+    // 3. Zero discovered tests must exit nonzero with clear diagnostic
+    let no_tests = dir.join("no_tests.och");
+    std::fs::write(&no_tests, "fn main() { println(\"hi\") }\n").unwrap();
+    let out_zero = Command::new(ochre_bin())
+        .arg("test")
+        .arg(&no_tests)
+        .output()
+        .expect("run zero-test file");
+    assert_eq!(out_zero.status.code(), Some(1), "0 discovered tests must exit nonzero");
+    let zero_stderr = String::from_utf8(out_zero.stderr).unwrap();
+    assert!(zero_stderr.contains("no tests found"), "{zero_stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
