@@ -67,6 +67,7 @@ struct RuntimeFns {
 struct LoopBlocks {
     continue_block: ClifBlock,
     break_block: ClifBlock,
+    had_break: bool,
 }
 
 struct FnLowerer<'a, 'b> {
@@ -223,6 +224,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     .lookup_var(name)
                     .ok_or_else(|| Diagnostic::error(format!("undefined variable `{name}`"), *span))?;
                 let (rhs_opt, _) = self.lower_expr(value)?;
+                if self.terminated {
+                    return Ok(());
+                }
                 let rhs = rhs_opt.ok_or_else(|| {
                     Diagnostic::error("assignment value produced Void", value.span)
                 })?;
@@ -273,35 +277,53 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 let header = self.builder.create_block();
                 let body_block = self.builder.create_block();
                 let exit_block = self.builder.create_block();
+                let is_literal_true = matches!(cond.kind, ExprKind::Bool(true));
 
                 self.builder.ins().jump(header, &[]);
                 self.builder.switch_to_block(header);
 
-                let (cval, _) = self.lower_expr(cond)?;
-                let cv = cval.ok_or_else(|| {
-                    Diagnostic::error("`while` condition produced Void", cond.span)
-                })?;
-                self.builder
-                    .ins()
-                    .brif(cv, body_block, &[], exit_block, &[]);
+                if is_literal_true {
+                    self.builder.ins().jump(body_block, &[]);
+                } else {
+                    let (cval, _) = self.lower_expr(cond)?;
+                    if self.terminated {
+                        self.builder.seal_block(header);
+                        self.builder.seal_block(body_block);
+                        self.builder.seal_block(exit_block);
+                        return Ok(());
+                    }
+                    let cv = cval.ok_or_else(|| {
+                        Diagnostic::error("`while` condition produced Void", cond.span)
+                    })?;
+                    self.builder
+                        .ins()
+                        .brif(cv, body_block, &[], exit_block, &[]);
+                }
 
                 self.builder.switch_to_block(body_block);
                 self.builder.seal_block(body_block);
                 self.loops.push(LoopBlocks {
                     continue_block: header,
                     break_block: exit_block,
+                    had_break: false,
                 });
                 self.terminated = false;
-                self.lower_block(body)?;
-                self.loops.pop();
+                let body_res = self.lower_block(body);
+                let loop_info = self.loops.pop().unwrap();
+                body_res?;
                 if !self.terminated {
                     self.builder.ins().jump(header, &[]);
                 }
 
                 self.builder.seal_block(header);
-                self.builder.switch_to_block(exit_block);
-                self.builder.seal_block(exit_block);
-                self.terminated = false;
+                if !is_literal_true || loop_info.had_break {
+                    self.builder.switch_to_block(exit_block);
+                    self.builder.seal_block(exit_block);
+                    self.terminated = false;
+                } else {
+                    self.builder.seal_block(exit_block);
+                    self.terminated = true;
+                }
                 Ok(())
             }
             StmtKind::For { var, iter, body } => {
@@ -313,7 +335,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     .with_help("run this program with `ochre <file.och>` (VM mode)"));
                 };
                 let (s_val, _) = self.lower_expr(start)?;
+                if self.terminated {
+                    return Ok(());
+                }
                 let (e_val, _) = self.lower_expr(end)?;
+                if self.terminated {
+                    return Ok(());
+                }
                 let sv = s_val.ok_or_else(|| Diagnostic::error("invalid range start", start.span))?;
                 let ev = e_val.ok_or_else(|| Diagnostic::error("invalid range end", end.span))?;
 
@@ -343,6 +371,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 self.loops.push(LoopBlocks {
                     continue_block: step_block,
                     break_block: exit_block,
+                    had_break: false,
                 });
                 self.terminated = false;
                 let body_res = self.lower_block(body);
@@ -368,11 +397,12 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 Ok(())
             }
             StmtKind::Break => {
-                let target = self
+                let loop_info = self
                     .loops
-                    .last()
-                    .ok_or_else(|| Diagnostic::error("`break` outside loop", stmt.span))?
-                    .break_block;
+                    .last_mut()
+                    .ok_or_else(|| Diagnostic::error("`break` outside loop", stmt.span))?;
+                loop_info.had_break = true;
+                let target = loop_info.break_block;
                 self.builder.ins().jump(target, &[]);
                 self.terminated = true;
                 Ok(())
@@ -447,6 +477,9 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
             ExprKind::Binary { op, left, right } => {
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let (lv, lt) = self.lower_expr(left)?;
+                    if self.terminated {
+                        return Ok((None, NativeTy::Void));
+                    }
                     if lt != NativeTy::Bool {
                         return Err(Diagnostic::error(
                             "logical operator expects `Bool`",
@@ -474,13 +507,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     self.builder.seal_block(rhs_blk);
                     self.terminated = false;
                     let (rv, rt) = self.lower_expr(right)?;
-                    if rt != NativeTy::Bool {
-                        return Err(Diagnostic::error(
-                            "logical operator expects `Bool`",
-                            right.span,
-                        ));
-                    }
                     if !self.terminated {
+                        if rt != NativeTy::Bool {
+                            return Err(Diagnostic::error(
+                                "logical operator expects `Bool`",
+                                right.span,
+                            ));
+                        }
                         let r = rv
                             .ok_or_else(|| Diagnostic::error("binary op on Void", right.span))?;
                         self.builder.ins().jump(merge_blk, &[r]);
@@ -757,17 +790,29 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                         }
                     }
                     if has_param {
-                        self.builder.ins().jump(merge_blk, &[else_val.unwrap()]);
+                        let ev = else_val.ok_or_else(|| {
+                            Diagnostic::error(
+                                "`else` branch produced Void where a value was expected",
+                                expr.span,
+                            )
+                        })?;
+                        self.builder.ins().jump(merge_blk, &[ev]);
                     } else {
                         self.builder.ins().jump(merge_blk, &[]);
                     }
                 }
 
+                if then_term && else_term {
+                    self.builder.seal_block(merge_blk);
+                    self.terminated = true;
+                    return Ok((None, NativeTy::Void));
+                }
+
                 self.builder.switch_to_block(merge_blk);
                 self.builder.seal_block(merge_blk);
-                self.terminated = then_term && else_term;
+                self.terminated = false;
 
-                if !self.terminated && has_param {
+                if has_param {
                     let param = self.builder.block_params(merge_blk)[0];
                     Ok((Some(param), result_ty))
                 } else {
@@ -1049,8 +1094,16 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                     } else {
                         lowerer.builder.ins().return_(&[]);
                     }
-                } else {
+                } else if info.ret == NativeTy::Void {
                     lowerer.builder.ins().return_(&[]);
+                } else {
+                    return Err(vec![Diagnostic::error(
+                        format!(
+                            "function `{}` may fall through without returning a value",
+                            f.name
+                        ),
+                        f.span,
+                    )]);
                 }
             }
             lowerer.builder.finalize();
@@ -2185,5 +2238,97 @@ mod tests {
         let _ = std::fs::remove_file(&h4.path);
 
         let _ = std::fs::remove_dir_all(&isolated);
+    }
+
+    #[test]
+    fn issue_2_guaranteed_return_loops_and_diverging_control_flow() {
+        // 1. Exact issue #2 reproduction + multi-iteration continue + nested inner break +
+        //    conditional break with post-loop return + exhaustive diverging if/else +
+        //    diverging short-circuit RHS.
+        let src = r#"
+            fn exact() -> Int {
+                while true {
+                    return 9
+                }
+            }
+
+            fn count_to_five() -> Int {
+                var i = 0
+                while true {
+                    i += 1
+                    if i < 5 {
+                        continue
+                    }
+                    return i * 10
+                }
+            }
+
+            fn nested_inner_break() -> Int {
+                var outer = 0
+                while true {
+                    outer += 1
+                    var inner = 0
+                    while true {
+                        inner += 1
+                        if inner == 3 {
+                            break
+                        }
+                    }
+                    if outer == 2 {
+                        return outer * 100 + inner
+                    }
+                }
+            }
+
+            fn cond_break(flag: Bool) -> Int {
+                while true {
+                    if flag {
+                        break
+                    }
+                    return 42
+                }
+                return 99
+            }
+
+            fn exhaustive_if(x: Int) -> Int {
+                if x > 0 {
+                    return 1
+                } else {
+                    return -1
+                }
+            }
+
+            fn short_circuit_diverge(flag: Bool) -> Int {
+                let _ = flag && ({ return 77 })
+                return 88
+            }
+
+            fn main() {
+                println(exact())
+                println(count_to_five())
+                println(nested_inner_break())
+                println(cond_break(false))
+                println(cond_break(true))
+                println(exhaustive_if(5))
+                println(exhaustive_if(-2))
+                println(short_circuit_diverge(true))
+                println(short_circuit_diverge(false))
+            }
+        "#;
+        assert_vm_matches_aot(
+            "issue2_loops",
+            src,
+            "9\n50\n203\n42\n99\n1\n-1\n77\n88\n",
+        );
+
+        // 2. Genuine fallthrough negative control must produce a clear diagnostic (not Cranelift IR verify error)
+        let bad_src = "fn bad(flag: Bool) -> Int {\n    while true {\n        if flag { break }\n        return 1\n    }\n}\nfn main() { println(bad(true)) }\n";
+        let (prog, pdiags) = parse(bad_src);
+        assert!(pdiags.is_empty());
+        let err = compile_to_object(&prog).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.message.contains("fall through")),
+            "expected explicit fallthrough diagnostic, got: {err:?}"
+        );
     }
 }
