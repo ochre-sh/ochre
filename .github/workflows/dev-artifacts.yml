@@ -1,0 +1,207 @@
+name: Dev Verification Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Optional note describing the verification scope for this snapshot"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-snapshot-publish
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain (x86_64-unknown-linux-gnu + wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: "v0.13.1"
+
+      - name: Run release-mode workspace tests
+        id: tests
+        run: |
+          set -o pipefail
+          cargo test --workspace --release 2>&1 | tee test-results-release.txt
+
+      - name: Build Linux x86_64 release binary
+        run: |
+          cargo build --release --target x86_64-unknown-linux-gnu -p ochre-cli
+
+      - name: Build WASM release bundle
+        run: |
+          wasm-pack build crates/ochre-wasm --target web --release --out-dir pkg-dev
+
+      - name: Package commit-stamped development artifacts and provenance
+        env:
+          INPUT_NOTE: ${{ inputs.note }}
+        run: |
+          set -euo pipefail
+          FULL_SHA="${GITHUB_SHA}"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          COMMIT_DATE="$(git show -s --format=%cI HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          RUSTC_VER="$(rustc --version)"
+          CARGO_VER="$(cargo --version)"
+          WASM_PACK_VER="$(wasm-pack --version)"
+          PKG_VER="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+
+          mkdir -p dist
+          LINUX_ARCHIVE="ochre-dev-${SHORT_SHA}-x86_64-unknown-linux-gnu.tar.gz"
+          WASM_ARCHIVE="ochre-dev-${SHORT_SHA}-wasm.tar.gz"
+          TEST_LOG="test-results-dev-${SHORT_SHA}.txt"
+
+          tar -czf "dist/${LINUX_ARCHIVE}" -C target/x86_64-unknown-linux-gnu/release ochre
+          tar -czf "dist/${WASM_ARCHIVE}" -C crates/ochre-wasm pkg-dev
+          cp test-results-release.txt "dist/${TEST_LOG}"
+
+          python3 - <<'PY' "$FULL_SHA" "$SHORT_SHA" "$COMMIT_DATE" "$BUILD_TIME" "$RUSTC_VER" "$CARGO_VER" "$WASM_PACK_VER" "$PKG_VER" "$LINUX_ARCHIVE" "$WASM_ARCHIVE" "$TEST_LOG"
+          import json, os, pathlib, re, sys
+
+          (
+              full_sha, short_sha, commit_date, build_time,
+              rustc_ver, cargo_ver, wasm_pack_ver, pkg_ver,
+              linux_archive, wasm_archive, test_log_name
+          ) = sys.argv[1:]
+
+          test_text = pathlib.Path("test-results-release.txt").read_text(errors="replace")
+          passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed;", test_text))
+          failed = sum(int(m) for m in re.findall(r"test result: [a-z]+\. \d+ passed; (\d+) failed;", test_text))
+
+          meta = {
+              "artifact_type": "experimental-development-snapshot",
+              "official_release": False,
+              "base_package_version": pkg_ver,
+              "git_commit": full_sha,
+              "git_short_sha": short_sha,
+              "git_ref": os.environ.get("GITHUB_REF_NAME", ""),
+              "commit_date_utc": commit_date,
+              "built_at_utc": build_time,
+              "workflow_run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "workflow_run_url": f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
+              "note": os.environ.get("INPUT_NOTE", ""),
+              "toolchain": {
+                  "rustc": rustc_ver,
+                  "cargo": cargo_ver,
+                  "wasm_pack": wasm_pack_ver,
+              },
+              "release_tests": {
+                  "command": "cargo test --workspace --release",
+                  "passed": passed,
+                  "failed": failed,
+                  "log_file": test_log_name,
+              },
+              "artifacts": [
+                  linux_archive,
+                  wasm_archive,
+                  test_log_name,
+              ],
+          }
+
+          serialized = json.dumps(meta, indent=2) + "\n"
+          pathlib.Path(f"dist/METADATA-{short_sha}.json").write_text(serialized)
+          pathlib.Path("dist/METADATA.json").write_text(serialized)
+          PY
+
+          (
+            cd dist
+            sha256sum \
+              "${LINUX_ARCHIVE}" \
+              "${WASM_ARCHIVE}" \
+              "${TEST_LOG}" \
+              "METADATA-${SHORT_SHA}.json" \
+              > "SHA256SUMS-${SHORT_SHA}.txt"
+            cp "SHA256SUMS-${SHORT_SHA}.txt" SHA256SUMS.txt
+            cat "SHA256SUMS-${SHORT_SHA}.txt"
+          )
+
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT:-/dev/null}"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ochre-dev-snapshot-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+
+  publish-dev-snapshot:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ochre-dev-snapshot-${{ github.sha }}
+          path: dist
+
+      - name: Publish rolling dev-snapshot prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          FULL_SHA="${GITHUB_SHA}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          cat > release-notes.md <<EOF
+          > **EXPERIMENTAL DEVELOPMENT SNAPSHOT — NOT AN OFFICIAL RELEASE**
+          >
+          > This rolling prerelease provides commit-stamped development builds for independent verification without publishing a new official version.
+          > Official installations (\`install.sh\`, \`install.ps1\`, and \`ochre upgrade\`) ignore this prerelease and continue selecting the latest official release.
+
+          - **Source commit:** \`${FULL_SHA}\` (\`${SHORT_SHA}\`)
+          - **Branch / ref:** \`${GITHUB_REF_NAME}\`
+          - **Built (UTC):** \`${BUILD_TIME}\`
+          - **Workflow run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ### Latest Snapshot Files (\`${SHORT_SHA}\`)
+          - \`ochre-dev-${SHORT_SHA}-x86_64-unknown-linux-gnu.tar.gz\`
+          - \`ochre-dev-${SHORT_SHA}-wasm.tar.gz\`
+          - \`test-results-dev-${SHORT_SHA}.txt\`
+          - \`METADATA-${SHORT_SHA}.json\` (and \`METADATA.json\`)
+          - \`SHA256SUMS-${SHORT_SHA}.txt\` (and \`SHA256SUMS.txt\`)
+          EOF
+
+          # Point lightweight dev-snapshot tag to the tested commit (never matches `v*` release workflow).
+          git tag -f dev-snapshot "${FULL_SHA}"
+          git push origin -f refs/tags/dev-snapshot
+
+          if gh release view dev-snapshot >/dev/null 2>&1; then
+            gh release edit dev-snapshot \
+              --title "Ochre Development Snapshot (Experimental)" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+            gh release upload dev-snapshot dist/* --clobber
+          else
+            gh release create dev-snapshot dist/* \
+              --title "Ochre Development Snapshot (Experimental)" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
