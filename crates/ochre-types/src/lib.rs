@@ -651,47 +651,161 @@ impl TypeChecker {
     }
 
     pub fn check_program(&mut self, program: &Program) -> Vec<Diagnostic> {
-        // Pass 1: register struct & enum names
+        const RESERVED_TYPES: &[&str] = &[
+            "Int", "Float", "Bool", "Str", "Void", "List", "Map", "Task", "Channel",
+        ];
+
+        // Snapshot all built-in function names before registering user declarations.
+        let builtin_fn_names: std::collections::HashSet<String> = self
+            .functions
+            .keys()
+            .cloned()
+            .chain(self.builtins.keys().cloned())
+            .collect();
+
+        // Track first declaration spans so conflicting top-level declarations report
+        // both the duplicate and the original source location deterministically.
+        let mut type_decls: HashMap<String, (&'static str, Span)> = HashMap::new();
+        let mut fn_decls: HashMap<String, Span> = HashMap::new();
+        let mut method_decls: HashMap<(String, String), Span> = HashMap::new();
+
+        // Pass 1: register struct & enum names (rejecting duplicates, cross-kind collisions, and reserved built-in types)
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
-                    self.structs.insert(
-                        s.name.clone(),
-                        StructInfo {
-                            fields: HashMap::new(),
-                        },
-                    );
+                    if RESERVED_TYPES.contains(&s.name.as_str()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "cannot declare struct `{}`: reserved built-in type name",
+                                s.name
+                            ),
+                            s.name_span,
+                        ));
+                    } else if let Some(&(prev_kind, prev_span)) = type_decls.get(&s.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "duplicate type declaration `{}` (conflicts with previous {prev_kind})",
+                                    s.name
+                                ),
+                                s.name_span,
+                            )
+                            .with_related(
+                                prev_span,
+                                format!("first {prev_kind} `{}` declared here", s.name),
+                            ),
+                        );
+                    } else {
+                        type_decls.insert(s.name.clone(), ("struct", s.name_span));
+                        self.structs.insert(
+                            s.name.clone(),
+                            StructInfo {
+                                fields: HashMap::new(),
+                            },
+                        );
+                    }
                 }
                 Item::Enum(e) => {
-                    self.enums.insert(
-                        e.name.clone(),
-                        EnumInfo {
-                            variants: HashMap::new(),
-                        },
-                    );
+                    if RESERVED_TYPES.contains(&e.name.as_str()) {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!(
+                                "cannot declare enum `{}`: reserved built-in type name",
+                                e.name
+                            ),
+                            e.name_span,
+                        ));
+                    } else if let Some(&(prev_kind, prev_span)) = type_decls.get(&e.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "duplicate type declaration `{}` (conflicts with previous {prev_kind})",
+                                    e.name
+                                ),
+                                e.name_span,
+                            )
+                            .with_related(
+                                prev_span,
+                                format!("first {prev_kind} `{}` declared here", e.name),
+                            ),
+                        );
+                    } else {
+                        type_decls.insert(e.name.clone(), ("enum", e.name_span));
+                        self.enums.insert(
+                            e.name.clone(),
+                            EnumInfo {
+                                variants: HashMap::new(),
+                            },
+                        );
+                    }
                 }
                 _ => {}
             }
         }
 
-        // Pass 2: resolve struct fields, enum variants, and function signatures
+        // Pass 2: resolve struct fields, enum variants, function signatures, and impl methods
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
+                    let is_primary = type_decls
+                        .get(&s.name)
+                        .is_some_and(|&(k, sp)| k == "struct" && sp == s.name_span);
                     let mut fields = HashMap::new();
+                    let mut field_spans: HashMap<String, Span> = HashMap::new();
                     for f in &s.fields {
                         let ty = self.resolve_type(&f.ty);
-                        fields.insert(f.name.clone(), ty);
+                        if let Some(&prev_span) = field_spans.get(&f.name) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate field `{}` in struct `{}`",
+                                        f.name, s.name
+                                    ),
+                                    f.span,
+                                )
+                                .with_related(
+                                    prev_span,
+                                    format!("first field `{}` declared here", f.name),
+                                ),
+                            );
+                        } else {
+                            field_spans.insert(f.name.clone(), f.span);
+                            fields.insert(f.name.clone(), ty);
+                        }
                     }
-                    self.structs.insert(s.name.clone(), StructInfo { fields });
+                    if is_primary {
+                        self.structs.insert(s.name.clone(), StructInfo { fields });
+                    }
                 }
                 Item::Enum(e) => {
+                    let is_primary = type_decls
+                        .get(&e.name)
+                        .is_some_and(|&(k, sp)| k == "enum" && sp == e.name_span);
                     let mut variants = HashMap::new();
+                    let mut variant_spans: HashMap<String, Span> = HashMap::new();
                     for v in &e.variants {
                         let tys = v.fields.iter().map(|t| self.resolve_type(t)).collect();
-                        variants.insert(v.name.clone(), tys);
+                        if let Some(&prev_span) = variant_spans.get(&v.name) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate variant `{}` in enum `{}`",
+                                        v.name, e.name
+                                    ),
+                                    v.span,
+                                )
+                                .with_related(
+                                    prev_span,
+                                    format!("first variant `{}` declared here", v.name),
+                                ),
+                            );
+                        } else {
+                            variant_spans.insert(v.name.clone(), v.span);
+                            variants.insert(v.name.clone(), tys);
+                        }
                     }
-                    self.enums.insert(e.name.clone(), EnumInfo { variants });
+                    if is_primary {
+                        self.enums.insert(e.name.clone(), EnumInfo { variants });
+                    }
                 }
                 Item::Fn(f) => {
                     let params: Vec<Type> =
@@ -728,8 +842,32 @@ impl TypeChecker {
                             );
                         }
                     }
-                    self.builtins.remove(&f.name);
-                    self.functions.insert(f.name.clone(), (params, ret));
+                    if builtin_fn_names.contains(&f.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "cannot declare top-level function `{}`: conflicts with built-in function",
+                                    f.name
+                                ),
+                                f.name_span,
+                            )
+                            .with_help("choose a different function name or define a method in an `impl` block"),
+                        );
+                    } else if let Some(&prev_span) = fn_decls.get(&f.name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("duplicate function declaration `{}`", f.name),
+                                f.name_span,
+                            )
+                            .with_related(
+                                prev_span,
+                                format!("first definition of `{}` is here", f.name),
+                            ),
+                        );
+                    } else {
+                        fn_decls.insert(f.name.clone(), f.name_span);
+                        self.functions.insert(f.name.clone(), (params, ret));
+                    }
                 }
                 Item::Impl(imp) => {
                     if !self.structs.contains_key(&imp.target) {
@@ -745,8 +883,26 @@ impl TypeChecker {
                             .as_ref()
                             .map(|t| self.resolve_type(t))
                             .unwrap_or(Type::Void);
-                        self.methods
-                            .insert((imp.target.clone(), m.name.clone()), (params, ret));
+                        let key = (imp.target.clone(), m.name.clone());
+                        if let Some(&prev_span) = method_decls.get(&key) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "duplicate method `{}` on struct `{}`",
+                                        m.name, imp.target
+                                    ),
+                                    m.name_span,
+                                )
+                                .with_related(
+                                    prev_span,
+                                    format!("first definition of `{}.{}` is here", imp.target, m.name),
+                                ),
+                            );
+                        } else {
+                            method_decls.insert(key, m.name_span);
+                            self.methods
+                                .insert((imp.target.clone(), m.name.clone()), (params, ret));
+                        }
                     }
                 }
                 Item::Import { .. } | Item::Stmt(_) => {}
@@ -754,6 +910,7 @@ impl TypeChecker {
         }
 
         // Pass 3: type-check function bodies, impl methods, and top-level statements
+        let mut top_level_vars: HashMap<String, Span> = HashMap::new();
         for item in &program.items {
             match item {
                 Item::Fn(f) => self.check_fn(f, None),
@@ -762,7 +919,40 @@ impl TypeChecker {
                         self.check_fn(m, Some(&imp.target));
                     }
                 }
-                Item::Stmt(stmt) => self.check_stmt(stmt),
+                Item::Stmt(stmt) => {
+                    if let StmtKind::Let { name, .. } = &stmt.kind {
+                        if name != "_" {
+                            if let Some(&fn_span) = fn_decls.get(name) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "top-level variable `{name}` conflicts with function `{name}`"
+                                        ),
+                                        stmt.span,
+                                    )
+                                    .with_related(
+                                        fn_span,
+                                        format!("function `{name}` declared here"),
+                                    ),
+                                );
+                            } else if let Some(&prev_span) = top_level_vars.get(name) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        format!("duplicate top-level variable `{name}`"),
+                                        stmt.span,
+                                    )
+                                    .with_related(
+                                        prev_span,
+                                        format!("first top-level `{name}` declared here"),
+                                    ),
+                                );
+                            } else {
+                                top_level_vars.insert(name.clone(), stmt.span);
+                            }
+                        }
+                    }
+                    self.check_stmt(stmt);
+                }
                 Item::Struct(_) | Item::Enum(_) | Item::Import { .. } => {}
             }
         }
@@ -770,21 +960,35 @@ impl TypeChecker {
         std::mem::take(&mut self.diagnostics)
     }
 
-    fn check_fn(&mut self, f: &FnDef, impl_target: Option<&str>) {
-        let (param_tys, ret_ty) = if let Some(target) = impl_target {
-            self.methods
-                .get(&(target.to_string(), f.name.clone()))
-                .cloned()
-                .unwrap_or_else(|| (vec![], Type::Void))
-        } else {
-            self.functions
-                .get(&f.name)
-                .cloned()
-                .unwrap_or_else(|| (vec![], Type::Void))
-        };
+    fn check_fn(&mut self, f: &FnDef, _impl_target: Option<&str>) {
+        // Resolve this function's own declared parameter and return types directly so
+        // duplicate definitions do not produce cascaded mismatches against another signature.
+        let param_tys: Vec<Type> = f.params.iter().map(|p| self.resolve_type(&p.ty)).collect();
+        let ret_ty = f
+            .return_type
+            .as_ref()
+            .map(|t| self.resolve_type(t))
+            .unwrap_or(Type::Void);
 
         self.push_scope();
+        let mut seen_params: HashMap<String, Span> = HashMap::new();
         for (p, ty) in f.params.iter().zip(param_tys.into_iter()) {
+            if p.name != "_" {
+                if let Some(&prev_span) = seen_params.get(&p.name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!("duplicate parameter `{}` in function `{}`", p.name, f.name),
+                            p.span,
+                        )
+                        .with_related(
+                            prev_span,
+                            format!("first parameter `{}` declared here", p.name),
+                        ),
+                    );
+                } else {
+                    seen_params.insert(p.name.clone(), p.span);
+                }
+            }
             self.define_var(p.name.clone(), ty, false);
         }
 
@@ -2147,6 +2351,7 @@ impl TypeChecker {
         param_hints: &[Type],
     ) -> Type {
         let mut param_tys = Vec::with_capacity(params.len());
+        let mut seen_params: HashMap<String, Span> = HashMap::new();
         self.push_scope();
         for (i, p) in params.iter().enumerate() {
             let hint = param_hints.get(i).cloned().unwrap_or(Type::Any);
@@ -2155,6 +2360,22 @@ impl TypeChecker {
                 .as_ref()
                 .map(|t| self.resolve_type(t))
                 .unwrap_or(hint);
+            if p.name != "_" {
+                if let Some(&prev_span) = seen_params.get(&p.name) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            format!("duplicate parameter `{}` in closure", p.name),
+                            p.span,
+                        )
+                        .with_related(
+                            prev_span,
+                            format!("first parameter `{}` declared here", p.name),
+                        ),
+                    );
+                } else {
+                    seen_params.insert(p.name.clone(), p.span);
+                }
+            }
             param_tys.push(ty.clone());
             self.define_var(p.name.clone(), ty, false);
         }
@@ -3367,5 +3588,70 @@ mod tests {
             }
         "#);
         assert!(!d_short_circuit.is_empty(), "short-circuit RHS must not prove function returns");
+    }
+
+    #[test]
+    fn duplicate_declarations_and_namespace_policy_issue_8() {
+        // 1. Duplicate top-level functions (same signature) with related span
+        let d_fn = check_src("fn fee() -> Int { return 10 }\nfn fee() -> Int { return 20 }\nfn main() { println(fee()) }\n");
+        assert_eq!(d_fn.len(), 1, "{d_fn:?}");
+        assert!(d_fn[0].message.contains("duplicate function declaration `fee`"), "{d_fn:?}");
+        assert_eq!(d_fn[0].related.len(), 1, "expected secondary span for first def: {d_fn:?}");
+
+        // 2. Duplicate top-level functions (different signature)
+        let d_fn_diff = check_src("fn f(x: Int) -> Int { return x }\nfn f(x: Str) -> Str { return x }\n");
+        assert!(d_fn_diff.iter().any(|d| d.message.contains("duplicate function declaration `f`")), "{d_fn_diff:?}");
+
+        // 3. Duplicate struct, duplicate enum, cross-kind struct/enum collision
+        let d_struct = check_src("struct S { a: Int }\nstruct S { b: Str }\n");
+        assert!(d_struct.iter().any(|d| d.message.contains("duplicate type declaration `S`")), "{d_struct:?}");
+        let d_enum = check_src("enum E { A }\nenum E { B }\n");
+        assert!(d_enum.iter().any(|d| d.message.contains("duplicate type declaration `E`")), "{d_enum:?}");
+        let d_cross = check_src("struct Thing { x: Int }\nenum Thing { A }\n");
+        assert!(d_cross.iter().any(|d| d.message.contains("duplicate type declaration `Thing`")), "{d_cross:?}");
+
+        // 4. Duplicate struct field, enum variant, impl method, fn param, closure param
+        let d_field = check_src("struct S { x: Int, x: Str }\n");
+        assert!(d_field.iter().any(|d| d.message.contains("duplicate field `x`")), "{d_field:?}");
+        let d_var = check_src("enum E { A, A(Int) }\n");
+        assert!(d_var.iter().any(|d| d.message.contains("duplicate variant `A`")), "{d_var:?}");
+        let d_meth = check_src("struct S { x: Int }\nimpl S { fn m(self: S) {} fn m(self: S) {} }\n");
+        assert!(d_meth.iter().any(|d| d.message.contains("duplicate method `m`")), "{d_meth:?}");
+        let d_param = check_src("fn f(a: Int, a: Int) -> Int { return a }\n");
+        assert!(d_param.iter().any(|d| d.message.contains("duplicate parameter `a`")), "{d_param:?}");
+        let d_cparam = check_src("fn main() { let c = (x: Int, x: Int) => x }\n");
+        assert!(d_cparam.iter().any(|d| d.message.contains("duplicate parameter `x`")), "{d_cparam:?}");
+
+        // 5. Reserved built-in type names and built-in function names
+        let d_res_type = check_src("struct Int { v: Int }\n");
+        assert!(d_res_type.iter().any(|d| d.message.contains("reserved built-in type name")), "{d_res_type:?}");
+        let d_builtin_fn = check_src("fn println(x: Int) {}\n");
+        assert!(d_builtin_fn.iter().any(|d| d.message.contains("conflicts with built-in function")), "{d_builtin_fn:?}");
+
+        // 6. Top-level variable collisions (with fn and duplicate top-level let)
+        let d_var_fn = check_src("fn foo() -> Int { return 1 }\nlet foo = 2\n");
+        assert!(d_var_fn.iter().any(|d| d.message.contains("conflicts with function `foo`")), "{d_var_fn:?}");
+        let d_dup_top = check_src("let x = 1\nlet x = 2\n");
+        assert!(d_dup_top.iter().any(|d| d.message.contains("duplicate top-level variable `x`")), "{d_dup_top:?}");
+
+        // 7. Positive controls: impl method named like builtin, local lexical shadowing, local var named like builtin
+        let ok = check_src(r#"
+            struct Bag { n: Int }
+            impl Bag {
+                fn len(self: Bag) -> Int { return self.n }
+            }
+            fn main() {
+                let x = 1
+                if true {
+                    let x = "shadowed"
+                    let len = 42
+                    println(x)
+                    println(len)
+                }
+                let b = Bag { n: x }
+                println(b.len())
+            }
+        "#);
+        assert!(ok.is_empty(), "valid shadowing & method named len must pass: {ok:?}");
     }
 }
