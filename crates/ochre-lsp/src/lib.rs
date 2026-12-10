@@ -1,24 +1,41 @@
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidOpenTextDocument, Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+    Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{Completion, Formatting, HoverRequest};
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, DiagnosticSeverity,
-    Hover, HoverContents, HoverProviderCapability, MarkupContent, MarkupKind, OneOf, Position,
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse,
+    DiagnosticRelatedInformation, DiagnosticSeverity, Hover, HoverContents,
+    HoverProviderCapability, Location, MarkupContent, MarkupKind, OneOf, Position,
     PublishDiagnosticsParams, Range, ServerCapabilities, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Uri,
+    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
 };
 use ochre_diagnostics::{Diagnostic, Severity, SourceMap, Span};
 use ochre_syntax::ast::{Item, Program};
 use ochre_syntax::{format_source, parse_with_file};
 use ochre_types::{analyze, SymbolTable};
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
 
 struct DocState {
     text: String,
+    version: Option<i32>,
+    path: Option<PathBuf>,
     symbols: SymbolTable,
+    deps: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct WorkspaceState {
+    docs: HashMap<Uri, DocState>,
+    path_to_uri: HashMap<PathBuf, Uri>,
+    /// `dep_path -> set of open importer URIs that directly or transitively import dep_path`.
+    reverse_deps: HashMap<PathBuf, HashSet<Uri>>,
+    /// `owner_uri -> (target_uri -> diagnostics emitted while checking owner_uri)`.
+    diag_owners: HashMap<Uri, HashMap<Uri, Vec<lsp_types::Diagnostic>>>,
+    /// Last set of URIs to which we published non-empty diagnostics (or tracked targets).
+    published_uris: HashSet<Uri>,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -30,7 +47,14 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (connection, io_threads) = Connection::stdio();
 
     let caps = serde_json::to_value(ServerCapabilities {
-        text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
+        text_document_sync: Some(TextDocumentSyncCapability::Options(
+            TextDocumentSyncOptions {
+                open_close: Some(true),
+                change: Some(TextDocumentSyncKind::FULL),
+                save: Some(TextDocumentSyncSaveOptions::Supported(true)),
+                ..Default::default()
+            },
+        )),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions::default()),
         document_formatting_provider: Some(OneOf::Left(true)),
@@ -38,8 +62,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     })?;
 
     let _init_params = connection.initialize(caps)?;
-    let mut docs: HashMap<Uri, DocState> = HashMap::new();
-    let mut published_imports: HashMap<Uri, HashSet<Uri>> = HashMap::new();
+    let mut ws = WorkspaceState::default();
 
     for msg in &connection.receiver {
         match msg {
@@ -51,7 +74,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok((id, params)) => {
                         let uri = &params.text_document_position_params.text_document.uri;
                         let pos = params.text_document_position_params.position;
-                        let hover = docs.get(uri).and_then(|d| {
+                        let hover = ws.docs.get(uri).and_then(|d| {
                             let off = position_to_offset(&d.text, pos);
                             let word = ident_at_offset(&d.text, off)?;
                             let md = hover_markdown(&word, &d.symbols)?;
@@ -74,7 +97,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let req = match cast_req::<Completion>(req) {
                     Ok((id, params)) => {
                         let uri = &params.text_document_position.text_document.uri;
-                        let items = build_completions(docs.get(uri).map(|d| &d.symbols));
+                        let items = build_completions(ws.docs.get(uri).map(|d| &d.symbols));
                         let resp = Response::new_ok(id, Some(CompletionResponse::Array(items)));
                         connection.sender.send(Message::Response(resp))?;
                         continue;
@@ -86,7 +109,7 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let _req = match cast_req::<Formatting>(req) {
                     Ok((id, params)) => {
                         let uri = &params.text_document.uri;
-                        let edits = docs.get(uri).and_then(|d| {
+                        let edits = ws.docs.get(uri).and_then(|d| {
                             let formatted = format_source(&d.text).ok()?;
                             let end = offset_to_position(&d.text, d.text.len());
                             Some(vec![TextEdit {
@@ -110,27 +133,131 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Ok(params) => {
                         let uri = params.text_document.uri;
                         let text = params.text_document.text;
-                        let state =
-                            check_and_publish(&connection, &uri, text, &mut published_imports)?;
-                        docs.insert(uri, state);
+                        let version = Some(params.text_document.version);
+                        let path = uri_to_file_path(&uri);
+                        if let Some(ref p) = path {
+                            ws.path_to_uri.insert(p.clone(), uri.clone());
+                        }
+                        ws.docs.insert(
+                            uri.clone(),
+                            DocState {
+                                text,
+                                version,
+                                path: path.clone(),
+                                symbols: SymbolTable::default(),
+                                deps: HashSet::new(),
+                            },
+                        );
+                        recheck_affected(&connection, &mut ws, &uri, path.as_deref())?;
                         continue;
                     }
                     Err(ExtractError::MethodMismatch(n)) => n,
                     Err(_) => continue,
                 };
 
-                let _notif = match cast_notif::<DidChangeTextDocument>(notif) {
+                let notif = match cast_notif::<DidChangeTextDocument>(notif) {
                     Ok(params) => {
                         let uri = params.text_document.uri;
-                        if let Some(change) = params.content_changes.into_iter().last() {
-                            let state = check_and_publish(
-                                &connection,
-                                &uri,
-                                change.text,
-                                &mut published_imports,
-                            )?;
-                            docs.insert(uri, state);
+                        let new_ver = params.text_document.version;
+                        // Ignore stale / out-of-order document versions.
+                        if let Some(existing) = ws.docs.get(&uri) {
+                            if let Some(prev_ver) = existing.version {
+                                if new_ver <= prev_ver {
+                                    continue;
+                                }
+                            }
                         }
+                        if let Some(change) = params.content_changes.into_iter().last() {
+                            let path = ws
+                                .docs
+                                .get(&uri)
+                                .and_then(|d| d.path.clone())
+                                .or_else(|| uri_to_file_path(&uri));
+                            if let Some(ref p) = path {
+                                ws.path_to_uri.insert(p.clone(), uri.clone());
+                            }
+                            if let Some(doc) = ws.docs.get_mut(&uri) {
+                                doc.text = change.text;
+                                doc.version = Some(new_ver);
+                            } else {
+                                ws.docs.insert(
+                                    uri.clone(),
+                                    DocState {
+                                        text: change.text,
+                                        version: Some(new_ver),
+                                        path: path.clone(),
+                                        symbols: SymbolTable::default(),
+                                        deps: HashSet::new(),
+                                    },
+                                );
+                            }
+                            recheck_affected(&connection, &mut ws, &uri, path.as_deref())?;
+                        }
+                        continue;
+                    }
+                    Err(ExtractError::MethodMismatch(n)) => n,
+                    Err(_) => continue,
+                };
+
+                let notif = match cast_notif::<DidSaveTextDocument>(notif) {
+                    Ok(params) => {
+                        let uri = params.text_document.uri;
+                        if let Some(saved_text) = params.text {
+                            if let Some(doc) = ws.docs.get_mut(&uri) {
+                                doc.text = saved_text;
+                            }
+                        }
+                        let path = ws
+                            .docs
+                            .get(&uri)
+                            .and_then(|d| d.path.clone())
+                            .or_else(|| uri_to_file_path(&uri));
+                        if ws.docs.contains_key(&uri) {
+                            recheck_affected(&connection, &mut ws, &uri, path.as_deref())?;
+                        }
+                        continue;
+                    }
+                    Err(ExtractError::MethodMismatch(n)) => n,
+                    Err(_) => continue,
+                };
+
+                let _notif = match cast_notif::<DidCloseTextDocument>(notif) {
+                    Ok(params) => {
+                        let uri = params.text_document.uri;
+                        let closed_path = ws
+                            .docs
+                            .remove(&uri)
+                            .and_then(|d| {
+                                for dep in d.deps {
+                                    if let Some(set) = ws.reverse_deps.get_mut(&dep) {
+                                        set.remove(&uri);
+                                    }
+                                }
+                                d.path
+                            })
+                            .or_else(|| uri_to_file_path(&uri));
+                        if let Some(ref p) = closed_path {
+                            if ws.path_to_uri.get(p) == Some(&uri) {
+                                ws.path_to_uri.remove(p);
+                            }
+                        }
+                        let mut dirty_targets: HashSet<Uri> = HashSet::new();
+                        dirty_targets.insert(uri.clone());
+                        if let Some(prev_owned) = ws.diag_owners.remove(&uri) {
+                            dirty_targets.extend(prev_owned.into_keys());
+                        }
+                        // Re-check any open importers that depended on the closed document so they
+                        // immediately reflect disk state (including file deletion).
+                        if let Some(ref p) = closed_path {
+                            let affected = collect_transitive_importers(&ws, p);
+                            for imp_uri in affected {
+                                if ws.docs.contains_key(&imp_uri) {
+                                    let changed = check_single_doc(&mut ws, &imp_uri);
+                                    dirty_targets.extend(changed);
+                                }
+                            }
+                        }
+                        publish_dirty_targets(&connection, &mut ws, &dirty_targets)?;
                         continue;
                     }
                     Err(ExtractError::MethodMismatch(n)) => n,
@@ -146,54 +273,195 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b':');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    // Lexical normalization for unsaved / not-yet-on-disk files
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn uri_to_file_path(uri: &Uri) -> Option<PathBuf> {
     let raw = uri.as_str();
-    let stripped = raw.strip_prefix("file://")?;
-    Some(PathBuf::from(stripped))
+    let rest = raw
+        .strip_prefix("file://localhost")
+        .or_else(|| raw.strip_prefix("file://"))?;
+    let decoded = percent_decode(rest);
+    #[cfg(windows)]
+    let decoded = {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    };
+    Some(normalize_path(Path::new(&decoded)))
 }
 
 fn file_path_to_uri(path: &Path) -> Option<Uri> {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = format!("file://{}", canonical.to_string_lossy());
+    let norm = normalize_path(path);
+    let path_str = norm.to_string_lossy().replace('\\', "/");
+    let encoded = percent_encode_path(&path_str);
+    let s = if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    };
     s.parse::<Uri>().ok()
 }
 
+fn collect_transitive_importers(ws: &WorkspaceState, dep_path: &Path) -> Vec<Uri> {
+    let mut result = Vec::new();
+    let mut seen_uris: HashSet<Uri> = HashSet::new();
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let norm = normalize_path(dep_path);
+    seen_paths.insert(norm.clone());
+    queue.push_back(norm);
+
+    while let Some(p) = queue.pop_front() {
+        if let Some(importers) = ws.reverse_deps.get(&p) {
+            for imp_uri in importers {
+                if seen_uris.insert(imp_uri.clone()) {
+                    result.push(imp_uri.clone());
+                    if let Some(imp_path) = ws.docs.get(imp_uri).and_then(|d| d.path.clone()) {
+                        if seen_paths.insert(imp_path.clone()) {
+                            queue.push_back(imp_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn recheck_affected(
+    connection: &Connection,
+    ws: &mut WorkspaceState,
+    changed_uri: &Uri,
+    changed_path: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut dirty_targets = check_single_doc(ws, changed_uri);
+    if let Some(p) = changed_path {
+        let importers = collect_transitive_importers(ws, p);
+        for imp_uri in importers {
+            if &imp_uri != changed_uri && ws.docs.contains_key(&imp_uri) {
+                let more = check_single_doc(ws, &imp_uri);
+                dirty_targets.extend(more);
+            }
+        }
+    }
+    publish_dirty_targets(connection, ws, &dirty_targets)
+}
+
 fn load_imported_module(
+    ws: &WorkspaceState,
     file: &Path,
     import_span: Span,
     visited: &mut HashSet<PathBuf>,
+    recorded_deps: &mut HashSet<PathBuf>,
     sources: &mut SourceMap,
     file_uris: &mut HashMap<u32, Uri>,
     out_items: &mut Vec<Item>,
     parse_diags: &mut Vec<Diagnostic>,
 ) {
-    let canonical = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    if !visited.insert(canonical.clone()) {
+    let norm = normalize_path(file);
+    recorded_deps.insert(norm.clone());
+    if !visited.insert(norm.clone()) {
         return;
     }
-    let Ok(src) = std::fs::read_to_string(file) else {
-        parse_diags.push(Diagnostic::error(
-            format!("could not read imported file `{}`", file.display()),
-            import_span,
-        ));
-        return;
+
+    // Open editor buffers take precedence over stale disk contents (including unsaved new files).
+    let (src, target_uri) = if let Some(open_uri) = ws.path_to_uri.get(&norm) {
+        if let Some(doc) = ws.docs.get(open_uri) {
+            (doc.text.clone(), Some(open_uri.clone()))
+        } else {
+            return;
+        }
+    } else {
+        match std::fs::read_to_string(&norm) {
+            Ok(disk_src) => (disk_src, file_path_to_uri(&norm)),
+            Err(_) => {
+                parse_diags.push(Diagnostic::error(
+                    format!("could not read imported file `{}`", file.display()),
+                    import_span,
+                ));
+                return;
+            }
+        }
     };
-    let file_id = sources.add_file(canonical.display().to_string(), src.clone());
-    if let Some(u) = file_path_to_uri(&canonical) {
+
+    let file_id = sources.add_file(norm.display().to_string(), src.clone());
+    if let Some(u) = target_uri {
         file_uris.insert(file_id, u);
     }
     let (prog, mut diags) = parse_with_file(&src, file_id);
     parse_diags.append(&mut diags);
 
-    let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = norm.parent().unwrap_or_else(|| Path::new("."));
     let mut local_items = Vec::new();
     for item in prog.items {
         match item {
             Item::Import { path, span } => {
                 load_imported_module(
+                    ws,
                     &base_dir.join(&path),
                     span,
                     visited,
+                    recorded_deps,
                     sources,
                     file_uris,
                     out_items,
@@ -206,12 +474,16 @@ fn load_imported_module(
     out_items.extend(local_items);
 }
 
-fn check_and_publish(
-    connection: &Connection,
-    uri: &Uri,
-    text: String,
-    published_imports: &mut HashMap<Uri, HashSet<Uri>>,
-) -> Result<DocState, Box<dyn std::error::Error + Send + Sync>> {
+fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
+    let Some(text) = ws.docs.get(uri).map(|d| d.text.clone()) else {
+        return HashSet::new();
+    };
+    let root_path = ws
+        .docs
+        .get(uri)
+        .and_then(|d| d.path.clone())
+        .or_else(|| uri_to_file_path(uri));
+
     let mut sources = SourceMap::new();
     let mut file_uris: HashMap<u32, Uri> = HashMap::new();
     let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
@@ -220,9 +492,9 @@ fn check_and_publish(
 
     let mut merged_items = Vec::new();
     let mut visited = HashSet::new();
-    let root_path = uri_to_file_path(uri);
+    let mut recorded_deps = HashSet::new();
     if let Some(ref p) = root_path {
-        visited.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+        visited.insert(p.clone());
     }
 
     let mut local_items = Vec::new();
@@ -232,9 +504,11 @@ fn check_and_publish(
                 if let Some(ref rp) = root_path {
                     let base = rp.parent().unwrap_or_else(|| Path::new("."));
                     load_imported_module(
+                        ws,
                         &base.join(&path),
                         span,
                         &mut visited,
+                        &mut recorded_deps,
                         &mut sources,
                         &mut file_uris,
                         &mut merged_items,
@@ -257,7 +531,28 @@ fn check_and_publish(
     };
     diags.extend(type_diags);
 
-    // Group diagnostics by originating file URI
+    // Update reverse dependency graph for `uri`
+    let old_deps = ws
+        .docs
+        .get_mut(uri)
+        .map(|d| {
+            d.symbols = symbols;
+            std::mem::replace(&mut d.deps, recorded_deps.clone())
+        })
+        .unwrap_or_default();
+    for removed in old_deps.difference(&recorded_deps) {
+        if let Some(set) = ws.reverse_deps.get_mut(removed) {
+            set.remove(uri);
+        }
+    }
+    for added in &recorded_deps {
+        ws.reverse_deps
+            .entry(added.clone())
+            .or_default()
+            .insert(uri.clone());
+    }
+
+    // Group diagnostics emitted while checking `uri` by originating file URI
     let mut by_uri: HashMap<Uri, Vec<lsp_types::Diagnostic>> = HashMap::new();
     by_uri.insert(uri.clone(), Vec::new());
 
@@ -276,6 +571,31 @@ fn check_and_publish(
             .unwrap_or(text.as_str());
         let start = offset_to_position(src_text, d.span.start);
         let end = offset_to_position(src_text, d.span.end.max(d.span.start));
+
+        let related_information = if d.related.is_empty() {
+            None
+        } else {
+            let mut infos = Vec::new();
+            for (rel_span, rel_msg) in d.related {
+                if let Some(rel_uri) = file_uris.get(&rel_span.file_id) {
+                    let rel_src = sources
+                        .get(rel_span.file_id)
+                        .map(|f| f.source.as_str())
+                        .unwrap_or("");
+                    let rs = offset_to_position(rel_src, rel_span.start);
+                    let re = offset_to_position(rel_src, rel_span.end.max(rel_span.start));
+                    infos.push(DiagnosticRelatedInformation {
+                        location: Location {
+                            uri: rel_uri.clone(),
+                            range: Range::new(rs, re),
+                        },
+                        message: rel_msg,
+                    });
+                }
+            }
+            if infos.is_empty() { None } else { Some(infos) }
+        };
+
         by_uri
             .entry(target_uri)
             .or_default()
@@ -284,41 +604,70 @@ fn check_and_publish(
                 severity: Some(severity),
                 source: Some("ochre".to_string()),
                 message: d.message,
+                related_information,
                 ..Default::default()
             });
     }
 
-    // Track current imported URIs with diagnostics and clear stale ones
-    let mut new_imported_uris: HashSet<Uri> = HashSet::new();
-    for target_uri in by_uri.keys() {
-        if target_uri != uri {
-            new_imported_uris.insert(target_uri.clone());
-        }
+    let mut dirty_targets: HashSet<Uri> = by_uri.keys().cloned().collect();
+    if let Some(prev_owned) = ws.diag_owners.insert(uri.clone(), by_uri) {
+        dirty_targets.extend(prev_owned.into_keys());
     }
-    if let Some(prev_set) = published_imports.get(uri) {
-        for stale_uri in prev_set.difference(&new_imported_uris) {
-            let clear_params = PublishDiagnosticsParams {
-                uri: stale_uri.clone(),
-                diagnostics: Vec::new(),
-                version: None,
-            };
-            let notif = Notification::new(PublishDiagnostics::METHOD.to_string(), clear_params);
-            connection.sender.send(Message::Notification(notif))?;
-        }
-    }
-    published_imports.insert(uri.clone(), new_imported_uris);
+    dirty_targets
+}
 
-    for (target_uri, lsp_diags) in by_uri {
+fn publish_dirty_targets(
+    connection: &Connection,
+    ws: &mut WorkspaceState,
+    dirty_targets: &HashSet<Uri>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Deterministic publish order by URI string
+    let ordered: BTreeMap<String, Uri> = dirty_targets
+        .iter()
+        .map(|u| (u.as_str().to_string(), u.clone()))
+        .collect();
+
+    for (_, target_uri) in ordered {
+        let mut merged: Vec<lsp_types::Diagnostic> = Vec::new();
+        let mut seen: HashSet<(u32, u32, u32, u32, String)> = HashSet::new();
+
+        for owned in ws.diag_owners.values() {
+            if let Some(diags) = owned.get(&target_uri) {
+                for d in diags {
+                    let key = (
+                        d.range.start.line,
+                        d.range.start.character,
+                        d.range.end.line,
+                        d.range.end.character,
+                        d.message.clone(),
+                    );
+                    if seen.insert(key) {
+                        merged.push(d.clone());
+                    }
+                }
+            }
+        }
+
+        let had_published = ws.published_uris.contains(&target_uri);
+        if merged.is_empty() {
+            ws.published_uris.remove(&target_uri);
+            if !had_published && !ws.docs.contains_key(&target_uri) {
+                continue;
+            }
+        } else {
+            ws.published_uris.insert(target_uri.clone());
+        }
+
+        let version = ws.docs.get(&target_uri).and_then(|d| d.version);
         let params = PublishDiagnosticsParams {
             uri: target_uri,
-            diagnostics: lsp_diags,
-            version: None,
+            diagnostics: merged,
+            version,
         };
         let notif = Notification::new(PublishDiagnostics::METHOD.to_string(), params);
         connection.sender.send(Message::Notification(notif))?;
     }
-
-    Ok(DocState { text, symbols })
+    Ok(())
 }
 
 fn cast_req<R: lsp_types::request::Request>(
