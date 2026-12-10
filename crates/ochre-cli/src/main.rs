@@ -3,7 +3,7 @@ use ochre_diagnostics::{eprint_diagnostics, eprint_diagnostics_with_sources, Sou
 use ochre_syntax::ast::{Item, Program};
 use ochre_syntax::{format_source, parse, parse_with_file};
 use ochre_types::check;
-use ochre_vm::{compile, compile_for_repl, compile_for_test, Value, Vm};
+use ochre_vm::{compile, compile_for_repl, compile_for_test, Value, Vm, VmOutcome};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use std::collections::HashSet;
@@ -492,15 +492,13 @@ fn run_file(file: &Path, script_args: Vec<String>) -> ExitCode {
     let mut vm = Vm::with_args(script_args);
     let mut stdout = io::stdout();
     let res = vm.run(compiled, &mut stdout);
-    if let Some(code) = vm.take_exit_code() {
-        return ExitCode::from(code);
-    }
     match res {
-        Ok(Value::Result(Err(err_val))) => {
+        Ok(VmOutcome::Exit(code)) => ExitCode::from(code),
+        Ok(VmOutcome::Value(Value::Result(Err(err_val)))) => {
             eprintln!("Error: {err_val}");
             ExitCode::FAILURE
         }
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(VmOutcome::Value(_)) => ExitCode::SUCCESS,
         Err(err) => {
             eprint_diagnostics_with_sources(&sources, &[err]);
             ExitCode::FAILURE
@@ -539,9 +537,9 @@ fn run_repl() -> ExitCode {
                 }
                 let compiled = compile_for_repl(&program);
                 match vm.run(compiled, &mut stdout) {
-                    Ok(_) if vm.take_exit_code().is_some() => break,
-                    Ok(Value::Void) => {}
-                    Ok(val) => println!("=> {val}"),
+                    Ok(VmOutcome::Exit(code)) => return ExitCode::from(code),
+                    Ok(VmOutcome::Value(Value::Void)) => {}
+                    Ok(VmOutcome::Value(val)) => println!("=> {val}"),
                     Err(err) => eprint_diagnostics("<repl>", trimmed, &[err]),
                 }
             }

@@ -6,7 +6,7 @@ pub mod vm;
 
 pub use compiler::{compile, compile_for_repl, compile_for_test};
 pub use value::Value;
-pub use vm::Vm;
+pub use vm::{Vm, VmOutcome};
 
 #[cfg(test)]
 mod tests {
@@ -645,10 +645,10 @@ mod tests {
         let mut vm = Vm::new();
         vm.enable_stderr_capture();
         let mut out_buf = Vec::new();
-        vm.run(compile(&prog), &mut out_buf).expect("clean exit");
+        let outcome = vm.run(compile(&prog), &mut out_buf).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(42));
         assert_eq!(String::from_utf8(out_buf).unwrap(), "to_stdout\n");
         assert_eq!(vm.take_captured_stderr(), "to_stderr\n\n");
-        assert_eq!(vm.take_exit_code(), Some(42));
 
         // Out-of-range exit code rejected
         let (p_oor, _) = parse("fn main() { exit(300) }");
@@ -694,5 +694,115 @@ mod tests {
             "expected span at send(ch, 33) ({send_offset}), not join ({join_offset}), got {:?}",
             err.span
         );
+    }
+
+    #[test]
+    fn exit_in_hof_callbacks_stops_immediately_first_status_wins() {
+        // map: exact issue #1 reproduction
+        let map_src = r#"
+fn main() {
+    let values = map([1, 2, 3], (n: Int) => {
+        println("map={n}")
+        exit(n + 10)
+        return n
+    })
+    println(values)
+}
+"#;
+        let (prog, diags) = parse(map_src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let outcome = vm.run(compile(&prog), &mut out).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(11));
+        assert_eq!(String::from_utf8(out).unwrap(), "map=1\n");
+
+        // reduce: stops immediately on first exit, no subsequent callback or type error
+        let reduce_src = r#"
+fn main() {
+    let total = reduce([1, 2, 3], 0, (acc: Int, n: Int) => {
+        println("reduce={n}")
+        if n == 2 { exit(22) }
+        return acc + n
+    })
+    println(total)
+}
+"#;
+        let (prog, diags) = parse(reduce_src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let outcome = vm.run(compile(&prog), &mut out).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(22));
+        assert_eq!(String::from_utf8(out).unwrap(), "reduce=1\nreduce=2\n");
+
+        // filter: stops cleanly with Exit(33) — NOT a bogus Bool type error
+        let filter_src = r#"
+fn main() {
+    let kept = filter([1, 2, 3], (n: Int) => {
+        println("filter={n}")
+        exit(33)
+        return true
+    })
+    println(kept)
+}
+"#;
+        let (prog, diags) = parse(filter_src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let outcome = vm.run(compile(&prog), &mut out).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(33));
+        assert_eq!(String::from_utf8(out).unwrap(), "filter=1\n");
+
+        // Nested HOF + closure + recursion + pending outer operands
+        let nested_src = r#"
+fn boom(n: Int) -> Int {
+    if n > 0 { return 1 + boom(n - 1) }
+    println("deep")
+    exit(44)
+    return 0
+}
+fn main() {
+    let offset = 100
+    let x = offset + len(map([1, 2], (a: Int) => {
+        return reduce([10, 20], a, (acc: Int, b: Int) => {
+            println("inner={a}:{b}")
+            return acc + boom(2)
+        })
+    }))
+    println(x)
+}
+"#;
+        let (prog, diags) = parse(nested_src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let outcome = vm.run(compile(&prog), &mut out).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(44));
+        assert_eq!(String::from_utf8(out).unwrap(), "inner=1:10\ndeep\n");
+
+        // Direct native callback: map([17, 18], exit) stops on first element with Exit(17)
+        let direct_native_src = r#"
+fn main() {
+    map([17, 18], exit)
+    println("after")
+}
+"#;
+        let (prog, diags) = parse(direct_native_src);
+        assert!(diags.is_empty());
+        let mut vm = Vm::new();
+        let mut out = Vec::new();
+        let outcome = vm.run(compile(&prog), &mut out).expect("clean exit");
+        assert_eq!(outcome, VmOutcome::Exit(17));
+        assert_eq!(String::from_utf8(out).unwrap(), "");
+
+        // Embedded VM remains reusable and operand stack stays clean after Exit
+        let (prog2, diags2) = parse("println(1 + 2)");
+        assert!(diags2.is_empty());
+        let mut out2 = Vec::new();
+        let outcome2 = vm.run(compile(&prog2), &mut out2).expect("reusable vm");
+        assert!(matches!(outcome2, VmOutcome::Value(_)));
+        assert_eq!(String::from_utf8(out2).unwrap(), "3\n");
     }
 }

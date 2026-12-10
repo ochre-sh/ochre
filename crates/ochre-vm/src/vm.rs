@@ -7,6 +7,32 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
+/// Authoritative outcome of a VM execution.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VmOutcome {
+    /// Normal completion yielding a value.
+    Value(Value),
+    /// Explicit process termination requested via `exit(code)`.
+    Exit(u8),
+}
+
+enum ExecStop {
+    Exit(u8),
+    Error(Diagnostic),
+}
+
+impl ExecStop {
+    fn error(msg: impl Into<String>, span: Span) -> Self {
+        Self::Error(Diagnostic::error(msg, span))
+    }
+}
+
+impl From<Diagnostic> for ExecStop {
+    fn from(d: Diagnostic) -> Self {
+        Self::Error(d)
+    }
+}
+
 struct CallFrame {
     /// `None` for top-level script, `Some(fn_id)` for a compiled function.
     fn_id: Option<usize>,
@@ -22,7 +48,6 @@ pub struct Vm {
     stack: Vec<Value>,
     script_args: Vec<String>,
     allow_exit: bool,
-    exit_code: Option<u8>,
     captured_stderr: Option<Vec<u8>>,
 }
 
@@ -42,13 +67,8 @@ impl Vm {
             stack: Vec::with_capacity(256),
             script_args,
             allow_exit: true,
-            exit_code: None,
             captured_stderr: None,
         }
-    }
-
-    pub fn take_exit_code(&mut self) -> Option<u8> {
-        self.exit_code.take()
     }
 
     pub fn enable_stderr_capture(&mut self) {
@@ -87,8 +107,15 @@ impl Vm {
             stack: Vec::with_capacity(64),
             script_args: self.script_args.clone(),
             allow_exit: false,
-            exit_code: None,
             captured_stderr: None,
+        }
+    }
+
+    fn finish_stop(res: Result<Value, ExecStop>) -> Result<VmOutcome, Diagnostic> {
+        match res {
+            Ok(v) => Ok(VmOutcome::Value(v)),
+            Err(ExecStop::Exit(code)) => Ok(VmOutcome::Exit(code)),
+            Err(ExecStop::Error(diag)) => Err(diag),
         }
     }
 
@@ -97,7 +124,7 @@ impl Vm {
         &mut self,
         program: CompiledProgram,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<VmOutcome, Diagnostic> {
         let base_fn_id = self.functions.len();
         for (name, local_id) in &program.fn_indices {
             self.globals
@@ -111,7 +138,8 @@ impl Vm {
             locals: vec![Value::Void; program.script_locals],
             stack_base: self.stack.len(),
         }];
-        self.exec_loop(&program.script, base_fn_id, frames, stdout)
+        let res = self.exec_loop(&program.script, base_fn_id, frames, stdout);
+        Self::finish_stop(res)
     }
 
     /// Call a registered global Ochre function by name (used by `ochre test`).
@@ -120,7 +148,7 @@ impl Vm {
         name: &str,
         args: Vec<Value>,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<VmOutcome, Diagnostic> {
         let fn_id = match self.globals.get(name) {
             Some(Value::Fn(id)) => *id,
             _ => {
@@ -139,7 +167,17 @@ impl Vm {
         fn_id: usize,
         args: Vec<Value>,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<VmOutcome, Diagnostic> {
+        let res = self.call_fn_id_inner(fn_id, args, stdout);
+        Self::finish_stop(res)
+    }
+
+    fn call_fn_id_inner(
+        &mut self,
+        fn_id: usize,
+        args: Vec<Value>,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, ExecStop> {
         let f = &self.functions[fn_id];
         if f.arity != args.len() {
             return Err(Diagnostic::error(
@@ -150,7 +188,8 @@ impl Vm {
                     args.len()
                 ),
                 Span::default(),
-            ));
+            )
+            .into());
         }
         let mut locals = vec![Value::Void; f.num_locals];
         for (i, a) in args.into_iter().enumerate() {
@@ -190,9 +229,27 @@ impl Vm {
         &mut self,
         script_chunk: &Chunk,
         base_fn_id: usize,
+        frames: Vec<CallFrame>,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, ExecStop> {
+        let entry_stack_base = frames
+            .first()
+            .map(|f| f.stack_base)
+            .unwrap_or(self.stack.len());
+        let res = self.exec_loop_inner(script_chunk, base_fn_id, frames, stdout);
+        if res.is_err() {
+            self.stack.truncate(entry_stack_base);
+        }
+        res
+    }
+
+    fn exec_loop_inner(
+        &mut self,
+        script_chunk: &Chunk,
+        base_fn_id: usize,
         mut frames: Vec<CallFrame>,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, ExecStop> {
         loop {
             let (op, span) = {
                 let frame = frames.last_mut().unwrap();
@@ -264,7 +321,7 @@ impl Vm {
                         (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
                         (Value::Str(x), Value::Str(y)) => Value::Str(Arc::new(format!("{x}{y}"))),
                         (x, y) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot add `{}` and `{}`", x.type_name(), y.type_name()),
                                 span,
                             ))
@@ -279,7 +336,7 @@ impl Vm {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x - y),
                         (x, y) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot subtract `{}` and `{}`",
                                     x.type_name(),
@@ -298,7 +355,7 @@ impl Vm {
                         (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_mul(y)),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x * y),
                         (x, y) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot multiply `{}` and `{}`",
                                     x.type_name(),
@@ -315,15 +372,15 @@ impl Vm {
                     let a = self.pop(span)?;
                     let res = match (a, b) {
                         (Value::Int(_), Value::Int(0)) => {
-                            return Err(Diagnostic::error("integer division by zero", span))
+                            return Err(ExecStop::error("integer division by zero", span))
                         }
                         (Value::Int(i64::MIN), Value::Int(-1)) => {
-                            return Err(Diagnostic::error("integer division overflow", span))
+                            return Err(ExecStop::error("integer division overflow", span))
                         }
                         (Value::Int(x), Value::Int(y)) => Value::Int(x / y),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x / y),
                         (x, y) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot divide `{}` and `{}`",
                                     x.type_name(),
@@ -340,15 +397,15 @@ impl Vm {
                     let a = self.pop(span)?;
                     let res = match (a, b) {
                         (Value::Int(_), Value::Int(0)) => {
-                            return Err(Diagnostic::error("modulo by zero", span))
+                            return Err(ExecStop::error("modulo by zero", span))
                         }
                         (Value::Int(i64::MIN), Value::Int(-1)) => {
-                            return Err(Diagnostic::error("integer remainder overflow", span))
+                            return Err(ExecStop::error("integer remainder overflow", span))
                         }
                         (Value::Int(x), Value::Int(y)) => Value::Int(x % y),
                         (Value::Float(x), Value::Float(y)) => Value::Float(x % y),
                         (x, y) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot apply `%` to `{}` and `{}`",
                                     x.type_name(),
@@ -366,7 +423,7 @@ impl Vm {
                         Value::Int(x) => Value::Int(x.wrapping_neg()),
                         Value::Float(x) => Value::Float(-x),
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot negate `{}`", other.type_name()),
                                 span,
                             ))
@@ -379,7 +436,7 @@ impl Vm {
                     match v {
                         Value::Bool(b) => self.stack.push(Value::Bool(!b)),
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot apply `!` to `{}`", other.type_name()),
                                 span,
                             ))
@@ -413,7 +470,7 @@ impl Vm {
                     let start = self.pop(span)?;
                     match (start, end) {
                         (Value::Int(a), Value::Int(b)) => self.stack.push(Value::Range(a, b)),
-                        _ => return Err(Diagnostic::error("range bounds must be Int", span)),
+                        _ => return Err(ExecStop::error("range bounds must be Int", span)),
                     }
                 }
                 Op::MakeList(n) => {
@@ -478,7 +535,7 @@ impl Vm {
                             self.stack.push(v);
                         }
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot access field `{field}` on `{}`",
                                     other.type_name()
@@ -497,7 +554,7 @@ impl Vm {
                             self.stack.push(Value::Struct(s));
                         }
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot set field `{field}` on `{}`", other.type_name()),
                                 span,
                             ))
@@ -523,7 +580,7 @@ impl Vm {
                             self.stack.push(Value::Option(opt));
                         }
                         (o, _) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot index into `{}`", o.type_name()),
                                 span,
                             ))
@@ -538,7 +595,7 @@ impl Vm {
                         (Value::List(mut l), Value::Int(i)) => {
                             let list = Arc::make_mut(&mut l);
                             if i < 0 || (i as usize) >= list.len() {
-                                return Err(Diagnostic::error(
+                                return Err(ExecStop::error(
                                     format!("list index {i} out of bounds (len {})", list.len()),
                                     span,
                                 ));
@@ -552,7 +609,7 @@ impl Vm {
                             self.stack.push(Value::Map(m));
                         }
                         (o, _) => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot index-assign into `{}`", o.type_name()),
                                 span,
                             ))
@@ -571,7 +628,7 @@ impl Vm {
                             }
                         }
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "`?` requires Option or Result, found `{}`",
                                     other.type_name()
@@ -590,7 +647,7 @@ impl Vm {
                         }
                         Value::Option(None) | Value::Result(Err(_)) => {}
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "`??` requires Option or Result, found `{}`",
                                     other.type_name()
@@ -656,7 +713,7 @@ impl Vm {
                             self.stack.push(Value::List(Arc::new(elems)));
                         }
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("cannot iterate over `{}`", other.type_name()),
                                 span,
                             ))
@@ -668,7 +725,7 @@ impl Vm {
                     match v {
                         Value::List(l) => self.stack.push(Value::Int(l.len() as i64)),
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("expected List, found `{}`", other.type_name()),
                                 span,
                             ))
@@ -684,7 +741,7 @@ impl Vm {
                         Value::Bool(false) => frames.last_mut().unwrap().ip = target,
                         Value::Bool(true) => {}
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!("condition must be Bool, found `{}`", other.type_name()),
                                 span,
                             ))
@@ -709,7 +766,7 @@ impl Vm {
                             let fn_id = match self.globals.get(&mangled) {
                                 Some(Value::Fn(id)) => *id,
                                 _ => {
-                                    return Err(Diagnostic::error(
+                                    return Err(ExecStop::error(
                                         format!("struct `{}` has no method `{method_name}`", s.name),
                                         span,
                                     ))
@@ -718,7 +775,7 @@ impl Vm {
                             args.insert(0, receiver);
                             let f = &self.functions[fn_id];
                             if f.arity != args.len() {
-                                return Err(Diagnostic::error(
+                                return Err(ExecStop::error(
                                     format!(
                                         "method `{mangled}` expects {} argument(s), got {}",
                                         f.arity.saturating_sub(1),
@@ -739,7 +796,7 @@ impl Vm {
                             });
                         }
                         other => {
-                            return Err(Diagnostic::error(
+                            return Err(ExecStop::error(
                                 format!(
                                     "cannot call method `{method_name}` on `{}`",
                                     other.type_name()
@@ -753,7 +810,7 @@ impl Vm {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let _ = (local_fn_id, argc);
-                        return Err(Diagnostic::error(
+                        return Err(ExecStop::error(
                             "`spawn` requires native threads (install the Ochre CLI to run parallel tasks)",
                             span,
                         ));
@@ -766,7 +823,14 @@ impl Vm {
                         let target_fn_id = base_fn_id + local_fn_id;
                         let handle = std::thread::spawn(move || {
                             let mut out = std::io::stdout();
-                            child_vm.call_fn_id(target_fn_id, args, &mut out)
+                            match child_vm.call_fn_id(target_fn_id, args, &mut out) {
+                                Ok(VmOutcome::Value(v)) => Ok(v),
+                                Ok(VmOutcome::Exit(_)) => Err(Diagnostic::error(
+                                    "`exit` cannot be called inside a spawned task or HTTP handler",
+                                    span,
+                                )),
+                                Err(diag) => Err(diag),
+                            }
                         });
                         self.stack.push(Value::Task(TaskHandle::new(handle)));
                     }
@@ -779,7 +843,7 @@ impl Vm {
                         Value::Fn(fn_id) => {
                             let f = &self.functions[fn_id];
                             if f.arity != argc {
-                                return Err(Diagnostic::error(
+                                return Err(ExecStop::error(
                                     format!(
                                         "function `{}` expects {} argument(s), got {argc}",
                                         f.name, f.arity
@@ -802,7 +866,7 @@ impl Vm {
                             let f = &self.functions[fn_id];
                             let total_args = captures.len() + argc;
                             if f.arity != total_args {
-                                return Err(Diagnostic::error(
+                                return Err(ExecStop::error(
                                     format!(
                                         "closure expects {} argument(s), got {argc}",
                                         f.arity.saturating_sub(captures.len())
@@ -824,128 +888,16 @@ impl Vm {
                                 stack_base: self.stack.len(),
                             });
                         }
-                        Value::NativeFn(ref name) if name == "join" => {
-                            let val = match args.first() {
-                                Some(Value::Task(handle)) => handle.join_diag(span)?,
-                                Some(other) => {
-                                    return Err(Diagnostic::error(
-                                        format!(
-                                            "`join` expects Task, found `{}`",
-                                            other.type_name()
-                                        ),
-                                        span,
-                                    ));
-                                }
-                                None => {
-                                    return Err(Diagnostic::error(
-                                        "`join` expects 1 argument",
-                                        span,
-                                    ));
-                                }
-                            };
-                            self.stack.push(val);
-                        }
-                        Value::NativeFn(ref name) if name == "exit" => {
-                            if args.len() != 1 {
-                                return Err(Diagnostic::error(
-                                    format!("`exit` expects 1 argument, got {}", args.len()),
-                                    span,
-                                ));
-                            }
-                            if !self.allow_exit {
-                                return Err(Diagnostic::error(
-                                    "`exit` cannot be called inside a spawned task or HTTP handler",
-                                    span,
-                                ));
-                            }
-                            let code = match &args[0] {
-                                Value::Int(c) if (0..=255).contains(c) => *c as u8,
-                                Value::Int(c) => {
-                                    return Err(Diagnostic::error(
-                                        format!("`exit` code must be in 0..=255, got {c}"),
-                                        span,
-                                    ));
-                                }
-                                other => {
-                                    return Err(Diagnostic::error(
-                                        format!(
-                                            "`exit` expects Int, found `{}`",
-                                            other.type_name()
-                                        ),
-                                        span,
-                                    ));
-                                }
-                            };
-                            self.exit_code = Some(code);
-                            self.stack.clear();
-                            return Ok(Value::Void);
-                        }
-                        Value::NativeFn(ref name) if name == "eprintln" => {
-                            if args.len() > 1 {
-                                return Err(Diagnostic::error(
-                                    format!(
-                                        "`eprintln` expects 0 or 1 argument(s), got {}",
-                                        args.len()
-                                    ),
-                                    span,
-                                ));
-                            }
-                            self.write_stderr_line(args.first())
-                                .map_err(|m| Diagnostic::error(m, span))?;
-                            self.stack.push(Value::Void);
-                        }
-                        Value::NativeFn(ref name) if name == "args" => {
-                            if !args.is_empty() {
-                                return Err(Diagnostic::error(
-                                    format!("`args` expects 0 arguments, got {}", args.len()),
-                                    span,
-                                ));
-                            }
-                            let list = self
-                                .script_args
-                                .iter()
-                                .map(|s| Value::Str(Arc::new(s.clone())))
-                                .collect();
-                            self.stack.push(Value::List(Arc::new(list)));
-                        }
-                        Value::NativeFn(ref name) if name == "http_serve" => {
-                            let res = self.run_http_serve(args, span)?;
-                            self.stack.push(res);
-                        }
-                        Value::NativeFn(ref name) if name == "map" => {
-                            let res = self.run_map(args, span, stdout)?;
-                            if self.exit_code.is_some() {
-                                self.stack.clear();
-                                return Ok(Value::Void);
-                            }
-                            self.stack.push(res);
-                        }
-                        Value::NativeFn(ref name) if name == "filter" => {
-                            let res = self.run_filter(args, span, stdout)?;
-                            if self.exit_code.is_some() {
-                                self.stack.clear();
-                                return Ok(Value::Void);
-                            }
-                            self.stack.push(res);
-                        }
-                        Value::NativeFn(ref name) if name == "reduce" => {
-                            let res = self.run_reduce(args, span, stdout)?;
-                            if self.exit_code.is_some() {
-                                self.stack.clear();
-                                return Ok(Value::Void);
-                            }
-                            self.stack.push(res);
-                        }
                         Value::NativeFn(name) => {
-                            let res = call_native(&name, args, stdout)
-                                .map_err(|m| Diagnostic::error(m, span))?;
+                            let res = self.call_native_builtin(&name, args, span, stdout)?;
                             self.stack.push(res);
                         }
                         other => {
                             return Err(Diagnostic::error(
                                 format!("cannot call value of type `{}`", other.type_name()),
                                 span,
-                            ))
+                            )
+                            .into())
                         }
                     }
                 }
@@ -956,6 +908,96 @@ impl Vm {
                     }
                 }
             }
+        }
+    }
+
+    fn call_native_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, ExecStop> {
+        match name {
+            "join" => match args.first() {
+                Some(Value::Task(handle)) => Ok(handle.join_diag(span)?),
+                Some(other) => Err(Diagnostic::error(
+                    format!("`join` expects Task, found `{}`", other.type_name()),
+                    span,
+                )
+                .into()),
+                None => Err(Diagnostic::error("`join` expects 1 argument", span).into()),
+            },
+            "exit" => {
+                if args.len() != 1 {
+                    return Err(Diagnostic::error(
+                        format!("`exit` expects 1 argument, got {}", args.len()),
+                        span,
+                    )
+                    .into());
+                }
+                if !self.allow_exit {
+                    return Err(Diagnostic::error(
+                        "`exit` cannot be called inside a spawned task or HTTP handler",
+                        span,
+                    )
+                    .into());
+                }
+                let code = match &args[0] {
+                    Value::Int(c) if (0..=255).contains(c) => *c as u8,
+                    Value::Int(c) => {
+                        return Err(Diagnostic::error(
+                            format!("`exit` code must be in 0..=255, got {c}"),
+                            span,
+                        )
+                        .into());
+                    }
+                    other => {
+                        return Err(Diagnostic::error(
+                            format!("`exit` expects Int, found `{}`", other.type_name()),
+                            span,
+                        )
+                        .into());
+                    }
+                };
+                Err(ExecStop::Exit(code))
+            }
+            "eprintln" => {
+                if args.len() > 1 {
+                    return Err(Diagnostic::error(
+                        format!(
+                            "`eprintln` expects 0 or 1 argument(s), got {}",
+                            args.len()
+                        ),
+                        span,
+                    )
+                    .into());
+                }
+                self.write_stderr_line(args.first())
+                    .map_err(|m| Diagnostic::error(m, span))?;
+                Ok(Value::Void)
+            }
+            "args" => {
+                if !args.is_empty() {
+                    return Err(Diagnostic::error(
+                        format!("`args` expects 0 arguments, got {}", args.len()),
+                        span,
+                    )
+                    .into());
+                }
+                let list = self
+                    .script_args
+                    .iter()
+                    .map(|s| Value::Str(Arc::new(s.clone())))
+                    .collect();
+                Ok(Value::List(Arc::new(list)))
+            }
+            "http_serve" => Ok(self.run_http_serve(args, span)?),
+            "map" => self.run_map(args, span, stdout),
+            "filter" => self.run_filter(args, span, stdout),
+            "reduce" => self.run_reduce(args, span, stdout),
+            _ => call_native(name, args, stdout)
+                .map_err(|m| ExecStop::Error(Diagnostic::error(m, span))),
         }
     }
 
@@ -1042,22 +1084,21 @@ impl Vm {
         args: Vec<Value>,
         span: Span,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, ExecStop> {
         match callee {
-            Value::Fn(fn_id) => self.call_fn_id(*fn_id, args, stdout),
+            Value::Fn(fn_id) => self.call_fn_id_inner(*fn_id, args, stdout),
             Value::Closure { fn_id, captures } => {
                 let mut full_args = Vec::with_capacity(captures.len() + args.len());
                 full_args.extend(captures.iter().cloned());
                 full_args.extend(args);
-                self.call_fn_id(*fn_id, full_args, stdout)
+                self.call_fn_id_inner(*fn_id, full_args, stdout)
             }
-            Value::NativeFn(name) => {
-                call_native(name, args, stdout).map_err(|m| Diagnostic::error(m, span))
-            }
+            Value::NativeFn(name) => self.call_native_builtin(name, args, span, stdout),
             other => Err(Diagnostic::error(
                 format!("expected callable, found `{}`", other.type_name()),
                 span,
-            )),
+            )
+            .into()),
         }
     }
 
@@ -1066,9 +1107,9 @@ impl Vm {
         args: Vec<Value>,
         span: Span,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, ExecStop> {
         if args.len() != 2 {
-            return Err(Diagnostic::error("`map` expects (List, Fn)", span));
+            return Err(Diagnostic::error("`map` expects (List, Fn)", span).into());
         }
         let list = match &args[0] {
             Value::List(l) => l.clone(),
@@ -1076,7 +1117,8 @@ impl Vm {
                 return Err(Diagnostic::error(
                     format!("`map` expects List, found `{}`", other.type_name()),
                     span,
-                ))
+                )
+                .into())
             }
         };
         let func = args[1].clone();
@@ -1092,9 +1134,9 @@ impl Vm {
         args: Vec<Value>,
         span: Span,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, ExecStop> {
         if args.len() != 2 {
-            return Err(Diagnostic::error("`filter` expects (List, Fn)", span));
+            return Err(Diagnostic::error("`filter` expects (List, Fn)", span).into());
         }
         let list = match &args[0] {
             Value::List(l) => l.clone(),
@@ -1102,7 +1144,8 @@ impl Vm {
                 return Err(Diagnostic::error(
                     format!("`filter` expects List, found `{}`", other.type_name()),
                     span,
-                ))
+                )
+                .into())
             }
         };
         let func = args[1].clone();
@@ -1114,9 +1157,13 @@ impl Vm {
                 Value::Bool(false) => {}
                 other => {
                     return Err(Diagnostic::error(
-                        format!("`filter` predicate must return Bool, found `{}`", other.type_name()),
+                        format!(
+                            "`filter` predicate must return Bool, found `{}`",
+                            other.type_name()
+                        ),
                         span,
-                    ))
+                    )
+                    .into())
                 }
             }
         }
@@ -1128,9 +1175,9 @@ impl Vm {
         args: Vec<Value>,
         span: Span,
         stdout: &mut dyn Write,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<Value, ExecStop> {
         if args.len() != 3 {
-            return Err(Diagnostic::error("`reduce` expects (List, init, Fn)", span));
+            return Err(Diagnostic::error("`reduce` expects (List, init, Fn)", span).into());
         }
         let list = match &args[0] {
             Value::List(l) => l.clone(),
@@ -1138,7 +1185,8 @@ impl Vm {
                 return Err(Diagnostic::error(
                     format!("`reduce` expects List, found `{}`", other.type_name()),
                     span,
-                ))
+                )
+                .into())
             }
         };
         let mut acc = args[1].clone();
@@ -1380,12 +1428,19 @@ fn handle_http_connection(mut stream: TcpStream, vm: &mut Vm, handler: Value) {
     req_map.insert("body".into(), Value::Str(Arc::new(body)));
 
     let mut out = std::io::stdout();
-    let res = vm.call_callable(
+    let res = match vm.call_callable(
         &handler,
         vec![Value::Map(Arc::new(req_map))],
         Span::default(),
         &mut out,
-    );
+    ) {
+        Ok(v) => Ok(v),
+        Err(ExecStop::Exit(_)) => Err(Diagnostic::error(
+            "`exit` cannot be called inside a spawned task or HTTP handler",
+            Span::default(),
+        )),
+        Err(ExecStop::Error(d)) => Err(d),
+    };
     let response = format_http_response_for_method(res, &method_for_resp);
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();

@@ -1,7 +1,7 @@
 use ochre_diagnostics::Diagnostic;
 use ochre_syntax::{format_source, parse};
 use ochre_types::check;
-use ochre_vm::{compile, Value, Vm};
+use ochre_vm::{compile, Value, Vm, VmOutcome};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -76,18 +76,18 @@ pub fn run_ochre(source: &str) -> String {
     let res = vm.run(compiled, &mut buf);
     let output = String::from_utf8_lossy(&buf).into_owned();
     let stderr = vm.take_captured_stderr();
-    if let Some(code) = vm.take_exit_code() {
-        let resp = RunResponse {
-            ok: code == 0,
-            output,
-            stderr,
-            error: None,
-            exit_code: Some(code),
-        };
-        return serde_json::to_string(&resp).unwrap_or_default();
-    }
     match res {
-        Ok(Value::Result(Err(err_val))) => {
+        Ok(VmOutcome::Exit(code)) => {
+            let resp = RunResponse {
+                ok: code == 0,
+                output,
+                stderr,
+                error: None,
+                exit_code: Some(code),
+            };
+            serde_json::to_string(&resp).unwrap_or_default()
+        }
+        Ok(VmOutcome::Value(Value::Result(Err(err_val)))) => {
             let resp = RunResponse {
                 ok: false,
                 output,
@@ -97,7 +97,7 @@ pub fn run_ochre(source: &str) -> String {
             };
             serde_json::to_string(&resp).unwrap_or_default()
         }
-        Ok(_) => {
+        Ok(VmOutcome::Value(_)) => {
             let resp = RunResponse {
                 ok: true,
                 output,
