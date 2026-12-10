@@ -805,4 +805,112 @@ fn main() {
         assert!(matches!(outcome2, VmOutcome::Value(_)));
         assert_eq!(String::from_utf8(out2).unwrap(), "3\n");
     }
+
+    #[test]
+    fn json_float_roundtrip_bit_exact_and_numeric_boundaries() {
+        use crate::stdlib::{json_to_ochre, ochre_to_json};
+
+        let rt_float = |f: f64| -> Value {
+            let s = ochre_to_json(&Value::Float(f)).to_string();
+            let parsed: serde_json::Value = serde_json::from_str(&s).expect("valid JSON");
+            json_to_ochre(parsed)
+        };
+
+        // 1. Chet's exact reproduction: 0.11813951010973563
+        let exact = "0.11813951010973563".parse::<f64>().unwrap();
+        match rt_float(exact) {
+            Value::Float(after) => assert_eq!(after.to_bits(), exact.to_bits()),
+            other => panic!("expected Float, got {other:?}"),
+        }
+
+        // 2. Deterministic 1,500-value [0, 1) corpus + special boundary values
+        let mut specials: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.0,
+            0.1,
+            0.2,
+            0.3,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),                  // smallest positive subnormal (5e-324)
+            f64::from_bits(1 | (1u64 << 63)),   // smallest negative subnormal (-5e-324)
+            f64::MAX,
+            f64::MIN,
+            1e-308,
+            1e308,
+            2.225073858507201e-308,             // largest subnormal
+            9007199254740991.0,                 // 2^53 - 1
+            9007199254740992.0,                 // 2^53
+        ];
+        // Near-halfway rounding cases & 1,500 deterministic [0, 1) samples
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..1500 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let frac = ((seed >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            specials.push(frac);
+            specials.push(-frac);
+        }
+        for f in specials {
+            match rt_float(f) {
+                Value::Float(after) => assert_eq!(
+                    after.to_bits(),
+                    f.to_bits(),
+                    "bit-exact JSON round-trip mismatch for {f:?} (serialized={})",
+                    ochre_to_json(&Value::Float(f))
+                ),
+                other => panic!("expected Float for {f:?}, got {other:?}"),
+            }
+        }
+
+        // 3. Integral-valued float (1.0) and signed zero (-0.0) stay Float (not Int)
+        assert_eq!(ochre_to_json(&Value::Float(1.0)).to_string(), "1.0");
+        assert_eq!(ochre_to_json(&Value::Float(-0.0)).to_string(), "-0.0");
+        match rt_float(-0.0) {
+            Value::Float(z) => assert!(z.is_sign_negative() && z == 0.0),
+            other => panic!("expected Float(-0.0), got {other:?}"),
+        }
+
+        // 4. Nested arrays & objects preserve exact Float bits
+        let nested_src = r#"
+fn main() {
+    let f = parse_float("0.11813951010973563") ?? 0.0
+    let payload = #{"nums": [f, -0.0, 1.0], "nested": #{"v": f}}
+    let raw = json_stringify(payload)
+    let back = as_map(json_parse(raw) ?? None) ?? #{}
+    let nums = as_list(back["nums"] ?? None) ?? []
+    let n0 = as_float(nums[0]) ?? 0.0
+    let inner = as_map(back["nested"] ?? None) ?? #{}
+    let nv = as_float(inner["v"] ?? None) ?? 0.0
+    println(f == n0)
+    println(f == nv)
+}
+"#;
+        assert_eq!(run_and_capture(nested_src), "true\ntrue\n");
+
+        // 5. Non-finite floats serialize to JSON null (explicitly documented lossy behavior)
+        assert_eq!(ochre_to_json(&Value::Float(f64::NAN)), serde_json::Value::Null);
+        assert_eq!(ochre_to_json(&Value::Float(f64::INFINITY)), serde_json::Value::Null);
+        assert_eq!(ochre_to_json(&Value::Float(f64::NEG_INFINITY)), serde_json::Value::Null);
+
+        // 6. Overflowing external JSON numbers return Err rather than silent Inf
+        assert!(serde_json::from_str::<serde_json::Value>("1e400").is_err());
+        assert!(serde_json::from_str::<serde_json::Value>("-1e400").is_err());
+
+        // 7. i64 boundaries retain Int; wider integers fall back to Float
+        assert_eq!(
+            json_to_ochre(serde_json::from_str("9223372036854775807").unwrap()),
+            Value::Int(i64::MAX)
+        );
+        assert_eq!(
+            json_to_ochre(serde_json::from_str("-9223372036854775808").unwrap()),
+            Value::Int(i64::MIN)
+        );
+        assert!(matches!(
+            json_to_ochre(serde_json::from_str("9223372036854775808").unwrap()),
+            Value::Float(_)
+        ));
+    }
 }
