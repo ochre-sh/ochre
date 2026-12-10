@@ -531,4 +531,35 @@ fn main() {
         let twice = format_source(&once).expect("second format_source failed");
         assert_eq!(once, twice, "inline block comment formatting not idempotent");
     }
+
+    #[test]
+    fn formatter_preserves_adjacent_optional_and_try_tokens_issue_3() {
+        let cases = [
+            "let value: Int? ? = Some(Some(7))\nprintln(value)\n",
+            "let deep: Int? ? ? = Some(Some(Some(7)))\nprintln(deep)\n",
+            "fn pick() -> Int? {\n    let n = Some(Some(7))? ?\n    return Some(n)\n}\nprintln(pick())\n",
+            "fn pick_paren() -> Int? {\n    let n = (Some(Some(7))?)?\n    return Some(n)\n}\nprintln(pick_paren())\n",
+            "fn coalesce_and_try(x: Int? ?) -> Int {\n    let a = x ?? Some(1)\n    let b = a ?? 2\n    return b\n}\n",
+            "fn res_opt() -> Int?!Str {\n    return Ok(Some(7))\n}\n",
+        ];
+        for src in cases {
+            let (orig_ast, orig_diags) = parse(src);
+            assert!(orig_diags.is_empty(), "original failed parse: {src}\n{orig_diags:?}");
+
+            let formatted = format_source(src).expect("format_source failed");
+            let (fmt_ast, fmt_diags) = parse(&formatted);
+            assert!(
+                fmt_diags.is_empty(),
+                "formatted failed parse!\noriginal:\n{src}\nformatted:\n{formatted}\ndiags: {fmt_diags:?}"
+            );
+            assert_eq!(
+                strip_spans_program(&orig_ast),
+                strip_spans_program(&fmt_ast),
+                "AST changed after formatting!\noriginal:\n{src}\nformatted:\n{formatted}"
+            );
+
+            let twice = format_source(&formatted).expect("second format_source failed");
+            assert_eq!(formatted, twice, "formatter not idempotent:\n{formatted}");
+        }
+    }
 }

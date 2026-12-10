@@ -518,6 +518,9 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::Try(e) => {
                 self.fmt_postfix_target(e, level);
+                if self.out.ends_with('?') {
+                    self.out.push(' ');
+                }
                 self.out.push('?');
             }
             ExprKind::Coalesce { left, right } => {
@@ -620,7 +623,14 @@ fn fmt_type(ty: &TypeExpr) -> String {
         TypeExprKind::Named(n) => n.clone(),
         TypeExprKind::List(t) => format!("List<{}>", fmt_type(t)),
         TypeExprKind::Map(k, v) => format!("Map<{}, {}>", fmt_type(k), fmt_type(v)),
-        TypeExprKind::Option(t) => format!("{}?", fmt_type(t)),
+        TypeExprKind::Option(t) => {
+            let inner = fmt_type(t);
+            if inner.ends_with('?') {
+                format!("{inner} ?")
+            } else {
+                format!("{inner}?")
+            }
+        }
         TypeExprKind::Result(ok, err) => format!("{}!{}", fmt_type(ok), fmt_type(err)),
         TypeExprKind::Task(t) => format!("Task<{}>", fmt_type(t)),
         TypeExprKind::Channel(t) => format!("Channel<{}>", fmt_type(t)),
