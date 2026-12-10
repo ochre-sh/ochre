@@ -14,7 +14,8 @@ Ochre is organized as a modular Cargo workspace:
 | `crates/ochre-vm` | Bytecode compiler, Copy-on-Write (`Arc`) stack VM, concurrency, JSON, and HTTP server |
 | `crates/ochre-codegen` | Pure-Rust Cranelift native AOT compiler (`ochre build`) |
 | `crates/ochre-lsp` | Language Server Protocol implementation (`ochre lsp`) |
-| `crates/ochre-cli` | Unified `ochre` CLI binary (`run`, `build`, `check`, `fmt`, `test`, `init`, `lsp`, `repl`) |
+| `crates/ochre-wasm` | WebAssembly bindings for the browser playground (`run_ochre`, `format_ochre`) |
+| `crates/ochre-cli` | Unified `ochre` CLI binary (`run`, `build`, `check`, `fmt`, `test`, `init`, `disasm`, `lsp`, `repl`, `upgrade`) |
 
 ## Development Workflow
 

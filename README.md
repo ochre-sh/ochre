@@ -112,9 +112,10 @@ ochre run app.och -- arg1 arg2           # Run with script arguments (read via `
 ochre app.och arg1 arg2                  # Shorthand with script arguments
 ochre build examples/bench_fib.och -o fib # Compile to a native binary (requires `cc`)
 ochre test examples/json_and_tests.och   # Run built-in `fn test_*()` suite
-ochre fmt -w examples/hello.och          # Format code in place (preserves comments & raw strings)
+ochre fmt -w examples/hello.och          # Format code in place (use `--check` in CI)
 ochre check examples/structs_and_match.och # Type-check without executing
-ochre init my-app                        # Scaffold `ochre.toml` + `src/main.och`
+ochre disasm examples/hello.och          # Inspect compiled VM bytecode
+ochre init my-app                        # Scaffold `ochre.toml` + `src/main.och` (refuses overwrites)
 ochre repl                               # Start interactive REPL
 ochre lsp                                # Start Language Server over stdio
 ochre upgrade                            # Upgrade to the latest release
@@ -125,9 +126,10 @@ ochre upgrade                            # Upgrade to the latest release
 ## Language & Runtime Semantics (Current Alpha)
 
 - **Deep immutability & Copy-on-Write (`let` vs `var`):** `let` bindings are deeply immutable — attempting to reassign or mutate nested list/map/struct elements (`xs[0] = 9`, `rows[0][1] = 7`, `p.x = 2`) is rejected at compile time. Use `var` to mutate; Copy-on-Write (`Arc`) guarantees aliased snapshots remain isolated.
-- **Dynamic JSON (`json_parse`):** `json_parse(raw: Str) -> Any!Str` returns a dynamically typed JSON value wrapped in `Result`, bridging arbitrary JSON payloads into statically typed bindings with runtime checks in the VM.
-- **HTTP Server (`http_serve`):** Requires a 1-argument handler `(req: Map<Str, Any>) -> Map<Str, ...>`. Response `"status"` accepts an `Int` (`200..=599`) or numeric `Str` (`"200"`..`"599"`); missing status defaults to `200`. Invalid/informational (`1xx`) status values or handler errors are logged server-side and return a clean `500 Internal Server Error` without exposing internal runtime details. `204 No Content` and `304 Not Modified` responses are emitted without a body or `Content-Length`.
-- **Cranelift Native AOT (`ochre build`):** Currently targets the core native subset (`Int`, `Float`, `Bool`, `Str` literals, functions, recursion, `if`/`else`, `while`, `for ..`, short-circuit `&&`/`||`, `print`/`println`). Structs, enums, lists, maps, closures, channels, and `http_serve` currently execute on the bytecode VM (`ochre run`). Linking a native executable requires a system C compiler (`cc`) and links dynamically against system `libc` (`-o`).
+- **Dynamic JSON & Checked Extraction (`json_parse`, `as_*`):** `json_parse(raw: Str)` returns a dynamically typed JSON value wrapped in `Result`. Dynamic values cannot be implicitly assigned to concrete types — use the explicit checked extractors (`as_int`, `as_float`, `as_str`, `as_bool`, `as_list`, `as_map`) to validate and extract concrete values. Finite IEEE 754 `Float` values (including `-0.0`) round-trip bit-exactly through `json_stringify` / `json_parse`; non-finite floats (`NaN`, `Infinity`) serialize to JSON `null`, integers in `i64` range retain `Int`, and wider JSON integers fall back to `Float`.
+- **HTTP Server (`http_serve`):** Requires a 1-argument handler `(req: Map<Str, Str>) -> Map<Str, ...>`. Response `"status"` accepts an `Int` (`200..=599`) or numeric `Str` (`"200"`..`"599"`); missing status defaults to `200`. Invalid/informational (`1xx`) status values or handler errors are logged server-side and return a clean `500 Internal Server Error` without exposing internal runtime details. `204 No Content` and `304 Not Modified` omit body and `Content-Length`; `205 Reset Content` emits `Content-Length: 0` with no body; `HEAD` preserves representation headers with no body.
+- **Test Runner (`ochre test`):** Runs each parameterless `fn test_*()` (returning `Void` or `T!E`) in an isolated fresh VM after module initialization. Returned/propagated `Err`, assertion/runtime failures, explicit `exit(...)` calls, unjoined spawned tasks, unsupported signatures, and zero-test suites all fail with a nonzero process exit status.
+- **Cranelift Native AOT (`ochre build`):** Currently targets the core native subset (`Int`, `Float`, `Bool`, `Str` literals, functions, recursion, `if`/`else`, `while`, `for ..`, short-circuit `&&`/`||`, `print`/`println`/`eprintln`, `is_finite`, `exit`, `--emit-obj`). Structs, enums, lists, maps, closures, channels, and `http_serve` currently execute on the bytecode VM (`ochre run`). Linking a native executable requires a system C compiler (`cc`) and links dynamically against system `libc` and `libm` (`-lm`).
 
 ---
 
@@ -135,8 +137,9 @@ ochre upgrade                            # Upgrade to the latest release
 
 - [x] **Phase 1**: Lexer, Pratt Parser, Type Checker, `ariadne` Diagnostics, Copy-on-Write VM, CLI & REPL
 - [x] **Phase 2**: Colorless `spawn`/Channels, JSON stdlib, Concurrent HTTP/1.1 Server, `ochre fmt`, `ochre test`, `ochre init`
-- [x] **Phase 3**: Multi-file `import`, `impl` methods, TypeScript-style closures, Cranelift Native AOT (`ochre build`), `ochre lsp` + VS Code syntax extension
-- [ ] **Phase 4**: WebAssembly Playground (`ochre-wasm`), full native AOT coverage for structs/lists/closures, generics, and `ochre.toml` package registry
+- [x] **Phase 3**: Multi-file `import`, `impl` methods, TypeScript-style closures, Cranelift Native AOT (`ochre build`), `ochre lsp` + VS Code / Zed syntax extensions
+- [x] **Phase 4a**: WebAssembly Playground (`ochre-wasm`)
+- [ ] **Phase 4b**: Full native AOT coverage for structs/lists/closures, generics, and `ochre.toml` package registry
 
 ---
 
