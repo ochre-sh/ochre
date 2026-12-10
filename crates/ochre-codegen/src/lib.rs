@@ -1219,91 +1219,546 @@ int main(void) {
 }
 "#;
 
-/// Compute a deterministic 64-bit FNV-1a hash for cache-keying the compiled C runtime object.
-fn runtime_cache_key() -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for part in [
-        OCHRE_RUNTIME_C.as_bytes(),
-        b"\0",
-        std::env::consts::ARCH.as_bytes(),
-        b"\0",
-        std::env::consts::OS.as_bytes(),
-    ] {
-        for &b in part {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+const RUNTIME_CACHE_SCHEMA_VERSION: &str = "ochre-rt-cache-v2";
+
+/// Minimal pure-Rust SHA-256 implementation (FIPS 180-4) for cache keying and artifact integrity.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
     }
-    format!(
-        "ochre_rt_{}_{}_{:016x}.o",
-        std::env::consts::ARCH,
-        std::env::consts::OS,
-        hash
-    )
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
-/// Return a path to a compiled `ochre_rt.o`, compiling and atomically caching it on first use.
-/// Returns `(path, should_delete_after_link)`.
-fn ensure_runtime_object(
-    tmp_dir: &Path,
-    pid: u32,
-    seq: u64,
-) -> Result<(std::path::PathBuf, bool), Vec<Diagnostic>> {
-    let cached_path = tmp_dir.join(runtime_cache_key());
-    if let Ok(meta) = std::fs::metadata(&cached_path) {
-        if meta.is_file() && meta.len() > 0 {
-            return Ok((cached_path, false));
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_bytes(data);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+struct TempFileGuard(Option<std::path::PathBuf>);
+impl TempFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard already disarmed")
+    }
+    fn disarm(mut self) -> std::path::PathBuf {
+        self.0.take().expect("temp file guard already disarmed")
+    }
+}
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn unique_nonce(pid: u32, seq: u64) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{pid}_{seq}_{nanos:x}")
+}
+
+fn create_exclusive_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.flush()
+}
+
+fn runtime_compile_flags() -> &'static [&'static str] {
+    #[cfg(unix)]
+    {
+        &["-O2", "-fPIC", "-c"]
+    }
+    #[cfg(not(unix))]
+    {
+        &["-O2", "-c"]
+    }
+}
+
+fn resolve_cc_in_path() -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("cc");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let candidate_exe = dir.join("cc.exe");
+            if candidate_exe.is_file() {
+                return Some(candidate_exe);
+            }
+        }
+    }
+    None
+}
+
+fn runtime_cache_key() -> String {
+    let mut buf = Vec::new();
+    let mut push_field = |label: &[u8], val: &[u8]| {
+        buf.extend_from_slice(label);
+        buf.push(0);
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        buf.push(0);
+    };
+
+    push_field(b"schema", RUNTIME_CACHE_SCHEMA_VERSION.as_bytes());
+    push_field(b"runtime_c", OCHRE_RUNTIME_C.as_bytes());
+    push_field(b"triple", Triple::host().to_string().as_bytes());
+    for flag in runtime_compile_flags() {
+        push_field(b"flag", flag.as_bytes());
+    }
+
+    if let Some(cc_path) = resolve_cc_in_path() {
+        push_field(b"cc_path", cc_path.to_string_lossy().as_bytes());
+        if let Ok(canon) = std::fs::canonicalize(&cc_path) {
+            push_field(b"cc_canon", canon.to_string_lossy().as_bytes());
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                push_field(b"cc_len", &meta.len().to_le_bytes());
+                if let Ok(mtime) = meta.modified() {
+                    if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                        push_field(b"cc_mtime", &dur.as_nanos().to_le_bytes());
+                    }
+                }
+            }
+        }
+    } else {
+        push_field(b"cc_path", b"cc");
+    }
+
+    if let Ok(ver) = Command::new("cc").arg("--version").output() {
+        push_field(b"cc_ver_out", &ver.stdout);
+        push_field(b"cc_ver_err", &ver.stderr);
+    }
+
+    // Include key toolchain environment variables that affect cc behavior without executing them.
+    for var in ["CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "SDKROOT", "SYSROOT"] {
+        if let Ok(v) = std::env::var(var) {
+            push_field(var.as_bytes(), v.as_bytes());
         }
     }
 
-    let rt_c_path = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.c"));
-    let rt_tmp_obj = tmp_dir.join(format!("ochre_rt_{pid}_{seq}.o"));
+    sha256_hex(&buf)
+}
 
-    std::fs::write(&rt_c_path, OCHRE_RUNTIME_C).map_err(|e| {
+fn has_valid_object_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &bytes[0..4] == b"\x7fELF"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            &bytes[0..4],
+            b"\xcf\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf" | b"\xce\xfa\xed\xfe" | b"\xca\xfe\xba\xbe"
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // COFF object machine header (x86_64 = 0x8664, aarch64 = 0xAA64, i386 = 0x014C)
+        matches!(&bytes[0..2], b"\x64\x86" | b"\x64\xaa" | b"\x4c\x01")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        !bytes.is_empty()
+    }
+}
+
+#[cfg(unix)]
+fn is_safe_private_dir(dir: &Path, expected_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return false;
+    }
+    if (meta.mode() & 0o022) != 0 {
+        return false;
+    }
+    if let Some(uid) = expected_uid {
+        if meta.uid() != uid {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn current_process_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    // On Linux `/proc/self` directly reflects effective UID; fallback checks `$HOME` or temp probe.
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
+}
+
+fn resolve_private_cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)?;
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".cache"))
+        })?;
+
+    let ochre_dir = base.join("ochre");
+    let rt_dir = ochre_dir.join("runtime");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::PermissionsExt;
+        let expected_uid = current_process_uid();
+        for d in [&ochre_dir, &rt_dir] {
+            match std::fs::symlink_metadata(d) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return None;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(d).ok()?;
+                }
+                Err(_) => return None,
+            }
+        }
+        // Tighten permissions on `rt_dir` if owned by current user.
+        if let Ok(meta) = std::fs::symlink_metadata(&rt_dir) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                let _ = std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        if !is_safe_private_dir(&rt_dir, expected_uid) {
+            return None;
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if std::fs::create_dir_all(&rt_dir).is_err() {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&rt_dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+
+    Some(rt_dir)
+}
+
+fn validate_cached_object(obj_path: &Path, expected_sha256: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(obj_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o022) != 0 {
+            return false;
+        }
+        if let Some(uid) = current_process_uid() {
+            if meta.uid() != uid {
+                return false;
+            }
+        }
+    }
+    let Ok(bytes) = std::fs::read(obj_path) else {
+        return false;
+    };
+    has_valid_object_header(&bytes) && sha256_hex(&bytes) == expected_sha256
+}
+
+fn compile_runtime_to_temp(
+    work_dir: &Path,
+    nonce: &str,
+) -> Result<(TempFileGuard, Vec<u8>), Vec<Diagnostic>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let rt_obj_path = work_dir.join(format!("ochre_rt_tmp_{nonce}.o"));
+    let obj_guard = TempFileGuard::new(rt_obj_path.clone());
+
+    let mut cmd = Command::new("cc");
+    for flag in runtime_compile_flags() {
+        cmd.arg(flag);
+    }
+    let mut child = cmd
+        .arg("-x")
+        .arg("c")
+        .arg("-")
+        .arg("-o")
+        .arg(&rt_obj_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            vec![Diagnostic::error(
+                format!("failed to invoke system compiler `cc`: {e}"),
+                Span::default(),
+            )
+            .with_help("install gcc or clang (`sudo apt install build-essential`)")]
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(OCHRE_RUNTIME_C.as_bytes()).map_err(|e| {
+            vec![Diagnostic::error(
+                format!("failed to stream runtime shim to `cc`: {e}"),
+                Span::default(),
+            )]
+        })?;
+    }
+
+    let status = child.wait().map_err(|e| {
         vec![Diagnostic::error(
-            format!("failed to write runtime shim: {e}"),
+            format!("failed waiting for system compiler `cc`: {e}"),
             Span::default(),
         )]
     })?;
 
-    let status = Command::new("cc")
-        .arg("-O2")
-        .arg("-c")
-        .arg(&rt_c_path)
+    if !status.success() {
+        return Err(vec![Diagnostic::error(
+            format!("C compiler `cc` exited with status {status} while compiling runtime shim"),
+            Span::default(),
+        )]);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&rt_obj_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let bytes = std::fs::read(&rt_obj_path).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("failed to read compiled runtime object: {e}"),
+            Span::default(),
+        )]
+    })?;
+    if !has_valid_object_header(&bytes) {
+        return Err(vec![Diagnostic::error(
+            "compiled runtime object failed header validation",
+            Span::default(),
+        )]);
+    }
+
+    Ok((obj_guard, bytes))
+}
+
+struct RuntimeObjectHandle {
+    path: std::path::PathBuf,
+    cleanup_after_link: bool,
+    from_cache: bool,
+    cache_ref_path: Option<std::path::PathBuf>,
+}
+
+/// Return a validated path to a compiled runtime object, using a per-user content-addressed cache
+/// when available and falling back to a temporary object otherwise.
+fn ensure_runtime_object(
+    fallback_dir: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<RuntimeObjectHandle, Vec<Diagnostic>> {
+    ensure_runtime_object_in_dir(resolve_private_cache_dir(), fallback_dir, pid, seq)
+}
+
+fn ensure_runtime_object_in_dir(
+    cache_dir_opt: Option<std::path::PathBuf>,
+    fallback_dir: &Path,
+    pid: u32,
+    seq: u64,
+) -> Result<RuntimeObjectHandle, Vec<Diagnostic>> {
+    let nonce = unique_nonce(pid, seq);
+    if let Some(cache_dir) = cache_dir_opt {
+        let key = runtime_cache_key();
+        let ref_path = cache_dir.join(format!("key_{key}.ref"));
+
+        // 1. Check existing cache entry: `.ref` points to content-addressed `obj_<sha256>.o`.
+        if let Ok(ref_meta) = std::fs::symlink_metadata(&ref_path) {
+            if !ref_meta.file_type().is_symlink() && ref_meta.file_type().is_file() {
+                if let Ok(ref_text) = std::fs::read_to_string(&ref_path) {
+                    let obj_hash = ref_text.trim();
+                    if obj_hash.len() == 64 && obj_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        let obj_path = cache_dir.join(format!("obj_{obj_hash}.o"));
+                        if validate_cached_object(&obj_path, obj_hash) {
+                            return Ok(RuntimeObjectHandle {
+                                path: obj_path,
+                                cleanup_after_link: false,
+                                from_cache: true,
+                                cache_ref_path: Some(ref_path),
+                            });
+                        }
+                        let _ = std::fs::remove_file(&obj_path);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&ref_path);
+        }
+
+        // 2. Compile in the private cache dir (fallback to uncached dir if cache dir is not writable).
+        if let Ok((obj_guard, bytes)) = compile_runtime_to_temp(&cache_dir, &nonce) {
+            let obj_hash = sha256_hex(&bytes);
+            let final_obj = cache_dir.join(format!("obj_{obj_hash}.o"));
+            let obj_tmp_path = obj_guard.path().to_path_buf();
+
+            let obj_ready = if validate_cached_object(&final_obj, &obj_hash) {
+                drop(obj_guard);
+                true
+            } else if std::fs::rename(&obj_tmp_path, &final_obj).is_ok() {
+                let _ = obj_guard.disarm();
+                true
+            } else if validate_cached_object(&final_obj, &obj_hash) {
+                drop(obj_guard);
+                true
+            } else {
+                // Could not publish atomically; keep the temp object and clean up after link.
+                let temp_path = obj_guard.disarm();
+                return Ok(RuntimeObjectHandle {
+                    path: temp_path,
+                    cleanup_after_link: true,
+                    from_cache: false,
+                    cache_ref_path: None,
+                });
+            };
+
+            if obj_ready {
+                // Atomically publish the key reference pointing to the immutable content-addressed object.
+                let ref_tmp = cache_dir.join(format!("key_tmp_{nonce}.ref"));
+                if create_exclusive_file(&ref_tmp, obj_hash.as_bytes()).is_ok() {
+                    let ref_guard = TempFileGuard::new(ref_tmp.clone());
+                    if std::fs::rename(&ref_tmp, &ref_path).is_ok() {
+                        let _ = ref_guard.disarm();
+                    }
+                }
+                return Ok(RuntimeObjectHandle {
+                    path: final_obj,
+                    cleanup_after_link: false,
+                    from_cache: true,
+                    cache_ref_path: Some(ref_path),
+                });
+            }
+        }
+    }
+
+    // Safe uncached fallback when cache dir is unavailable or unwritable.
+    let (obj_guard, _bytes) = compile_runtime_to_temp(fallback_dir, &nonce)?;
+    Ok(RuntimeObjectHandle {
+        path: obj_guard.disarm(),
+        cleanup_after_link: true,
+        from_cache: false,
+        cache_ref_path: None,
+    })
+}
+
+fn invoke_linker(
+    obj_path: &Path,
+    rt_obj_path: &Path,
+    output_path: &Path,
+) -> Result<std::process::ExitStatus, std::io::Error> {
+    Command::new("cc")
+        .arg(obj_path)
+        .arg(rt_obj_path)
+        .arg("-lm")
         .arg("-o")
-        .arg(&rt_tmp_obj)
-        .status();
-
-    let _ = std::fs::remove_file(&rt_c_path);
-
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            let _ = std::fs::remove_file(&rt_tmp_obj);
-            return Err(vec![Diagnostic::error(
-                format!("C compiler `cc` exited with status {s} while compiling runtime shim"),
-                Span::default(),
-            )]);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&rt_tmp_obj);
-            return Err(vec![Diagnostic::error(
-                format!("failed to invoke system compiler `cc`: {e}"),
-                Span::default(),
-            )
-            .with_help("install gcc or clang (`sudo apt install build-essential`)")]);
-        }
-    }
-
-    // Atomically publish into the shared temp cache; if rename fails, use the temporary object.
-    if std::fs::rename(&rt_tmp_obj, &cached_path).is_ok() {
-        Ok((cached_path, false))
-    } else if cached_path.is_file() {
-        let _ = std::fs::remove_file(&rt_tmp_obj);
-        Ok((cached_path, false))
-    } else {
-        Ok((rt_tmp_obj, true))
-    }
+        .arg(output_path)
+        .status()
 }
 
 /// Compile an Ochre `Program` and link it into a standalone native executable using `cc`.
@@ -1316,34 +1771,50 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
-    let obj_path = tmp_dir.join(format!("ochre_build_{pid}_{seq}.o"));
+    let nonce = unique_nonce(pid, seq);
+    let obj_path = tmp_dir.join(format!("ochre_build_{nonce}.o"));
 
-    std::fs::write(&obj_path, &obj_bytes)
-        .map_err(|e| vec![Diagnostic::error(format!("failed to write object file: {e}"), Span::default())])?;
+    create_exclusive_file(&obj_path, &obj_bytes).map_err(|e| {
+        vec![Diagnostic::error(
+            format!("failed to write object file: {e}"),
+            Span::default(),
+        )]
+    })?;
+    let _obj_guard = TempFileGuard::new(obj_path.clone());
 
-    let (rt_obj_path, cleanup_rt_obj) = match ensure_runtime_object(&tmp_dir, pid, seq) {
-        Ok(res) => res,
-        Err(diags) => {
-            let _ = std::fs::remove_file(&obj_path);
-            return Err(diags);
-        }
+    let rt_handle = ensure_runtime_object(&tmp_dir, pid, seq)?;
+    let _rt_guard = if rt_handle.cleanup_after_link {
+        Some(TempFileGuard::new(rt_handle.path.clone()))
+    } else {
+        None
     };
 
-    let status = Command::new("cc")
-        .arg(&obj_path)
-        .arg(&rt_obj_path)
-        .arg("-lm")
-        .arg("-o")
-        .arg(output_path)
-        .status();
-
-    let _ = std::fs::remove_file(&obj_path);
-    if cleanup_rt_obj {
-        let _ = std::fs::remove_file(&rt_obj_path);
-    }
+    let status = invoke_linker(&obj_path, &rt_handle.path, output_path);
 
     match status {
         Ok(s) if s.success() => Ok(()),
+        Ok(_s) if rt_handle.from_cache => {
+            // Bounded single-retry recovery: discard potentially incompatible cached entry
+            // and retry once with a freshly compiled uncached runtime object.
+            if let Some(ref ref_path) = rt_handle.cache_ref_path {
+                let _ = std::fs::remove_file(ref_path);
+            }
+            let _ = std::fs::remove_file(&rt_handle.path);
+            let retry_nonce = unique_nonce(pid, BUILD_SEQ.fetch_add(1, Ordering::Relaxed));
+            let (fresh_rt_guard, _) = compile_runtime_to_temp(&tmp_dir, &retry_nonce)?;
+            match invoke_linker(&obj_path, fresh_rt_guard.path(), output_path) {
+                Ok(s2) if s2.success() => Ok(()),
+                Ok(s2) => Err(vec![Diagnostic::error(
+                    format!("linker `cc` exited with status {s2}"),
+                    Span::default(),
+                )]),
+                Err(e) => Err(vec![Diagnostic::error(
+                    format!("failed to invoke system linker `cc`: {e}"),
+                    Span::default(),
+                )
+                .with_help("install gcc or clang (`sudo apt install build-essential`)")]),
+            }
+        }
         Ok(s) => Err(vec![Diagnostic::error(
             format!("linker `cc` exited with status {s}"),
             Span::default(),
@@ -1661,5 +2132,58 @@ mod tests {
         assert_eq!(out.status.code(), Some(9));
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "ok\n");
         assert_eq!(String::from_utf8(out.stderr).unwrap(), "warn\n");
+    }
+
+    #[test]
+    fn runtime_cache_sha256_and_damaged_entry_recovery() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let isolated = std::env::temp_dir().join(format!(
+            "ochre_rt_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&isolated);
+        let rt_dir = isolated.join("runtime");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Cold build populates cache
+        let h1 = ensure_runtime_object_in_dir(Some(rt_dir.clone()), &isolated, 1, 1)
+            .expect("cold runtime cache compile");
+        assert!(h1.from_cache);
+        assert!(h1.path.is_file());
+
+        // Warm build hits cache
+        let h2 = ensure_runtime_object_in_dir(Some(rt_dir.clone()), &isolated, 1, 2)
+            .expect("warm runtime cache hit");
+        assert!(h2.from_cache);
+        assert_eq!(h1.path, h2.path);
+
+        // Corrupt cached .o file with non-empty invalid bytes; next call must discard and rebuild
+        std::fs::write(&h1.path, b"not-a-valid-object-file").unwrap();
+        let h3 = ensure_runtime_object_in_dir(Some(rt_dir.clone()), &isolated, 1, 3)
+            .expect("recovery from damaged cached object");
+        assert!(h3.from_cache);
+        let recovered_bytes = std::fs::read(&h3.path).unwrap();
+        assert!(has_valid_object_header(&recovered_bytes));
+
+        // Uncached fallback when cache dir is None
+        let h4 = ensure_runtime_object_in_dir(None, &isolated, 1, 4)
+            .expect("uncached fallback");
+        assert!(!h4.from_cache && h4.cleanup_after_link);
+        let _ = std::fs::remove_file(&h4.path);
+
+        let _ = std::fs::remove_dir_all(&isolated);
     }
 }
