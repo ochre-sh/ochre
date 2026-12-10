@@ -52,6 +52,10 @@ impl TaskHandle {
         self.join_diag(ochre_diagnostics::Span::default())
             .map_err(|d| d.message)
     }
+
+    pub fn try_take_unjoined(&self) -> Option<JoinHandle<Result<Value, Diagnostic>>> {
+        self.inner.lock().ok()?.take()
+    }
 }
 
 impl fmt::Debug for TaskHandle {

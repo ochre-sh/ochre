@@ -49,6 +49,7 @@ pub struct Vm {
     script_args: Vec<String>,
     allow_exit: bool,
     captured_stderr: Option<Vec<u8>>,
+    spawned_tasks: Vec<TaskHandle>,
 }
 
 impl Vm {
@@ -68,7 +69,38 @@ impl Vm {
             script_args,
             allow_exit: true,
             captured_stderr: None,
+            spawned_tasks: Vec::new(),
         }
+    }
+
+    /// Join and drain any spawned tasks that were not explicitly joined during execution.
+    /// Returns `(unjoined_count, first_error)` so test runners can prevent background task leaks.
+    pub fn reap_unjoined_tasks(&mut self) -> (usize, Option<Diagnostic>) {
+        let tasks = std::mem::take(&mut self.spawned_tasks);
+        let mut unjoined = 0usize;
+        let mut first_err: Option<Diagnostic> = None;
+        for task in tasks {
+            if let Some(handle) = task.try_take_unjoined() {
+                unjoined += 1;
+                match handle.join() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(diag)) => {
+                        if first_err.is_none() {
+                            first_err = Some(diag);
+                        }
+                    }
+                    Err(_) => {
+                        if first_err.is_none() {
+                            first_err = Some(Diagnostic::error(
+                                "spawned task panicked",
+                                Span::default(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (unjoined, first_err)
     }
 
     pub fn enable_stderr_capture(&mut self) {
@@ -108,6 +140,7 @@ impl Vm {
             script_args: self.script_args.clone(),
             allow_exit: false,
             captured_stderr: None,
+            spawned_tasks: Vec::new(),
         }
     }
 
@@ -832,7 +865,9 @@ impl Vm {
                                 Err(diag) => Err(diag),
                             }
                         });
-                        self.stack.push(Value::Task(TaskHandle::new(handle)));
+                        let task_handle = TaskHandle::new(handle);
+                        self.spawned_tasks.push(task_handle.clone());
+                        self.stack.push(Value::Task(task_handle));
                     }
                 }
                 Op::Call(argc) => {
