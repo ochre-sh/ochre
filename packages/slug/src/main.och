@@ -1,0 +1,18 @@
+export fn make(title: String) -> String {
+    var result = ""
+    var gap = false
+    for ch in split(title, "") {
+        if ch != "" && contains("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) {
+            if gap {
+                result = result + "-"
+            }
+            result = result + ch.lower()
+            gap = false
+        } else {
+            gap = result != ""
+        }
+    }
+    return result
+}
+
+export fn is_valid(value: String) => value != "" && make(value) == value

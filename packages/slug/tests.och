@@ -1,0 +1,22 @@
+import "src/main" as slug
+
+test "titles and version numbers" {
+    assert(slug.make("Hello, Ochre 8!") == "hello-ochre-8")
+    assert(slug.make("  Release v1.2 / API  ") == "release-v1-2-api")
+}
+
+test "separators" {
+    assert(slug.make("___a  -- b+c___") == "a-b-c")
+    assert(slug.make("Accra 🌍 Kumasi") == "accra-kumasi")
+    assert(slug.make("...") == "")
+    assert(slug.make("") == "")
+}
+
+test "validation" {
+    assert(slug.is_valid("news-2026"))
+    assert(!slug.is_valid(""))
+    assert(!slug.is_valid("Hello"))
+    assert(!slug.is_valid("a--b"))
+    assert(!slug.is_valid("-a"))
+    assert(!slug.is_valid("a-"))
+}
