@@ -415,6 +415,16 @@ impl Project {
                 }
             }
         }
+        if !out.is_empty()
+            && self
+                .manifest
+                .get("package")
+                .and_then(|p| p.get("edition"))
+                .and_then(|e| e.as_str())
+                != Some("2026")
+        {
+            return Err(r#"Registry packages require edition = "2026" under [package]. Migrate merged imports to explicit exports and qualified or selective imports first."#.into());
+        }
         Ok(out)
     }
     pub(super) fn graph(&self, online: bool, update: bool) -> Result<BTreeMap<String, PathBuf>> {
@@ -706,4 +716,17 @@ pub fn yank(spec: &str) -> Result<String> {
     })?;
     let ver = Version::parse(ver).map_err(|e| e.to_string())?;
     submit(&format!("yank/{name}/{ver}"), b"")
+}
+
+#[test]
+fn legacy_projects_keep_paths_but_need_an_edition_for_registry_imports() {
+    let mut project = Project {
+        root: PathBuf::new(),
+        manifest: "[dependencies]\nteam={path='team.och'}".parse().unwrap(),
+    };
+    assert!(project.graph_deps().unwrap().is_empty());
+    project.manifest = "[dependencies]\nteam={package='elorm/team',version='1'}"
+        .parse()
+        .unwrap();
+    assert!(project.graph_deps().err().unwrap().contains("2026"));
 }
