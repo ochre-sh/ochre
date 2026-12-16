@@ -1,6 +1,6 @@
 # Writing Ochre in alpha.8
 
-This guide covers the development branch. The installed alpha.7 CLI and published playground still use the previous syntax. Build the preview from the repository root and try the [team workload](examples/alpha8.och).
+This guide covers Ochre `v0.1.0-alpha.8`. Install the release CLI or build from the repository root and try the [team workload](examples/alpha8.och).
 
 ```sh
 cargo build --release -p ochre-cli

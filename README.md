@@ -1,11 +1,10 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.8` (Developer Preview)
+> **Website & Live Playground:** https://ochrelang.org · **Packages:** https://packages.ochrelang.org · **Status:** `v0.1.0-alpha.8`
 
-**Recommended for new code** — [alpha.8 syntax and migration](ALPHA8.md). From this checkout, run `cargo install --path crates/ochre-cli --force`. The published installers below still provide alpha.7 until the release changes.
 **Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
-See the [alpha.8 package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and local registry testing.
+See the [alpha.8 syntax and migration guide](ALPHA8.md) and [package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and the public registry workflow.
 
 ## Your first script
 
@@ -18,7 +17,7 @@ say("Hello, {name}!")
 
 The output is `Hello, Ama!`. Change the name, then try [doubling a list of prices](examples/first_steps.och). The compiler infers the callback parameter type from the list.
 
-**Alpha.8 development preview.** Try `say("Hello, Ochre!")` with the CLI built from this branch. It writes a line just like `println`. Read the [syntax guide](ALPHA8.md), run the [team roster example](examples/alpha8.och), or review the [next alpha plan](NEXT-ALPHA.md). Use `ochre build-info` to identify the source revision and target. The revision identifies HEAD and excludes uncommitted edits.
+Run the [team roster example](examples/alpha8.och), read the [syntax guide](ALPHA8.md), or use `ochre build-info` to inspect your installed CLI revision and target.
 
 ---
 
@@ -99,7 +98,7 @@ Both installers verify downloaded archives against `SHA256SUMS.txt` (failing clo
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
 
 # Or pin a specific release version:
-curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.7 sh
+curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.8 sh
 ```
 
 **Windows (PowerShell):**
@@ -107,7 +106,7 @@ curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OC
 irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 
 # Or pin a specific release version:
-$env:OCHRE_VERSION="v0.1.0-alpha.7"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
+$env:OCHRE_VERSION="v0.1.0-alpha.8"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)
