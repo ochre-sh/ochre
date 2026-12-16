@@ -17,7 +17,7 @@ struct Pin {
 }
 type Lock = BTreeMap<String, Pin>;
 
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
     if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1:"))
         || url.contains(['?', '#', '@', '\\'])
         || url.chars().any(char::is_whitespace)
@@ -91,7 +91,7 @@ fn choose(registry: &str, req: &VersionReq) -> Result<Pin, String> {
     })
 }
 
-fn save(path: &Path, data: &[u8]) -> Result<(), String> {
+pub(crate) fn save(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let mut file = fs::OpenOptions::new()

@@ -1,3 +1,4 @@
+pub mod packages;
 pub mod modules;
 mod remote;
 use std::path::{Path, PathBuf};
