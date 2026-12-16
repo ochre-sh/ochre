@@ -60,6 +60,8 @@ fn offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
 
 #[wasm_bindgen]
 pub fn run_ochre(source: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    ochre_vm::files::reset();
     let (program, parse_diags) = parse(source);
     if !parse_diags.is_empty() {
         let resp = RunResponse {

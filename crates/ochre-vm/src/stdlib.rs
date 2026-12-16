@@ -93,12 +93,11 @@ pub fn call_native(
             Ok(Value::List(list))
         }
         "read_lines" | "append_file" => {
-            use std::io::Write;
             let Some(Value::Str(path)) = args.first() else {
                 return Err(format!("`{name}` expects a String path"));
             };
             let result = if name == "read_lines" {
-                std::fs::read_to_string(path.as_str()).map(|text| {
+                crate::files::read(path.as_str()).map(|text| {
                     let lines = text.lines().map(|s| Value::Str(Arc::new(s.to_owned()))).collect();
                     Value::List(Arc::new(lines))
                 })
@@ -106,8 +105,7 @@ pub fn call_native(
                 let Some(Value::Str(text)) = args.get(1) else {
                     return Err("`append_file` expects (String, String)".into());
                 };
-                std::fs::OpenOptions::new().create(true).append(true).open(path.as_str())
-                    .and_then(|mut file| file.write_all(text.as_bytes()))
+                crate::files::write(path, text, true)
                     .map(|_| Value::Void)
             };
             Ok(Value::Result(result.map(Box::new).map_err(|error| {
@@ -115,7 +113,7 @@ pub fn call_native(
             })))
         }
         "read_file" => match args.first() {
-            Some(Value::Str(path)) => match std::fs::read_to_string(path.as_str()) {
+            Some(Value::Str(path)) => match crate::files::read(path.as_str()) {
                 Ok(content) => Ok(Value::Result(Ok(Box::new(Value::Str(Arc::new(content)))))),
                 Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
                     e.to_string(),
@@ -125,7 +123,7 @@ pub fn call_native(
         },
         "write_file" => match (args.first(), args.get(1)) {
             (Some(Value::Str(path)), Some(Value::Str(content))) => {
-                match std::fs::write(path.as_str(), content.as_str()) {
+                match crate::files::write(path, content, false) {
                     Ok(()) => Ok(Value::Result(Ok(Box::new(Value::Void)))),
                     Err(e) => Ok(Value::Result(Err(Box::new(Value::Str(Arc::new(
                         e.to_string(),

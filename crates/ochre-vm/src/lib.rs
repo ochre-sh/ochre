@@ -1,3 +1,4 @@
+pub mod files;
 pub mod bytecode;
 mod collections;
 pub mod compiler;
