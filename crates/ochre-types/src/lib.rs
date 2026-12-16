@@ -1504,7 +1504,7 @@ impl TypeChecker {
                 }
                 ControlFlow::Fallthrough
             }
-            StmtKind::For { var, iter, body } => {
+            StmtKind::For { index, var, iter, body } => {
                 let (ity_raw, iter_flow) = self.check_expr_flow(iter, false);
                 let ity = self.resolve(&ity_raw);
                 let elem_ty = match ity {
@@ -1520,6 +1520,9 @@ impl TypeChecker {
                     }
                 };
                 self.push_scope();
+                if let Some(index) = index {
+                    self.define_var(index.clone(), Type::Int, false);
+                }
                 self.define_var(var.clone(), elem_ty, false);
                 self.loop_depth += 1;
                 self.loop_breaks.push(false);

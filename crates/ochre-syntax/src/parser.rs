@@ -547,13 +547,25 @@ impl Parser {
 
     fn parse_for_stmt(&mut self) -> Option<Stmt> {
         let start = self.expect(&TokenKind::For)?.span;
-        let (var, _) = self.expect_ident("loop variable")?;
+        let (first, first_span) = self.expect_ident("loop variable")?;
+        let (index, var) = if self.eat(&TokenKind::Comma) {
+            let (value, value_span) = self.expect_ident("loop value after the index")?;
+            if first == value {
+                self.diagnostics.push(
+                    Diagnostic::error("loop index and value must have distinct names", value_span)
+                        .with_related(first_span, "index declared here"),
+                );
+            }
+            (Some(first), value)
+        } else {
+            (None, first)
+        };
         self.expect(&TokenKind::In)?;
         let iter = self.with_no_struct_lit(|p| p.parse_expr())?;
         let body = self.parse_block()?;
         let span = start.merge(body.span);
         Some(Stmt {
-            kind: StmtKind::For { var, iter, body },
+            kind: StmtKind::For { index, var, iter, body },
             span,
         })
     }

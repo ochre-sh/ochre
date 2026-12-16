@@ -374,7 +374,8 @@ fn main() {
                         cond: norm_expr(cond),
                         body: norm_block(body),
                     },
-                    StmtKind::For { var, iter, body } => StmtKind::For {
+                    StmtKind::For { index, var, iter, body } => StmtKind::For {
+                        index: index.clone(),
                         var: var.clone(),
                         iter: norm_expr(iter),
                         body: norm_block(body),

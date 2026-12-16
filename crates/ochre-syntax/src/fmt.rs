@@ -328,8 +328,12 @@ impl<'a> Formatter<'a> {
                 self.out.push(' ');
                 self.fmt_block(body, level);
             }
-            StmtKind::For { var, iter, body } => {
-                self.out.push_str(&format!("for {var} in "));
+            StmtKind::For { index, var, iter, body } => {
+                self.out.push_str("for ");
+                if let Some(index) = index {
+                    self.out.push_str(&format!("{index}, "));
+                }
+                self.out.push_str(&format!("{var} in "));
                 self.fmt_expr(iter, level);
                 self.out.push(' ');
                 self.fmt_block(body, level);

@@ -326,7 +326,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                 }
                 Ok(())
             }
-            StmtKind::For { var, iter, body } => {
+            StmtKind::For { index, var, iter, body } => {
                 let ExprKind::Range { start, end } = &iter.kind else {
                     return Err(Diagnostic::error(
                         "native `ochre build` currently supports `for x in start..end` ranges only",
@@ -368,6 +368,13 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
 
                 self.builder.switch_to_block(body_block);
                 self.builder.seal_block(body_block);
+                if let Some(index) = index {
+                    // A range's position is independent of its lower bound.
+                    let position = self.builder.ins().isub(cur, sv);
+                    let slot = self.alloc_var(types::I64);
+                    self.builder.def_var(slot, position);
+                    self.define_var(index.clone(), slot, NativeTy::Int);
+                }
                 self.loops.push(LoopBlocks {
                     continue_block: step_block,
                     break_block: exit_block,
@@ -1918,6 +1925,17 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn indexed_ranges_start_at_zero_and_step_on_continue() {
+        let src = r#"for i, n in 5..11 {
+    if n == 6 { continue }
+    if i == 3 { break }
+    say(i * 10 + n)
+}
+for i, n in 4..4 { say(i) }"#;
+        assert_vm_matches_aot("indexed_ranges", src, "5\n27\n");
+    }
 
     #[test]
     fn string_alias_matches_str_in_native_signatures() {

@@ -175,6 +175,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indexed_loops_bind_scoped_positions_and_values() {
+        let src = r#"let i = 99
+let names = ["Ama", "Kofi", "Elorm"]
+for i,name in names {
+    if i == 1 { continue }
+    say("{i} {name}")
+}
+say(i)
+for i, x in [5, 6] {
+    for j, y in [10, 20] { say(i * 10 + j) }
+}
+for name in names { say(name) }"#;
+        let formatted = ochre_syntax::format_source(src).unwrap();
+        assert!(formatted.contains("for i, name in names"));
+        assert_eq!(ochre_syntax::format_source(&formatted).unwrap(), formatted);
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(&formatted)).unwrap();
+        assert_eq!(r["output"], "0 Ama\n2 Elorm\n99\n0\n1\n10\n11\nAma\nKofi\nElorm\n", "{r}");
+        for bad in [
+            "for i, i in [2] { say(i) }",
+            "for i, x in [2] { i += 1 }",
+            "for i, x in [2] { say(i) }\nsay(i)",
+            "for i, x in [2] { let s: String = i }",
+            "for i, x in true { say(i) }",
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(bad)).unwrap();
+            assert_eq!(r["ok"], false, "{bad}: {r}");
+        }
+    }
+
+    #[test]
     fn field_defaults_are_typed_overridable_and_independent() {
         let src = r#"struct User {
     name: String,

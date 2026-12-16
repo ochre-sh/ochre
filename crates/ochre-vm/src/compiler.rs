@@ -176,7 +176,7 @@ impl<'a> FnCompiler<'a> {
                     }
                 }
             }
-            StmtKind::For { var, iter, body } => {
+            StmtKind::For { index, var, iter, body } => {
                 self.push_scope();
                 self.compile_expr(iter);
                 self.chunk.emit(Op::IterIntoList, iter.span);
@@ -188,6 +188,7 @@ impl<'a> FnCompiler<'a> {
                 let idx_slot = self.alloc_local(None);
                 self.chunk.emit(Op::SetLocal(idx_slot), iter.span);
 
+                let index_binding = index.as_ref().map(|name| self.alloc_local(Some(name.clone())));
                 let var_slot = self.alloc_local(Some(var.clone()));
 
                 let loop_start = self.chunk.code.len();
@@ -202,6 +203,10 @@ impl<'a> FnCompiler<'a> {
                 self.chunk.emit(Op::Lt, stmt.span);
                 let exit_jump = self.chunk.emit(Op::JumpIfFalse(0), stmt.span);
 
+                if let Some(slot) = index_binding {
+                    self.chunk.emit(Op::GetLocal(idx_slot), stmt.span);
+                    self.chunk.emit(Op::SetLocal(slot), stmt.span);
+                }
                 self.chunk.emit(Op::GetLocal(list_slot), stmt.span);
                 self.chunk.emit(Op::GetLocal(idx_slot), stmt.span);
                 self.chunk.emit(Op::GetIndex, stmt.span);

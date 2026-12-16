@@ -119,6 +119,7 @@ pub enum StmtKind {
         body: Block,
     },
     For {
+        index: Option<String>,
         var: String,
         iter: Expr,
         body: Block,
