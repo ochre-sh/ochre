@@ -8,6 +8,10 @@ The current official release is **v0.1.0-alpha.7**. Changes under **Unreleased**
 
 ### Language
 
+- Unknown assignments suggest a nearby variable or a declaration. Missing imports point at the import statement.
+- `read_lines` and `append_file` return recoverable results. The development browser runtime keeps temporary files for one run.
+- Imports can omit `.och`. Literal files still take precedence. Declare local paths under `[dependencies]`, import them with `@name`, and inspect them with `ochre deps`. Without a filename, `ochre run` and `ochre check` use the nearest package entry. See the [project walkthrough](ALPHA8.md#use-a-local-package).
+
 - Added the `String` spelling of `Str`, typed literal defaults on struct fields and zero-based `for index, value in items` loops. Legacy user types named `String` retain their meaning.
 
 - The [alpha.8 preview](ALPHA8.md) adds `say(value)`, expression functions, single-parameter callback shorthand, leading-dot chains and typed string, list and map methods. Previous output functions, function bodies and callback forms remain valid.
