@@ -42,8 +42,8 @@ The expression after `=>` supplies the result. The compiler infers the return ty
 ## Work with a list
 
 ```ochre
-let hourss = [10, 12, 15]
-let total = hourss
+let weekly_hours = [10, 12, 15]
+let total = weekly_hours
     .filter(hours => hours >= 12)
     .map(hours => hours * 2)
     .sum()
@@ -51,12 +51,12 @@ let total = hourss
 say(total)
 ```
 
-This prints `54`. A dot at the start of a line continues the preceding expression. Keep parentheses around typed or multiple callback parameters, such as `(n: Int) => n * 2` or `(acc, n) => acc + n`. Existing calls such as `map(hourss, (n) => n * 2)` still work.
+This prints `54`. A dot at the start of a line continues the preceding expression. Keep parentheses around typed or multiple callback parameters, such as `(n: Int) => n * 2` or `(acc, n) => acc + n`. Existing calls such as `map(weekly_hours, (n) => n * 2)` still work.
 
 | Methods | Behavior |
 | --- | --- |
 | `len()`, `is_empty()`, `contains(value)` | Query a list, string or map. Maps check keys. |
-| `first()`, `last()`, `find(predicate)` | Return an optional value. Use `hourss.first() ?? 0` for a default. |
+| `first()`, `last()`, `find(predicate)` | Return an optional value. Use `weekly_hours.first() ?? 0` for a default. |
 | `min()`, `max()` | Return an optional minimum or maximum for Int, Float or Str. |
 | `sum()` | Sum Int or Float values. A typed empty list gives zero of the same type. Integer addition wraps like ordinary Ochre addition. |
 | `sort()`, `reverse()`, `unique()`, `push(value)` | Return a new list. Sorting accepts Int, Float or Str. Unique keeps the first occurrence. |
