@@ -145,9 +145,13 @@ pub(super) fn install(
         None
     };
     let path = root.join("ochre.lock");
+    let mut graph = None;
     let mut lock: Lock = match fs::read(&path) {
         Ok(data) => {
-            serde_json::from_slice(&data).map_err(|e| format!("invalid ochre.lock: {e}"))?
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&data).map_err(|e| format!("invalid ochre.lock: {e}"))?;
+            graph = doc.as_object_mut().and_then(|m| m.remove("$packages"));
+            serde_json::from_value(doc).map_err(|e| format!("invalid ochre.lock: {e}"))?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Lock::new(),
         Err(e) => return Err(e.to_string()),
@@ -193,9 +197,13 @@ pub(super) fn install(
     }
     if prior != Some(&pin) {
         lock.insert(name.into(), pin);
+        let mut doc = serde_json::to_value(lock).unwrap();
+        if let Some(g) = graph {
+            doc["$packages"] = g;
+        }
         save(
             &path,
-            &serde_json::to_vec_pretty(&lock).map_err(|e| e.to_string())?,
+            &serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?,
         )?;
     }
     Ok(file)

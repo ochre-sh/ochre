@@ -1,5 +1,5 @@
-pub mod packages;
 pub mod modules;
+pub mod packages;
 mod remote;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +93,16 @@ impl Project {
     pub fn list(&self, update: bool) -> Result<Vec<(String, PathBuf)>, String> {
         let mut result = Vec::new();
         if let Some(table) = self.dependencies()? {
+            let paths = if table.values().any(|v| v.get("package").is_some()) {
+                self.graph(true, update)?
+            } else {
+                Default::default()
+            };
             for name in table.keys() {
+                if let Some(path) = paths.get(name) {
+                    result.push((name.clone(), path.clone()));
+                    continue;
+                }
                 result.push((name.clone(), self.dependency(name, true, update)?));
             }
         }
@@ -117,6 +126,12 @@ impl Project {
                     self.root.join("ochre.toml").display()
                 )
             })?;
+        if spec.get("package").is_some() {
+            return self
+                .graph(online, update)?
+                .remove(alias)
+                .ok_or("missing dependency".into());
+        }
         if spec.get("registry").is_some() && spec.get("path").is_none() {
             return remote::install(&self.root, alias, spec, online, update);
         }

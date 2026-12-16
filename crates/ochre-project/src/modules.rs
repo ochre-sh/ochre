@@ -363,7 +363,9 @@ impl Scope {
             } => {
                 let mut inner = self.clone();
                 for p in params {
-                    if let std::option::Option::Some(t) = &mut p.ty { self.ty(t); }
+                    if let std::option::Option::Some(t) = &mut p.ty {
+                        self.ty(t);
+                    }
                     inner.shadow(&p.name)
                 }
                 if let std::option::Option::Some(t) = return_type {
