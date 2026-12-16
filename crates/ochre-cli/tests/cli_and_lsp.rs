@@ -677,31 +677,25 @@ fn cli_init_refuses_overwrite_preserves_bytes_quotes_paths_and_handles_races() {
     }
 
     // 5. Concurrent init race: two processes targeting same new directory
-    let race_name = "race_proj";
-    let c1 = Command::new(ochre_bin())
-        .current_dir(&dir)
-        .args(["init", race_name])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let c2 = Command::new(ochre_bin())
-        .current_dir(&dir)
-        .args(["init", race_name])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let r1 = c1.wait_with_output().unwrap();
-    let r2 = c2.wait_with_output().unwrap();
-    assert!(
-        r1.status.success() ^ r2.status.success(),
-        "exactly one concurrent init should succeed (r1={}, r2={})",
-        r1.status,
-        r2.status
-    );
-    assert!(dir.join(race_name).join("ochre.toml").is_file());
-    assert!(dir.join(race_name).join("src/main.och").is_file());
+    for attempt in 0..12 {
+        let race_name = format!("race_proj_{attempt}");
+        let start = || Command::new(ochre_bin())
+            .current_dir(&dir)
+            .args(["init", &race_name])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (first, second) = (start(), start());
+        let r1 = first.wait_with_output().unwrap();
+        let r2 = second.wait_with_output().unwrap();
+        assert!(
+            r1.status.success() ^ r2.status.success(),
+            "exactly one concurrent init should succeed: {r1:?}, {r2:?}"
+        );
+        assert!(dir.join(&race_name).join("ochre.toml").is_file());
+        assert!(dir.join(&race_name).join("src/main.och").is_file());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

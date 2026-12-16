@@ -831,7 +831,7 @@ fn init_project(name: Option<String>) -> ExitCode {
     let mut created_dirs = Vec::new();
     let mut created_files = Vec::new();
 
-    if let Err(e) = create_dir_tracking(&src_dir, &mut created_dirs) {
+    if let Err(e) = create_dir_tracking(&dir, &mut created_dirs) {
         rollback_init(&created_files, &created_dirs);
         eprintln!("error: could not create project directory: {e}");
         return ExitCode::FAILURE;
@@ -860,6 +860,13 @@ fn init_project(name: Option<String>) -> ExitCode {
     if let Err(e) = write_exclusive(&manifest_path, &manifest, &mut created_files) {
         rollback_init(&created_files, &created_dirs);
         eprintln!("error: could not create `{}`: {e}", manifest_path.display());
+        return ExitCode::FAILURE;
+    }
+    // Claim the manifest before creating src. Otherwise a losing initializer can
+    // roll back an empty src directory while the winner is preparing main.och.
+    if let Err(e) = create_dir_tracking(&src_dir, &mut created_dirs) {
+        rollback_init(&created_files, &created_dirs);
+        eprintln!("error: could not create source directory: {e}");
         return ExitCode::FAILURE;
     }
     if let Err(e) = write_exclusive(&main_path, &main_och, &mut created_files) {
