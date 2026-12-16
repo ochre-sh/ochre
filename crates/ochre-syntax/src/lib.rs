@@ -430,6 +430,7 @@ fn main() {
                             .fields
                             .iter()
                             .map(|f| FieldDef {
+                                default: f.default.as_ref().map(norm_expr),
                                 name: f.name.clone(),
                                 ty: norm_type(&f.ty),
                                 span: norm_span(),

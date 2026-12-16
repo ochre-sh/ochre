@@ -190,8 +190,12 @@ impl<'a> Formatter<'a> {
                 for f in &s.fields {
                     self.emit_comments_before(f.span.start, 1);
                     self.indent(1);
-                    self.out
-                        .push_str(&format!("{}: {},", f.name, fmt_type(&f.ty)));
+                    self.out.push_str(&format!("{}: {}", f.name, fmt_type(&f.ty)));
+                    if let Some(default) = &f.default {
+                        self.out.push_str(" = ");
+                        self.fmt_expr(default, 1);
+                    }
+                    self.out.push(',');
                     self.emit_trailing_comment(f.span.end);
                     self.out.push('\n');
                 }

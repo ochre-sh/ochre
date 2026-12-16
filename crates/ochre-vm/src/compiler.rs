@@ -897,6 +897,21 @@ fn compile_with_options(
 
     let mut script_compiler = FnCompiler::new(true, &mut extra_fns, base_fn_count, &float_sum);
 
+    // Register literal templates before user code, including forward references.
+    for item in &program.items {
+        let Item::Struct(def) = item else { continue };
+        let mut names = Vec::new();
+        for field in &def.fields {
+            if let Some(value) = &field.default {
+                script_compiler.compile_expr(value);
+                names.push(field.name.clone());
+            }
+        }
+        if !names.is_empty() || repl_mode {
+            script_compiler.chunk.emit(Op::DefineDefaults(def.name.clone(), names), def.span);
+        }
+    }
+
     // Top-level statements always execute in source order.
     // In REPL mode only, keep the last expression's value for interactive display.
     let mut has_tail = false;

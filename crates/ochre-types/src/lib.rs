@@ -215,6 +215,7 @@ struct VarInfo {
 
 #[derive(Debug, Clone)]
 struct StructInfo {
+    defaults: HashSet<String>,
     fields: HashMap<String, Type>,
 }
 
@@ -785,6 +786,7 @@ impl TypeChecker {
                         self.structs.insert(
                             s.name.clone(),
                             StructInfo {
+                                defaults: HashSet::new(),
                                 fields: HashMap::new(),
                             },
                         );
@@ -835,9 +837,20 @@ impl TypeChecker {
                         .get(&s.name)
                         .is_some_and(|&(k, sp)| k == "struct" && sp == s.name_span);
                     let mut fields = HashMap::new();
+                    let mut defaults = HashSet::new();
                     let mut field_spans: HashMap<String, Span> = HashMap::new();
                     for f in &s.fields {
                         let ty = self.resolve_type(&f.ty);
+                        if let Some(value) = &f.default {
+                            let found = self.check_expr(value);
+                            if self.unify(&ty, &found).is_err() {
+                                self.diagnostics.push(Diagnostic::error(
+                                    format!("default for `{}.{}` expects `{ty}`, found `{found}`", s.name, f.name),
+                                    value.span,
+                                ));
+                            }
+                            defaults.insert(f.name.clone());
+                        }
                         if let Some(&prev_span) = field_spans.get(&f.name) {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -858,7 +871,7 @@ impl TypeChecker {
                         }
                     }
                     if is_primary {
-                        self.structs.insert(s.name.clone(), StructInfo { fields });
+                        self.structs.insert(s.name.clone(), StructInfo { fields, defaults });
                     }
                 }
                 Item::Enum(e) => {
@@ -1979,7 +1992,7 @@ impl TypeChecker {
                     }
                 }
                 for req in sinfo.fields.keys() {
-                    if !seen.contains_key(req) {
+                    if !seen.contains_key(req) && !sinfo.defaults.contains(req) {
                         self.diagnostics.push(Diagnostic::error(
                             format!("missing field `{req}` in struct `{name}`"),
                             expr.span,

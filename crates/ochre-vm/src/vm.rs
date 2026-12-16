@@ -49,6 +49,7 @@ struct CallFrame {
 pub struct Vm {
     pub globals: HashMap<String, Value>,
     functions: Vec<CompiledFn>,
+    defaults: HashMap<String, BTreeMap<String, Value>>,
     stack: Vec<Value>,
     script_args: Vec<String>,
     allow_exit: bool,
@@ -69,6 +70,7 @@ impl Vm {
         Self {
             globals,
             functions: Vec::new(),
+            defaults: HashMap::new(),
             stack: Vec::with_capacity(256),
             script_args,
             allow_exit: true,
@@ -121,6 +123,7 @@ impl Vm {
         Self {
             globals: self.globals.clone(),
             functions: self.functions.clone(),
+            defaults: self.defaults.clone(),
             stack: Vec::with_capacity(64),
             script_args: self.script_args.clone(),
             allow_exit: false,
@@ -525,13 +528,16 @@ impl Vm {
                     }
                     self.stack.push(Value::Map(Arc::new(map)));
                 }
+                Op::DefineDefaults(name, names) => {
+                    let start = self.stack.len().saturating_sub(names.len());
+                    let fields = names.into_iter().zip(self.stack.drain(start..)).collect();
+                    self.defaults.insert(name, fields);
+                }
                 Op::MakeStruct(name, field_names) => {
                     let start = self.stack.len().saturating_sub(field_names.len());
-                    let vals: Vec<Value> = self.stack.drain(start..).collect();
-                    let mut fields = BTreeMap::new();
-                    for (k, v) in field_names.into_iter().zip(vals.into_iter()) {
-                        fields.insert(k, v);
-                    }
+                    // Clone the template using Value's copy-on-write collection semantics.
+                    let mut fields = self.defaults.get(&name).cloned().unwrap_or_default();
+                    fields.extend(field_names.into_iter().zip(self.stack.drain(start..)));
                     self.stack
                         .push(Value::Struct(Arc::new(StructVal { name, fields })));
                 }

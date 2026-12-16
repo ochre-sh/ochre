@@ -236,8 +236,20 @@ impl Parser {
             let (f_name, f_span) = self.expect_ident("field name")?;
             self.expect(&TokenKind::Colon)?;
             let ty = self.parse_type()?;
-            let span = f_span.merge(ty.span);
+            let default = if self.eat(&TokenKind::Eq) {
+                let value = self.parse_expr()?;
+                if !is_field_default(&value) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "a field default must be a literal value", value.span,
+                    ).with_help("pass computed values explicitly when creating the struct"));
+                }
+                Some(value)
+            } else {
+                None
+            };
+            let span = f_span.merge(default.as_ref().map_or(ty.span, |e| e.span));
             fields.push(FieldDef {
+                default,
                 name: f_name,
                 ty,
                 span,
@@ -1412,6 +1424,20 @@ impl Parser {
                 }
             }
         }
+    }
+}
+
+// Defaults are constant data. Restrict them at parse time so the untyped REPL
+// and the checked compiler have the same rules about captures and side effects.
+fn is_field_default(expr: &Expr) -> bool {
+    use ExprKind::*;
+    match &expr.kind {
+        Bool(_) | Int(_) | Float(_) | Str(_) | RawStr(_) | None => true,
+        Unary { op: UnaryOp::Neg, expr } => matches!(expr.kind, Int(_) | Float(_)),
+        Some(value) | Ok(value) | Err(value) => is_field_default(value),
+        List(items) => items.iter().all(is_field_default),
+        Map(entries) => entries.iter().all(|(k, v)| is_field_default(k) && is_field_default(v)),
+        _ => false,
     }
 }
 

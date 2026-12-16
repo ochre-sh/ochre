@@ -175,6 +175,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn field_defaults_are_typed_overridable_and_independent() {
+        let src = r#"struct User {
+    name: String,
+    active: Bool = true,
+    tags: List<Int> = [1],
+    note: String? = None,
+    role: String = "member",
+    score: Int = -1,
+}
+let name = "Ama"
+var a = User { name }
+a.tags[0] = 9
+let b = User { name: "Kofi", active: false }
+say(a.active)
+say(b.active)
+say(b.tags)
+say(b.note ?? b.role)
+say(b.score)
+struct Empty { data: Map<Str, Int> = #{} }
+say(Empty {}.data.len())"#;
+        let formatted = ochre_syntax::format_source(src).unwrap();
+        assert_eq!(ochre_syntax::format_source(&formatted).unwrap(), formatted);
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(&formatted)).unwrap();
+        assert_eq!(r["output"], "true\nfalse\n[1]\nmember\n-1\n0\n", "{r}");
+        for bad in [
+            "struct P { x: Int = false }",
+            "struct P { x: Bool = true, y: Int }\nP {}",
+            "struct P { x: Int = 1 }\nP { x: false }",
+            "struct P { x: Int = 1 }\nP { x: 2, x: 3 }",
+            "struct P { x: Int = 1 }\nP { y: 1 }",
+            "struct P { x: Int = say(42) }",
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(bad)).unwrap();
+            assert_eq!(r["ok"], false, "{bad}: {r}");
+        }
+    }
+
+    #[test]
     fn string_alias_preserves_legacy_types_and_spelling() {
         let source = r#"fn echo(s: String) -> Str { return s }
 let words: List<String> = [echo("Hi")]

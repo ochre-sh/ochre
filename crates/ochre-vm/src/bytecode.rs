@@ -35,6 +35,7 @@ pub enum Op {
     // Collections & ADTs
     MakeList(usize),
     MakeMap(usize),
+    DefineDefaults(String, Vec<String>),
     MakeStruct(String, Vec<String>),
     MakeEnum(String, String, usize),
     MakeSome,

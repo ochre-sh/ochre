@@ -66,6 +66,7 @@ pub struct FieldInit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef {
+    pub default: Option<Expr>,
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,
