@@ -1,0 +1,6 @@
+let name = "Ama"
+println("Hello, {name}!")
+
+let prices = [10, 12, 15]
+let pairs = map(prices, (price) => price * 2)
+println(pairs)

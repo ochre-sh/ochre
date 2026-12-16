@@ -1,8 +1,21 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.6` (Developer Preview)
+> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.7` (Developer Preview)
 
-**Ochre** (`.och`) combines the clean ergonomics of TypeScript and Go with Rust-grade safety, colorless concurrency, and pure-Rust Cranelift native compilation — all inside a single binary.
+**Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
+
+## Your first script
+
+Save this as `hello.och` and run `ochre hello.och`. Top-level statements run in order. You can add a `main` function later.
+
+```ochre
+let name = "Ama"
+println("Hello, {name}!")
+```
+
+The output is `Hello, Ama!`. Change the name, then try [doubling a list of prices](examples/first_steps.och). The compiler infers the callback parameter type from the list.
+
+**Development preview.** On this branch, `User { name }` means `User { name: name }`. Use the explicit form on alpha.7. Run `ochre build-info` on a development build to see the source revision and target. The revision identifies HEAD and excludes uncommitted edits. See the [next alpha plan](NEXT-ALPHA.md).
 
 ---
 
@@ -19,8 +32,6 @@
 ## Quick Taste
 
 ```ochre
-import "./math_lib.och"
-
 struct User {
     name: Str,
     age: Int,
@@ -85,7 +96,7 @@ Both installers verify downloaded archives against `SHA256SUMS.txt` (failing clo
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
 
 # Or pin a specific release version:
-curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.6 sh
+curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.7 sh
 ```
 
 **Windows (PowerShell):**
@@ -93,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OC
 irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 
 # Or pin a specific release version:
-$env:OCHRE_VERSION="v0.1.0-alpha.6"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
+$env:OCHRE_VERSION="v0.1.0-alpha.7"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)
