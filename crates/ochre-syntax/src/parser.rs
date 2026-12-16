@@ -89,7 +89,19 @@ impl Parser {
             {
                 self.parse_named_test().map(Item::Fn)
             }
-            TokenKind::Import => self.parse_import(),
+            TokenKind::Ident(word) if word=="export" && self.tokens.get(self.pos+1).is_some_and(|t| !t.preceded_by_newline && matches!(t.kind,TokenKind::Fn|TokenKind::Enum|TokenKind::Struct)) => {
+                let start=self.bump().span;
+                let mut item=self.parse_item()?;
+                match &mut item {
+                    Item::Fn(f)=>{ f.exported=true; f.span=start.merge(f.span); }
+                    Item::Struct(f)=>{ f.exported=true; f.span=start.merge(f.span); }
+                    Item::Enum(f)=>{ f.exported=true; f.span=start.merge(f.span); }
+                    _=>unreachable!()
+                }
+                Some(item)
+            }
+            TokenKind::Ident(word) if word=="from" && self.tokens.get(self.pos+1).is_some_and(|t|!t.preceded_by_newline && matches!(t.kind,TokenKind::Str(_)|TokenKind::RawStr(_))) => self.parse_import(true),
+            TokenKind::Import => self.parse_import(false),
             TokenKind::Fn => self.parse_fn(None).map(Item::Fn),
             TokenKind::Struct => self.parse_struct().map(Item::Struct),
             TokenKind::Enum => self.parse_enum().map(Item::Enum),
@@ -114,6 +126,7 @@ impl Parser {
         };
         let body = self.parse_block()?;
         Some(FnDef {
+            exported: false,
             // Unspellable as an identifier, and local to the declaring file.
             name: format!("test#{}#{text}", start.file_id),
             test_label: Some(text),
@@ -126,15 +139,24 @@ impl Parser {
         })
     }
 
-    fn parse_import(&mut self) -> Option<Item> {
-        let start = self.expect(&TokenKind::Import)?.span;
+    fn parse_import(&mut self, selective: bool) -> Option<Item> {
+        let start = self.bump().span;
         let tok = self.peek().clone();
         if let TokenKind::Str(path) | TokenKind::RawStr(path) = tok.kind {
             self.bump();
-            Some(Item::Import {
-                path,
-                span: start.merge(tok.span),
-            })
+            let mut names=Vec::new();
+            let mut alias=None;
+            if selective {
+                self.expect(&TokenKind::Import)?;
+                loop {
+                    names.push(self.expect_ident("exported name")?.0);
+                    if !self.eat(&TokenKind::Comma) {break;}
+                }
+            } else if !self.peek().preceded_by_newline && matches!(self.peek_kind(),TokenKind::Ident(n) if n=="as") {
+                self.bump();
+                alias=Some(self.expect_ident("module alias")?.0);
+            }
+            Some(Item::Import {path, alias, names, span:start.merge(self.tokens[self.pos-1].span)})
         } else {
             self.diagnostics.push(
                 Diagnostic::error("expected string path after `import`", tok.span)
@@ -216,6 +238,7 @@ impl Parser {
         };
         let span = start.merge(body.span);
         Some(FnDef {
+            exported: false,
             test_label: None,
             expression_body,
             name,
@@ -260,6 +283,7 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some(StructDef {
+            exported: false,
             name,
             name_span,
             fields,
@@ -296,6 +320,7 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some(EnumDef {
+            exported: false,
             name,
             name_span,
             variants,

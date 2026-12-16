@@ -183,7 +183,7 @@ fn load_module_recursive(
 
     for item in program.items {
         match item {
-            Item::Import { path, span } => {
+            Item::Import { path, span, .. } => {
                 let import_path = ochre_project::resolve(base_dir, &path).and_then(|target| {
                     if target.is_file() { Ok(target) } else {
                         Err(format!("could not read imported file `{}`", target.display()))

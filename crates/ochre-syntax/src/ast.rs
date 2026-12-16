@@ -7,7 +7,7 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    Import { path: String, span: Span },
+    Import { path: String, alias: Option<String>, names: Vec<String>, span: Span },
     Fn(FnDef),
     Struct(StructDef),
     Enum(EnumDef),
@@ -31,6 +31,7 @@ pub struct ClosureParam {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub exported: bool,
     pub test_label: Option<String>,
     pub expression_body: bool,
     pub name: String,
@@ -50,6 +51,7 @@ pub struct Param {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDef {
+    pub exported: bool,
     pub name: String,
     pub name_span: Span,
     pub fields: Vec<FieldDef>,
@@ -74,6 +76,7 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDef {
+    pub exported: bool,
     pub name: String,
     pub name_span: Span,
     pub variants: Vec<VariantDef>,

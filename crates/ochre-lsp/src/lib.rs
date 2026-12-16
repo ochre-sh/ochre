@@ -510,7 +510,7 @@ fn load_imported_module(
     let mut local_items = Vec::new();
     for item in prog.items {
         match item {
-            Item::Import { path, span } => {
+            Item::Import { path, span, .. } => {
                 load_imported_module(
                     ws,
                     &match resolve_module(ws, base_dir, &path, recorded_deps) {
@@ -575,7 +575,7 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
     let mut local_items = Vec::new();
     for item in root_prog.items {
         match item {
-            Item::Import { path, span } => {
+            Item::Import { path, span, .. } => {
                 if let Some(ref rp) = root_path {
                     let base = rp.parent().unwrap_or_else(|| Path::new("."));
                     load_imported_module(

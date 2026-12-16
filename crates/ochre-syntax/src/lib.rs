@@ -396,6 +396,7 @@ fn main() {
         }
         fn norm_fn(f: &FnDef) -> FnDef {
             FnDef {
+                exported: f.exported,
                 test_label: f.test_label.clone(),
                 expression_body: f.expression_body,
                 name: f.name.clone(),
@@ -419,12 +420,14 @@ fn main() {
                 .items
                 .iter()
                 .map(|i| match i {
-                    Item::Import { path, .. } => Item::Import {
+                    Item::Import { path, alias, names, .. } => Item::Import {
+                        alias:alias.clone(), names:names.clone(),
                         path: path.clone(),
                         span: norm_span(),
                     },
                     Item::Fn(f) => Item::Fn(norm_fn(f)),
                     Item::Struct(s) => Item::Struct(StructDef {
+                        exported:s.exported,
                         name: s.name.clone(),
                         name_span: norm_span(),
                         fields: s
@@ -440,6 +443,7 @@ fn main() {
                         span: norm_span(),
                     }),
                     Item::Enum(e) => Item::Enum(EnumDef {
+                        exported:e.exported,
                         name: e.name.clone(),
                         name_span: norm_span(),
                         variants: e
@@ -587,4 +591,18 @@ fn main() {
             assert_eq!(formatted, twice, "formatter not idempotent:\n{formatted}");
         }
     }
+}
+
+#[test]
+fn module_syntax_roundtrip(){
+    let src=r#"import "@alpha" as a
+from "@other" import first, second
+export fn result() => a.calculate()
+export struct Record { n: Int }
+export enum Mode { On, Off }"#;
+    let formatted=format_source(src).unwrap();
+    for token in ["import \"@alpha\" as a","from \"@other\" import first, second","export fn","export struct","export enum"] {
+        assert!(formatted.contains(token),"{formatted}");
+    }
+    assert_eq!(format_source(&formatted).unwrap(),formatted);
 }

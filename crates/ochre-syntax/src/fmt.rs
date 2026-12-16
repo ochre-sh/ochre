@@ -164,11 +164,16 @@ impl<'a> Formatter<'a> {
     }
 
     fn fmt_item(&mut self, item: &Item) {
+        if match item {Item::Fn(f)=>f.exported, Item::Struct(f)=>f.exported, Item::Enum(f)=>f.exported,_=>false} {
+            self.out.push_str("export ");
+        }
         match item {
-            Item::Import { path, .. } => {
-                self.out.push_str("import \"");
+            Item::Import { path, alias, names, .. } => {
+                self.out.push_str(if names.is_empty() {"import \""} else {"from \""});
                 self.out.push_str(&escape_double_quoted_str(path));
                 self.out.push('"');
+                if let Some(alias)=alias { self.out.push_str(&format!(" as {alias}")); }
+                if !names.is_empty(){self.out.push_str(&format!(" import {}",names.join(", ")));}
             }
             Item::Impl(imp) => {
                 self.out.push_str(&format!("impl {} {{\n", imp.target));
