@@ -174,6 +174,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn string_methods_are_checked_and_unicode_aware() {
+        let src = r#"let original = "  Café "
+let text = original
+    .trim()
+    .lower()
+say(text.upper())
+say(text.len())
+say(text.replace("é", "e").contains("cafe"))
+say(text.split("f"))
+say("".is_empty())
+say(original)"#;
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(src)).unwrap();
+        assert_eq!(r["output"], "CAFÉ\n4\ntrue\n[ca, é]\ntrue\n  Café \n", "{r}");
+        for bad in [r#""a".replace("a")"#, r#""a".split(1)"#, r#""a".oops()"#] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(bad)).unwrap();
+            assert_eq!(r["phase"], "typecheck", "{r}");
+        }
+    }
+
+    #[test]
     fn short_callbacks_keep_inference_and_capture() {
         let source = "let k = 3\nsay(map([1, 2], n => n * k))\nsay(filter([1, 2], (n) => n > 1))";
         let formatted = ochre_syntax::format_source(source).unwrap();

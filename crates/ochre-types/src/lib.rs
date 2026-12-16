@@ -1,3 +1,5 @@
+mod methods;
+
 use ochre_diagnostics::{Diagnostic, Span};
 use ochre_syntax::ast::*;
 use std::collections::{HashMap, HashSet};
@@ -1753,6 +1755,13 @@ impl TypeChecker {
                 // Method call: `obj.method(args...)`
                 if let ExprKind::Field { object, field } = &callee.kind {
                     let obj_ty = self.check_expr(object);
+                    if matches!(obj_ty, Type::Str) {
+                        let ty = self.check_value_method(&obj_ty, field, args, expr.span);
+                        return (ty, ControlFlow::Fallthrough);
+                    }
+                    if obj_ty == Type::Error {
+                        return (Type::Error, ControlFlow::Fallthrough);
+                    }
                     if let Type::Struct(ref sname) = obj_ty {
                         self.infer_signature(&format!("{sname}::{field}"), callee.span);
                         if let Some((params, ret)) =

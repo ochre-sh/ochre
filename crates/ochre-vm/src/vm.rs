@@ -795,6 +795,24 @@ impl Vm {
                     let mut args: Vec<Value> = self.stack.drain(args_start..).collect();
                     let receiver = self.pop(span)?;
                     match &receiver {
+                        Value::Str(text) => {
+                            let result = match (method_name.as_str(), args.as_slice()) {
+                                ("upper", []) => Value::Str(Arc::new(text.to_uppercase())),
+                                ("lower", []) => Value::Str(Arc::new(text.to_lowercase())),
+                                ("is_empty", []) => Value::Bool(text.is_empty()),
+                                ("replace", [Value::Str(from), Value::Str(to)]) => {
+                                    Value::Str(Arc::new(text.replace(from.as_str(), to.as_str())))
+                                }
+                                ("trim" | "len", []) | ("contains" | "split", [_]) => {
+                                    args.insert(0, receiver);
+                                    self.call_native_builtin(&method_name, args, span, stdout)?
+                                }
+                                _ => return Err(ExecStop::error(
+                                    format!("invalid string method call `{method_name}`"), span,
+                                )),
+                            };
+                            self.stack.push(result);
+                        }
                         Value::Struct(s) => {
                             let mangled = format!("{}::{method_name}", s.name);
                             let fn_id = match self.globals.get(&mangled) {
