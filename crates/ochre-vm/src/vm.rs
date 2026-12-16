@@ -468,10 +468,20 @@ impl Vm {
                         }
                     }
                 }
-                Op::Eq => {
+                Op::Eq | Op::AssertEq => {
                     let b = self.pop(span)?;
                     let a = self.pop(span)?;
-                    self.stack.push(Value::Bool(a == b));
+                    let equal = a == b;
+                    // Only enrich a real builtin assertion. A local binding named
+                    // assert still receives the comparison as an ordinary Bool.
+                    if !equal && matches!(op, Op::AssertEq)
+                        && matches!(self.stack.last(), Some(Value::NativeFn(n)) if n == "assert")
+                    {
+                        return Err(ExecStop::error(
+                            format!("assertion failed: expected {b}, received {a}"), span,
+                        ));
+                    }
+                    self.stack.push(Value::Bool(equal));
                 }
                 Op::Neq => {
                     let b = self.pop(span)?;

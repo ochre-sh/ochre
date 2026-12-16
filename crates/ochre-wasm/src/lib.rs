@@ -175,6 +175,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equality_assertions_dont_repeat_operands_or_override_local_functions() {
+        let src = r#"fn value(n: Int) -> Int { say(n); return n }
+assert(value(1) == value(2))"#;
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(src)).unwrap();
+        assert_eq!(r["output"], "1\n2\n");
+        assert!(r["error"].as_str().unwrap().contains("expected 2, received 1"));
+        let local = "let assert = (ok: Bool) => say(ok)\nassert(1 == 2)";
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(local)).unwrap();
+        assert_eq!(r["output"], "false\n", "{r}");
+    }
+
+    #[test]
     fn diagnostics_show_source_spellings_and_repairs() {
         for (src, expected) in [
             ("say(42", "expected `)`, found end of file"),

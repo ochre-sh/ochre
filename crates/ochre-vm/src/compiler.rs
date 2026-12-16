@@ -513,6 +513,17 @@ impl<'a> FnCompiler<'a> {
                     return;
                 }
                 self.compile_expr(callee);
+                if let (ExprKind::Ident(name), [arg]) = (&callee.kind, args.as_slice()) {
+                    if let ("assert", ExprKind::Binary { op: BinaryOp::Eq, left, right }) =
+                        (name.as_str(), &arg.kind)
+                    {
+                        self.compile_expr(left);
+                        self.compile_expr(right);
+                        self.chunk.emit(Op::AssertEq, expr.span);
+                        self.chunk.emit(Op::Call(1), expr.span);
+                        return;
+                    }
+                }
                 for a in args {
                     self.compile_expr(a);
                 }

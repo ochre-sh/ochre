@@ -23,6 +23,7 @@ pub enum Op {
     Neg,
     Not,
     Eq,
+    AssertEq,
     Neq,
     Lt,
     LtEq,
