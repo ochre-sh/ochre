@@ -238,19 +238,30 @@ say(size())
 
 Use `import "team" as staff` to call `staff.size()`. Functions, structs and enums are private until exported. To migrate an alpha.7 project, mark its public declarations with `export`, switch callers to qualified or selective imports, set the edition and run `ochre check`. Projects without an edition keep merged imports.
 
-## Install a published package
+## Install an official package
 
-The registry is in local testing. Set `export OCHRE_REGISTRY=http://127.0.0.1:8787` for a running local server. The planned default is `https://packages.ochrelang.org`. These commands assume a publisher has uploaded `elorm/team` version 1.0.0 with a public `size` function.
+[slug](https://packages.ochrelang.org/package/slug) turns a title into a short URL segment. You can install it without an account. Start in a fresh directory with the alpha.8 CLI.
 
 ```sh
-ochre add elorm/team --as staff --version '^1'
-ochre deps
-ochre run
-ochre update
-ochre remove staff
+ochre init journal
+cd journal
+ochre add slug
 ```
 
-Before running, put `import "@staff"` and then `say(staff.size())` in your entry file. Remove those lines when removing the dependency. The alias is local. The corresponding entry under `[dependencies]` is `staff = { package = "elorm/team", version = "^1" }`.
+Replace the contents of `src/main.och` with the following.
+
+```ochre
+import "@slug"
+
+say(slug.make("Hello, Ochre 8!"))
+say(slug.is_valid("hello-ochre-8"))
+```
+
+Run `ochre run`. The first line prints `hello-ochre-8` and the second prints `true`.
+
+The package keeps ASCII letters and digits, converts letters to lowercase and joins words with a hyphen. A title with no ASCII letters or digits produces an empty string. Check for empty results and duplicates before saving URLs.
+
+For a shorter call, use `from "@slug" import make` and call `make("Hello, Ochre 8!")`. If a project already uses the name `slug`, install with `ochre add slug --as urls --version '^1'` and call `urls.make` after `import "@urls"`. The version range `^1` accepts compatible 1.x releases.
 
 Ochre chooses one compatible version per package across all dependency paths. If two packages require incompatible major versions, update their requirements or choose compatible releases. Aliases resolve naming conflicts only. Commit `ochre.lock` and ignore `.ochre/`. Review changes after updating. Cached locked builds can run offline. Withdrawn versions remain available to existing locks and are skipped during fresh resolution.
 
