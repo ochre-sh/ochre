@@ -4,7 +4,7 @@ This is a development plan. The published language and playground remain pinned 
 
 ## 1. Write less, learn one rule at a time
 
-Start with a top-level greeting, then change a variable, transform a list and build a record. Show working output at each step. Keep println because it already describes a line of output and leaves log available for application code. Keep fn main for projects. Teach existing callback inference before introducing more syntax.
+Start with a top-level greeting, then change a variable, transform a list and build a record. Show working output at each step. Teach `say` for line output and preserve `println` for compatibility. Keep `fn main` for projects. See the [alpha.8 syntax guide](ALPHA8.md). Teach existing callback inference before introducing more syntax.
 
 Allow User { name } where User { name: name } works. Use lexical lookup and the existing type checks. Preserve both spellings in fmt. Point at the actual field names for duplicates and offer actionable help for common mistakes. Check explicit and short forms together in the VM, formatter, checker and development WASM. Gate promotion on editor grammar support.
 

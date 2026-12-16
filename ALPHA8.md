@@ -1,0 +1,95 @@
+# Writing Ochre in the alpha.8 preview
+
+This guide covers the development branch. The installed alpha.7 CLI and published playground still use the previous syntax. Build the preview from the repository root and try the [shopping cart](examples/alpha8.och).
+
+```sh
+cargo build --release -p ochre-cli
+./target/release/ochre build-info
+./target/release/ochre examples/alpha8.och
+./target/release/ochre test examples/alpha8.och
+```
+
+## Write a line
+
+```ochre
+let name = "Ama"
+say("Hello, {name}!")
+```
+
+This prints `Hello, Ama!` followed by a newline. Scripts can start at the top of the file. If you also define `fn main()`, Ochre runs it after the top-level statements.
+
+| Call | Output |
+| --- | --- |
+| `say("Hi")` | Hi followed by a newline |
+| `println("Hi")` | The same line, also works on alpha.7 |
+| `print("Hi")` | Hi without a newline |
+| `eprintln("Hi")` | Hi followed by a newline on standard error |
+
+Use `say("")` for a blank line. Existing functions and local bindings named `say` take precedence. You can still call `println` inside your own `say`.
+
+## Name a calculation
+
+```ochre
+fn double(n: Int) => n * 2
+fn greet(name: Str) => "Hi, {name}!"
+
+say(double(6))
+say(greet("Ama"))
+```
+
+The expression after `=>` supplies the result. The compiler infers the return type. Keep the parameter types. A recursive function needs an explicit return type, as in `fn factorial(n: Int) -> Int => if n <= 1 { 1 } else { n * factorial(n - 1) }`. An annotation can also break a long chain of forward references. Ordinary functions with braces keep their alpha.7 rules.
+
+## Work with a list
+
+```ochre
+let prices = [10, 12, 15]
+let total = prices
+    .filter(price => price >= 12)
+    .map(price => price * 2)
+    .sum()
+
+say(total)
+```
+
+This prints `54`. A dot at the start of a line continues the preceding expression. Keep parentheses around typed or multiple callback parameters, such as `(n: Int) => n * 2` or `(acc, n) => acc + n`. Existing calls such as `map(prices, (n) => n * 2)` still work.
+
+| Methods | Behavior |
+| --- | --- |
+| `len()`, `is_empty()`, `contains(value)` | Query a list, string or map. Maps check keys. |
+| `first()`, `last()`, `find(predicate)` | Return an optional value. Use `prices.first() ?? 0` for a default. |
+| `min()`, `max()` | Return an optional minimum or maximum for Int, Float or Str. |
+| `sum()` | Sum Int or Float values. A typed empty list gives zero of the same type. Integer addition wraps like ordinary Ochre addition. |
+| `sort()`, `reverse()`, `unique()`, `push(value)` | Return a new list. Sorting accepts Int, Float or Str. Unique keeps the first occurrence. |
+| `map(callback)`, `filter(predicate)` | Return a transformed or filtered list. Each step produces a list. |
+| `any(predicate)`, `all(predicate)` | Stop when the answer is known. On an empty list they return false and true respectively. |
+| `reduce(initial, callback)` | Combine elements from left to right using the accumulator and current element. |
+
+## Clean up text
+
+```ochre
+let label = "  Mango Juice  ".trim().lower()
+say(label.replace("mango", "lime"))
+say(label.split(" "))
+```
+
+Output is `lime juice` and then `[mango, juice]`. Strings also support `upper()`, `contains(text)`, `is_empty()` and `len()`. Length counts Unicode scalar values. String operations leave the original intact.
+
+## Build a record and test it
+
+```ochre
+struct User { name: Str }
+
+fn user(name: Str) => User { name }
+
+test "keeps the supplied name" {
+    assert(user("Ama").name == "Ama")
+}
+```
+
+`User { name }` reads the nearest binding named `name`. The explicit spelling `User { name: name }` works on both versions. You can mix short and explicit fields.
+
+Run `ochre test file.och` to discover named blocks and legacy `fn test_*()` functions declared in that file. Names must be unique within the file. Use a literal label and an explicit assertion. For `assert(actual == expected)`, the VM reports both values on failure. Normal script execution skips named tests.
+
+## Compatibility and targets
+
+Use the VM for the full example. The development WASM runtime supports the new expressions and methods. The test runner is a CLI feature. Native builds support `say` and expression functions within the existing primitive subset. Collection methods, string methods and structs remain VM features. Projects targeting the published alpha.7 tools should keep the older spellings until they upgrade.

@@ -15,7 +15,7 @@ println("Hello, {name}!")
 
 The output is `Hello, Ama!`. Change the name, then try [doubling a list of prices](examples/first_steps.och). The compiler infers the callback parameter type from the list.
 
-**Development preview.** On this branch, `User { name }` means `User { name: name }`. Use the explicit form on alpha.7. Run `ochre build-info` on a development build to see the source revision and target. The revision identifies HEAD and excludes uncommitted edits. See the [next alpha plan](NEXT-ALPHA.md).
+**Alpha.8 development preview.** Try `say("Hello, Ochre!")` with the CLI built from this branch. It writes a line just like `println`. Read the [syntax guide](ALPHA8.md), run the [shopping cart example](examples/alpha8.och), or review the [next alpha plan](NEXT-ALPHA.md). Use `ochre build-info` to identify the source revision and target. The revision identifies HEAD and excludes uncommitted edits.
 
 ---
 
