@@ -623,9 +623,10 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
                     ));
                 };
 
-                if name == "print" || name == "println" || name == "eprintln" {
+                let say = name == "say" && !self.funcs.contains_key(name);
+                if say || name == "print" || name == "println" || name == "eprintln" {
                     let is_err = name == "eprintln";
-                    let is_ln = name == "println" || is_err;
+                    let is_ln = say || name == "println" || is_err;
                     if let Some(arg) = args.first() {
                         let (vopt, ty) = self.lower_expr(arg)?;
                         if self.terminated {
@@ -1884,6 +1885,12 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn say_prints_lines_and_preserves_user_functions() {
+        assert_vm_matches_aot("say_lines", "say(42)\nprintln(42)", "42\n42\n");
+        assert_vm_matches_aot("own_say", "fn say(n: Int) -> Int { return n + 1 }\nprintln(say(2))", "3\n");
+    }
 
     #[test]
     fn compiles_fib_to_native_object() {

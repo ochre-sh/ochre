@@ -174,6 +174,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn say_and_println_share_output() {
+        let source = "say([1, 2])\nprintln([1, 2])\nprint(1)\nsay(true)";
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(source)).unwrap();
+        assert_eq!(r["output"], "[1, 2]\n[1, 2]\n1true\n", "{r}");
+    }
+
+    #[test]
     fn shorthand_reads_the_nearest_binding() {
         let source = r#"struct User { name: Str, age: Int }
 let name = "Ada"

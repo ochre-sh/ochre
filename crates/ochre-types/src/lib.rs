@@ -739,6 +739,9 @@ impl TypeChecker {
         let mut fn_decls: HashMap<String, Span> = HashMap::new();
         let mut method_decls: HashMap<(String, String), Span> = HashMap::new();
 
+        // Alpha.7 programs may already declare say. Register it after reserving legacy names.
+        self.functions.insert("say".into(), (vec![Type::Any], Type::Void));
+
         // Pass 1: register struct & enum names (rejecting duplicates, cross-kind collisions, and reserved built-in types)
         for item in &program.items {
             match item {

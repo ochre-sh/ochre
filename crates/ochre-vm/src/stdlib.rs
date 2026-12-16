@@ -15,7 +15,7 @@ pub fn call_native(
             }
             Ok(Value::Void)
         }
-        "println" => {
+        "println" | "say" => {
             if let Some(v) = args.first() {
                 writeln!(stdout, "{v}").map_err(|e| e.to_string())?;
             } else {
@@ -413,6 +413,7 @@ pub fn ochre_to_json(val: &Value) -> serde_json::Value {
 pub const BUILTIN_NAMES: &[&str] = &[
     "print",
     "println",
+    "say",
     "len",
     "str",
     "int",
