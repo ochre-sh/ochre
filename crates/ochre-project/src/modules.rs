@@ -61,6 +61,26 @@ impl Modules {
                 })
                 .map_err(|e| Diagnostic::error(e, span))?;
                 let child = child.canonicalize().unwrap_or(child);
+                if let Some(root) = file
+                    .ancestors()
+                    .find(|p| p.parent().is_some_and(|d| d.ends_with(".ochre/store")))
+                {
+                    if !path.starts_with('@') && !child.starts_with(root) {
+                        return Err(Diagnostic::error(
+                            "relative import leaves the published package",
+                            span,
+                        ));
+                    }
+                    if path.starts_with('@')
+                        && (!child.starts_with(root.parent().unwrap())
+                            || path.contains(['/', '\\']))
+                    {
+                        return Err(Diagnostic::error(
+                            "expected a declared registry alias",
+                            span,
+                        ));
+                    }
+                }
                 self.watched.insert(child.clone());
                 if self.active.contains(&child) {
                     return Err(Diagnostic::error(

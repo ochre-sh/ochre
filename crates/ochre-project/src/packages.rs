@@ -114,6 +114,7 @@ impl Project {
         for n in [
             "ochre.toml",
             "README.md",
+            "CHANGELOG.md",
             "LICENSE",
             "LICENSE.md",
             entry,
@@ -137,6 +138,43 @@ impl Project {
         }
         if !files.contains_key(entry) {
             return Err("missing package entry".into());
+        }
+        for (name, data) in &files {
+            if name.ends_with("/ochre.toml") {
+                return Err("nested package manifest".into());
+            }
+            if !name.ends_with(".och") {
+                continue;
+            }
+            let bytes = B64.decode(data).map_err(|e| e.to_string())?;
+            let (program, errors) =
+                ochre_syntax::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?);
+            if let Some(error) = errors.first() {
+                return Err(format!("{name}: {}", error.message));
+            }
+            for item in program.items {
+                if let ochre_syntax::ast::Item::Import { path, .. } = item {
+                    if let Some(alias) = path.strip_prefix('@') {
+                        if !self.graph_deps()?.contains_key(alias) {
+                            return Err(format!("{name}: undeclared registry dependency {path}"));
+                        }
+                    } else {
+                        let local = root.join(name).parent().unwrap().join(&path);
+                        let target = if local.is_file() {
+                            local
+                        } else {
+                            local.with_extension("och")
+                        };
+                        let target = target.canonicalize().map_err(|e| format!("{path}: {e}"))?;
+                        let rel = target
+                            .strip_prefix(&root)
+                            .map_err(|_| format!("{name}: import outside package"))?;
+                        if !files.contains_key(&rel.to_string_lossy().replace('\\', "/")) {
+                            return Err(format!("missing packaged module {path}"));
+                        }
+                    }
+                }
+            }
         }
         let bytes = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
         if bytes.len() > 4194304 {
@@ -286,6 +324,9 @@ fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
     safe(&pin.info.entry)?;
     let cache = root.join(".ochre/store");
     let dir = cache.join(digest);
+    if root.join(".ochre").is_symlink() || cache.is_symlink() || dir.is_symlink() {
+        return Err("unexpected link in package cache".into());
+    }
     let archive = cache.join(format!("{digest}.json"));
     let bytes = match fs::read(&archive) {
         Ok(data) => data,
@@ -308,6 +349,9 @@ fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
     let io = |e: std::io::Error| e.to_string();
     for (n, v) in files {
         safe(&n)?;
+        if n.ends_with("/ochre.toml") {
+            return Err("nested package manifests are not supported".into());
+        }
         let mut path = dir.clone();
         for part in n.split('/') {
             path.push(part);
@@ -331,7 +375,18 @@ fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
         save(&archive, &bytes)?
     }
     let pkg = Project::load(&dir)?;
-    if pkg.entry()? != dir.join(&pin.info.entry) || pkg.graph_deps()? != pin.info.dependencies {
+    let manifest = pkg
+        .manifest
+        .get("package")
+        .ok_or("missing package metadata")?;
+    let deps = pkg.graph_deps()?;
+    if manifest.get("name").and_then(|v| v.as_str()) != Some(id)
+        || manifest.get("edition").and_then(|v| v.as_str()) != Some("2026")
+        || manifest.get("version").and_then(|v| v.as_str()) != Some(pin.version.as_str())
+        || pkg.dependencies()?.is_some_and(|t| t.len() != deps.len())
+        || pkg.entry()? != dir.join(&pin.info.entry)
+        || deps != pin.info.dependencies
+    {
         return Err("package metadata mismatch".into());
     }
     Ok(dir.join(&pin.info.entry))
@@ -611,7 +666,10 @@ fn request(endpoint: &str, data: Option<&[u8]>, token: &str) -> Result<String> {
 }
 pub fn login() -> Result<String> {
     use std::io::Write;
-    eprintln!("Create a CLI token in {}/dashboard and supply it through stdin.", registry());
+    eprintln!(
+        "Create a CLI token in {}/dashboard and supply it through stdin.",
+        registry()
+    );
     let mut t = String::new();
     std::io::stdin()
         .read_line(&mut t)
