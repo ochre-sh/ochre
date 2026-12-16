@@ -851,7 +851,7 @@ impl<'a, 'b> FnLowerer<'a, 'b> {
     }
 }
 
-fn resolve_native_ty(ty: Option<&TypeExpr>) -> Result<NativeTy, Diagnostic> {
+fn resolve_native_ty(ty: Option<&TypeExpr>, string_alias: bool) -> Result<NativeTy, Diagnostic> {
     let Some(t) = ty else {
         return Ok(NativeTy::Void);
     };
@@ -861,6 +861,7 @@ fn resolve_native_ty(ty: Option<&TypeExpr>) -> Result<NativeTy, Diagnostic> {
             "Float" => Ok(NativeTy::Float),
             "Bool" => Ok(NativeTy::Bool),
             "Str" => Ok(NativeTy::Str),
+            "String" if string_alias => Ok(NativeTy::Str),
             "Void" => Ok(NativeTy::Void),
             other => Err(Diagnostic::error(
                 format!("type `{other}` is not yet supported in native `ochre build`"),
@@ -951,6 +952,12 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
         None
     };
 
+    let string_alias = !program.items.iter().any(|item| match item {
+        Item::Struct(s) => s.name == "String",
+        Item::Enum(e) => e.name == "String",
+        _ => false,
+    });
+
     // Pass 1: declare all Ochre functions and collect top-level statements
     let mut funcs: HashMap<String, FnSigInfo> = HashMap::new();
     let mut fn_defs: Vec<&FnDef> = Vec::new();
@@ -986,7 +993,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                 let mut param_tys = Vec::with_capacity(f.params.len());
                 let mut sig = Signature::new(call_conv);
                 for p in &f.params {
-                    let nt = resolve_native_ty(Some(&p.ty)).map_err(|d| vec![d])?;
+                    let nt = resolve_native_ty(Some(&p.ty), string_alias).map_err(|d| vec![d])?;
                     param_tys.push(nt);
                     if let Some(ct) = nt.to_clif(ptr_ty) {
                         sig.params.push(AbiParam::new(ct));
@@ -1006,7 +1013,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                         )]),
                     }
                 } else {
-                    resolve_native_ty(f.return_type.as_ref()).map_err(|d| vec![d])?
+                    resolve_native_ty(f.return_type.as_ref(), string_alias).map_err(|d| vec![d])?
                 };
                 if let Some(ct) = ret_ty.to_clif(ptr_ty) {
                     sig.returns.push(AbiParam::new(ct));
@@ -1911,6 +1918,14 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn string_alias_matches_str_in_native_signatures() {
+        let src = "fn echo(s: String) -> String { return s }\nlet s: Str = echo(\"ok\")\nsay(s)";
+        assert_vm_matches_aot("string_alias", src, "ok\n");
+        let (program, _) = parse("struct String { x: Int }\nfn echo(s: String) -> String { return s }");
+        assert!(compile_to_object(&program).is_err());
+    }
 
     #[test]
     fn expression_functions_infer_forward_calls() {

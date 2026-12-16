@@ -3133,6 +3133,8 @@ impl TypeChecker {
                 "Float" => Type::Float,
                 "Bool" => Type::Bool,
                 "Str" => Type::Str,
+                // String was a legal user type in alpha.7. Explicit declarations win.
+                "String" if !self.structs.contains_key(name) && !self.enums.contains_key(name) => Type::Str,
                 "Void" => Type::Void,
                 other => {
                     if self.structs.contains_key(other) {

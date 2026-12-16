@@ -61,7 +61,7 @@
       "patterns": [
         {
           "name": "storage.type.ochre",
-          "match": "\\b(Int|Float|Bool|Str|Void|List|Map|Task|Channel)\\b"
+          "match": "\\b(Int|Float|Bool|Str|String|Void|List|Map|Task|Channel)\\b"
         },
         {
           "name": "entity.name.type.ochre",

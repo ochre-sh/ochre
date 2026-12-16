@@ -175,6 +175,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn string_alias_preserves_legacy_types_and_spelling() {
+        let source = r#"fn echo(s: String) -> Str { return s }
+let words: List<String> = [echo("Hi")]
+let word: String? = words.first()
+say(word ?? "empty")
+say(type_of(words[0]))"#;
+        let formatted = ochre_syntax::format_source(source).unwrap();
+        assert!(formatted.contains("List<String>"));
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(&formatted)).unwrap();
+        assert_eq!(r["output"], "Hi\nStr\n", "{r}");
+        for legacy in [
+            "struct String { x: Int }\nlet s: String = String { x: 7 }\nsay(s.x)",
+            "enum String { Empty }\nlet s: String = String.Empty\nsay(7)",
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(legacy)).unwrap();
+            assert_eq!(r["output"], "7\n", "{r}");
+        }
+    }
+
+    #[test]
     fn equality_assertions_dont_repeat_operands_or_override_local_functions() {
         let src = r#"fn value(n: Int) -> Int { say(n); return n }
 assert(value(1) == value(2))"#;
