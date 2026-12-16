@@ -541,7 +541,7 @@ fn resolve_module(
     name: &str,
     deps: &mut HashSet<PathBuf>,
 ) -> Result<PathBuf, String> {
-    ochre_project::resolve_with(base, name, |file| {
+    ochre_project::resolve_with(base, name, false, |file| {
         let path = normalize_path(file);
         let open = ws.path_to_uri.contains_key(&path);
         deps.insert(path);

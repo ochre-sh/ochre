@@ -1,14 +1,16 @@
+mod remote;
 use std::path::{Path, PathBuf};
 
 /// A literal file always wins, including extensionless alpha.7 modules.
 pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
-    resolve_with(base, name, Path::is_file)
+    resolve_with(base, name, true, Path::is_file)
 }
 
 /// Editors can include open buffers and record candidates for change notifications.
 pub fn resolve_with(
     base: &Path,
     name: &str,
+    online: bool,
     mut available: impl FnMut(&Path) -> bool,
 ) -> Result<PathBuf, String> {
     let exact = base.join(name);
@@ -16,7 +18,7 @@ pub fn resolve_with(
         return Ok(exact);
     }
     if let Some(alias) = name.strip_prefix('@') {
-        return Project::find(base)?.dependency(alias);
+        return Project::find(base)?.dependency(alias, online, false);
     }
     let source = exact.with_extension("och");
     Ok(if available(&source) { source } else { exact })
@@ -86,17 +88,17 @@ impl Project {
             .transpose()
     }
 
-    pub fn list(&self) -> Result<Vec<(String, PathBuf)>, String> {
+    pub fn list(&self, update: bool) -> Result<Vec<(String, PathBuf)>, String> {
         let mut result = Vec::new();
         if let Some(table) = self.dependencies()? {
             for name in table.keys() {
-                result.push((name.clone(), self.dependency(name)?));
+                result.push((name.clone(), self.dependency(name, true, update)?));
             }
         }
         Ok(result)
     }
 
-    fn dependency(&self, alias: &str) -> Result<PathBuf, String> {
+    fn dependency(&self, alias: &str, online: bool, update: bool) -> Result<PathBuf, String> {
         if alias.is_empty()
             || !alias
                 .chars()
@@ -113,6 +115,9 @@ impl Project {
                     self.root.join("ochre.toml").display()
                 )
             })?;
+        if spec.get("registry").is_some() && spec.get("path").is_none() {
+            return remote::install(&self.root, alias, spec, online, update);
+        }
         let path = spec
             .get("path")
             .and_then(|v| v.as_str())

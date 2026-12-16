@@ -5,3 +5,7 @@ edition.workspace = true
 
 [dependencies]
 toml = { version = "0.9", default-features = false, features = ["parse","std","serde"] }
+semver = "1"
+sha2 = "0.10"
+serde.workspace = true
+serde_json.workspace = true

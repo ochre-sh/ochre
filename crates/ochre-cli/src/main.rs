@@ -38,8 +38,8 @@ struct Cli {
 enum Commands {
     /// Print package version, source revision and target as JSON
     BuildInfo,
-    /// List and validate direct local dependencies
-    Deps,
+    /// Install and verify direct dependencies
+    Deps { #[arg(long)] update: bool },
     /// Run a source file or the nearest project entry
     Run {
         file: Option<PathBuf>,
@@ -99,10 +99,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         (Some(Commands::Run { file, args }), _) => with_entry(file, |path| run_file(path, args)),
-        (Some(Commands::Deps), _) => {
-            match ochre_project::Project::find(Path::new(".")).and_then(|p| p.list()) {
+        (Some(Commands::Deps { update }), _) => {
+            match ochre_project::Project::find(Path::new(".")).and_then(|p| p.list(update)) {
                 Ok(deps) => {
-                    if deps.is_empty() { println!("No local dependencies"); }
+                    if deps.is_empty() { println!("No dependencies"); }
                     for (name, path) in deps { println!("@{name}  {}", path.display()); }
                     ExitCode::SUCCESS
                 }
