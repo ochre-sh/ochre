@@ -246,6 +246,23 @@ pub struct TypeChecker {
     diagnostics: Vec<Diagnostic>,
 }
 
+// Limit work on long identifiers and avoid guessing when two names are equally close.
+fn spelling_hint<'a>(name: &str, names: impl Iterator<Item = &'a String>) -> Option<&'a str> {
+    if name.len() > 64 || name.chars().count() < 3 {
+        return None;
+    }
+    let mut suggestion = None;
+    for candidate in names {
+        if candidate.len() <= 64 && strsim::osa_distance(name, candidate) == 1 {
+            if suggestion.is_some_and(|other| other != candidate.as_str()) {
+                return None;
+            }
+            suggestion = Some(candidate.as_str());
+        }
+    }
+    suggestion
+}
+
 impl TypeChecker {
     pub fn new() -> Self {
         let mut checker = Self {
@@ -1478,10 +1495,15 @@ impl TypeChecker {
                         ControlFlow::Fallthrough,
                     );
                 }
-                self.diagnostics.push(
-                    Diagnostic::error(format!("undefined identifier `{name}`"), expr.span)
-                        .with_label("not found in this scope"),
-                );
+                let mut diagnostic = Diagnostic::error(
+                    format!("undefined identifier `{name}`"), expr.span,
+                ).with_label("not found in this scope");
+                let visible = self.scopes.iter().flat_map(|scope| scope.keys())
+                    .chain(self.functions.keys());
+                if let Some(candidate) = spelling_hint(name, visible) {
+                    diagnostic = diagnostic.with_help(format!("did you mean `{candidate}`?"));
+                }
+                self.diagnostics.push(diagnostic);
                 Type::Any
             }
             ExprKind::List(elems) => {
@@ -3823,6 +3845,16 @@ mod tests {
             }
         "#);
         assert!(ok_poly.is_empty(), "valid polymorphic/checked patterns must pass: {ok_poly:?}");
+    }
+
+    #[test]
+    fn suggests_only_unambiguous_visible_names() {
+        let errors = check_src("pritnln(42)");
+        assert_eq!(errors[0].help.as_deref(), Some("did you mean `println`?"));
+        let errors = check_src("let price = 1\nprintln(prcie)");
+        assert_eq!(errors[0].help.as_deref(), Some("did you mean `price`?"));
+        let errors = check_src("let cat = 1\nlet car = 2\nprintln(cap)");
+        assert!(errors[0].help.is_none());
     }
 
     #[test]

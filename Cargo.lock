@@ -582,6 +582,7 @@ version = "0.1.0-alpha.7"
 dependencies = [
  "ochre-diagnostics",
  "ochre-syntax",
+ "strsim",
 ]
 
 [[package]]

@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 ochre-diagnostics.workspace = true
 ochre-syntax.workspace = true
+strsim = "0.11"
