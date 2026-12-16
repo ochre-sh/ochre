@@ -1,0 +1,29 @@
+// Development preview. Run with the CLI built from this branch.
+struct Product {
+    name: Str,
+    price: Int,
+}
+
+fn product(name: Str, price: Int) => Product { name, price }
+
+let cart = [product("  Mango ", 12), product(" Lime", 8), product("Ginger", 15)]
+
+for item in cart {
+    let label = item.name.trim().lower()
+    say("{label}: GHS {item.price}")
+}
+
+let total = cart
+    .map(item => item.price)
+    .filter(price => price >= 10)
+    .sum()
+
+say("Items costing at least GHS 10 total GHS {total}")
+
+test "only qualifying items count" {
+    assert(total == 27)
+}
+
+test "normalizing a name leaves the original intact" {
+    assert(cart[0].name == "  Mango ")
+}
