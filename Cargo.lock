@@ -623,6 +623,8 @@ dependencies = [
 name = "ochre-project"
 version = "0.1.0-alpha.8"
 dependencies = [
+ "ochre-diagnostics",
+ "ochre-syntax",
  "semver",
  "serde",
  "serde_json",

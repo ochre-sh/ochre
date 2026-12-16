@@ -94,3 +94,32 @@ fn local_packages() {
     fs::write(p.0.join("main.och"), "import \"@absent\"").unwrap();
     assert!(p.run(&["check"], false).contains("unknown dependency"));
 }
+
+#[test]
+fn editions_link_exports_without_polluting_scope() {
+    let p = Project::new("edition");
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nedition='2026'\nentry='main.och'",
+    )
+    .unwrap();
+    for (n, v) in [("first", 1), ("second", 2)] {
+        fs::write(
+            p.0.join(format!("{n}.och")),
+            format!("fn secret() => {v}\nexport fn count() => secret()"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        p.0.join("main.och"),
+        "import \"first\" as a\nfrom \"second\" import count\nsay(a.count()+count())",
+    )
+    .unwrap();
+    assert_eq!(p.run(&["run"], true), "3\n");
+    fs::write(
+        p.0.join("main.och"),
+        "import \"first\"\nsay(first.secret())",
+    )
+    .unwrap();
+    assert!(p.run(&["check"], false).contains("does not export"));
+}

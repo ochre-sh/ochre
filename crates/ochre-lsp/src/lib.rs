@@ -561,50 +561,63 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
 
     let mut sources = SourceMap::new();
     let mut file_uris: HashMap<u32, Uri> = HashMap::new();
-    let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
-    file_uris.insert(root_id, uri.clone());
-    let (root_prog, mut diags) = parse_with_file(&text, root_id);
-
-    let mut merged_items = Vec::new();
-    let mut visited = HashSet::new();
-    let mut recorded_deps = HashSet::new();
-    if let Some(ref p) = root_path {
-        visited.insert(p.clone());
-    }
-
-    let mut local_items = Vec::new();
-    for item in root_prog.items {
-        match item {
-            Item::Import { path, span, .. } => {
-                if let Some(ref rp) = root_path {
-                    let base = rp.parent().unwrap_or_else(|| Path::new("."));
-                    load_imported_module(
-                        ws,
-                        &match resolve_module(ws, base, &path, &mut recorded_deps) {
-                            Ok(file) => file,
-                            Err(message) => {
-                                diags.push(Diagnostic::error(message, span));
-                                continue;
-                            }
-                        },
-                        span,
-                        &mut visited,
-                        &mut recorded_deps,
-                        &mut sources,
-                        &mut file_uris,
-                        &mut merged_items,
-                        &mut diags,
-                    );
-                }
-            }
-            other => local_items.push(other),
+    let (full_prog,mut diags,recorded_deps)=if let Some(path)=root_path.as_ref().filter(|p|ochre_project::modules::edition(p)){
+        let mut modules=ochre_project::modules::Modules::default();
+        let result=modules.load(path,text.clone(),&mut sources,false,&|p|{
+            ws.path_to_uri.get(&normalize_path(p)).and_then(|u|ws.docs.get(u)).map(|d|d.text.clone())
+        });
+        for (id,p) in modules.files.iter().enumerate(){
+            if let Some(u)=file_path_to_uri(p){file_uris.insert(id as u32,u);}
         }
-    }
-    merged_items.extend(local_items);
-    let full_prog = Program {
-        items: merged_items,
-    };
+        file_uris.insert(0,uri.clone());
+        (Program{items:modules.items},result.err().into_iter().collect::<Vec<_>>(),modules.watched)
+    }else{
+        let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
+        file_uris.insert(root_id, uri.clone());
+        let (root_prog, mut diags) = parse_with_file(&text, root_id);
 
+        let mut merged_items = Vec::new();
+        let mut visited = HashSet::new();
+        let mut recorded_deps = HashSet::new();
+        if let Some(ref p) = root_path {
+            visited.insert(p.clone());
+        }
+
+        let mut local_items = Vec::new();
+        for item in root_prog.items {
+            match item {
+                Item::Import { path, span, .. } => {
+                    if let Some(ref rp) = root_path {
+                        let base = rp.parent().unwrap_or_else(|| Path::new("."));
+                        load_imported_module(
+                            ws,
+                            &match resolve_module(ws, base, &path, &mut recorded_deps) {
+                                Ok(file) => file,
+                                Err(message) => {
+                                    diags.push(Diagnostic::error(message, span));
+                                    continue;
+                                }
+                            },
+                            span,
+                            &mut visited,
+                            &mut recorded_deps,
+                            &mut sources,
+                            &mut file_uris,
+                            &mut merged_items,
+                            &mut diags,
+                        );
+                    }
+                }
+                other => local_items.push(other),
+            }
+        }
+        merged_items.extend(local_items);
+        let full_prog = Program {
+            items: merged_items,
+        };
+
+        (full_prog,diags,recorded_deps)
+    };
     let (symbols, type_diags) = if diags.is_empty() {
         analyze(&full_prog)
     } else {

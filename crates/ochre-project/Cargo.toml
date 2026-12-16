@@ -9,3 +9,5 @@ semver = "1"
 sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
+ochre-syntax.workspace=true
+ochre-diagnostics.workspace=true

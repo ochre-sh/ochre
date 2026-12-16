@@ -155,6 +155,15 @@ fn load_program_with_imports(file: &Path) -> Result<(String, SourceMap, Program)
     let mut visited = HashSet::new();
     let mut merged_items = Vec::new();
     let mut sources = SourceMap::new();
+    if ochre_project::modules::edition(file) {
+        let mut modules = ochre_project::modules::Modules::default();
+        let (name, text) = read_source(file)?;
+        if let Err(error)=modules.load(file,text,&mut sources,true,&|_|None) {
+            eprint_diagnostics_with_sources(&sources,&[error]);
+            return Err(ExitCode::FAILURE);
+        }
+        return Ok((name,sources,Program{items:modules.items}));
+    }
     let name = load_module_recursive(file, &mut visited, &mut sources, &mut merged_items)?;
     Ok((name, sources, Program { items: merged_items }))
 }
@@ -375,7 +384,7 @@ fn collect_och_files(path: &Path, out: &mut Vec<PathBuf>) {
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
         paths.sort();
         for p in paths {
-            if p.file_name().and_then(|n| n.to_str()) == Some("target") {
+            if p.file_name().and_then(|n| n.to_str())  .is_some_and(|name| matches!(name,"target"|".ochre")) {
                 continue;
             }
             collect_och_files(&p, out);
@@ -870,7 +879,7 @@ fn init_project(name: Option<String>) -> ExitCode {
     let ochre_name = escape_ochre_string_literal(&proj_name);
     let comment_name = sanitize_single_line_comment(&proj_name);
     let manifest = format!(
-        "[package]\nname = \"{toml_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
+        "[package]\nedition = \"2026\"\nname = \"{toml_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
     );
     let main_och = format!(
         "// {comment_name} — Ochre project\n\nfn main() {{\n    say(\"Hello from {ochre_name}!\")\n}}\n"
