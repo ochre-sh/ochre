@@ -20,6 +20,12 @@ pub struct Project {
 
 impl Project {
     pub fn find(base: &Path) -> Result<Self, String> {
+        // A bare filename such as main.och has an empty parent.
+        let base = if base.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base
+        };
         let dir = std::path::absolute(base).map_err(|e| e.to_string())?;
         let root = dir
             .ancestors()

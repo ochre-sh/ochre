@@ -90,6 +90,7 @@ fn local_packages() {
     assert!(p.run(&["deps"], true).contains("@team"));
     p.run(&["check"], true);
     assert_eq!(p.run(&["run"], true), "3\n");
+    assert_eq!(p.run(&["run", "main.och"], true), "3\n");
     fs::write(p.0.join("main.och"), "import \"@absent\"").unwrap();
     assert!(p.run(&["check"], false).contains("unknown dependency"));
 }
