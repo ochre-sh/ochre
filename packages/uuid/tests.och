@@ -1,0 +1,59 @@
+import "src/main" as uuid
+
+test "parse and format forms" {
+    let canonical = "550e8400-e29b-41d4-a716-446655440000"
+    assert(uuid.is_valid(canonical))
+    assert(uuid.is_valid("550E8400-E29B-41D4-A716-446655440000"))
+    assert(!uuid.is_valid("550e8400e29b41d4a716446655440000"))
+    assert(!uuid.is_valid("not-a-uuid"))
+
+    assert(uuid.parse(canonical) == Ok(canonical))
+    assert(uuid.parse("  550E8400E29B41D4A716446655440000  ") == Ok(canonical))
+    assert(uuid.parse('{550e8400-e29b-41d4-a716-446655440000}') == Ok(canonical))
+    assert(uuid.parse("URN:UUID:550E8400-E29B-41D4-A716-446655440000") == Ok(canonical))
+    assert(uuid.to_compact(canonical) == Ok("550e8400e29b41d4a716446655440000"))
+    assert(uuid.to_urn(canonical) == Ok("urn:uuid:550e8400-e29b-41d4-a716-446655440000"))
+    assert(uuid.equal(canonical, '{550E8400-E29B-41D4-A716-446655440000}'))
+}
+
+test "nil, max, version and variant" {
+    assert(uuid.is_nil(uuid.nil()))
+    assert(!uuid.is_nil(uuid.max()))
+    assert(uuid.version("550e8400-e29b-41d4-a716-446655440000") == Ok(4))
+    assert(uuid.variant("550e8400-e29b-41d4-a716-446655440000") == Ok("rfc4122"))
+    assert(uuid.variant(uuid.nil()) == Ok("ncs"))
+    assert(uuid.variant(uuid.max()) == Ok("future"))
+}
+
+test "v4_from_bytes sets version and variant" {
+    let bytes = [1, 2, 3, 4, 5, 6, 255, 8, 255, 10, 11, 12, 13, 14, 15, 16]
+    let id = uuid.v4_from_bytes(bytes)
+    assert(id == Ok("01020304-0506-4f08-bf0a-0b0c0d0e0f10"))
+    assert(uuid.version("01020304-0506-4f08-bf0a-0b0c0d0e0f10") == Ok(4))
+    assert(uuid.variant("01020304-0506-4f08-bf0a-0b0c0d0e0f10") == Ok("rfc4122"))
+}
+
+test "v7_from_parts round-trips timestamp" {
+    let ts = 1715492126720
+    let rand = [15, 16, 255, 1, 2, 3, 4, 5, 6, 7]
+    let id = uuid.v7_from_parts(ts, rand)
+    assert(id == Ok("018f6b4c-8000-7f10-bf01-020304050607"))
+    assert(uuid.version("018f6b4c-8000-7f10-bf01-020304050607") == Ok(7))
+    assert(uuid.variant("018f6b4c-8000-7f10-bf01-020304050607") == Ok("rfc4122"))
+    assert(uuid.v7_timestamp_ms("018f6b4c-8000-7f10-bf01-020304050607") == Ok(ts))
+}
+
+test "invalid inputs return errors" {
+    match uuid.parse("550e8400-e29b-41d4-a716-44665544000g") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match uuid.from_bytes([1, 2, 3]) {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match uuid.v7_timestamp_ms("550e8400-e29b-41d4-a716-446655440000") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}

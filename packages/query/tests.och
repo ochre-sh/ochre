@@ -1,0 +1,44 @@
+import "src/main" as query
+
+test "encode and decode components" {
+    assert(query.encode_component("hello world!") == Ok("hello%20world%21"))
+    assert(query.encode_component("a-b_c.d~1") == Ok("a-b_c.d~1"))
+    assert(query.encode_component("a=1&b=2") == Ok("a%3D1%26b%3D2"))
+    assert(query.decode_component("hello%20world%21") == Ok("hello world!"))
+    assert(query.decode_component("hello+world") == Ok("hello world"))
+}
+
+test "parse query strings" {
+    let parsed = query.parse("?q=ochre+lang&page=2&tag=a%26b&flag")
+    match parsed {
+        Ok(m) => {
+            assert(m["q"] == Some("ochre lang"))
+            assert(m["page"] == Some("2"))
+            assert(m["tag"] == Some("a&b"))
+            assert(m["flag"] == Some(""))
+        },
+        Err(_) => { assert(false) },
+    }
+    assert(query.parse("") == Ok(#{}))
+    assert(query.parse("?") == Ok(#{}))
+}
+
+test "build deterministic query strings" {
+    let params = #{
+        "q": "hello world",
+        "page": "2",
+        "filter": "a=b"
+    }
+    assert(query.build(params) == Ok("filter=a%3Db&page=2&q=hello%20world"))
+}
+
+test "invalid percent escapes fail" {
+    match query.decode_component("bad%2") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match query.decode_component("bad%ZZ") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}

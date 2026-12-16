@@ -1,0 +1,46 @@
+import "src/main" as dotenv
+
+test "parse basic, export, comments and quotes" {
+    let src = "# App config\nAPP_NAME=Ochre\nexport PORT = 8080 # default port\nEMPTY=\nGREETING=\"Hello\\nWorld\" # inline\nRAW='literal \\n value'\nURL=https://ochrelang.org/#top\n"
+    match dotenv.parse(src) {
+        Ok(cfg) => {
+            assert(dotenv.get(cfg, "APP_NAME", "") == "Ochre")
+            assert(dotenv.get(cfg, "PORT", "") == "8080")
+            assert(dotenv.get(cfg, "EMPTY", "x") == "")
+            assert(dotenv.get(cfg, "GREETING", "") == "Hello\nWorld")
+            assert(dotenv.get(cfg, "RAW", "") == "literal \\n value")
+            assert(dotenv.get(cfg, "URL", "") == "https://ochrelang.org/#top")
+            assert(dotenv.get(cfg, "MISSING", "fallback") == "fallback")
+        },
+        Err(_) => { assert(false) },
+    }
+}
+
+test "parse CRLF line endings" {
+    match dotenv.parse("A=1\r\nB=2\r\n") {
+        Ok(cfg) => {
+            assert(cfg["A"] == Some("1"))
+            assert(cfg["B"] == Some("2"))
+        },
+        Err(_) => { assert(false) },
+    }
+}
+
+test "reject invalid assignments and unclosed quotes" {
+    match dotenv.parse("NO_EQUALS_HERE") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match dotenv.parse("123BAD=value") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match dotenv.parse("BROKEN=\"unterminated") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match dotenv.parse("BROKEN='unterminated") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}

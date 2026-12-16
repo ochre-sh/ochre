@@ -1,0 +1,148 @@
+import "@hex"
+
+fn ascii_table() -> List<String> {
+    return [
+        " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+        "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+        "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
+        "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", '{', "|", '}', "~"
+    ]
+}
+
+fn ascii_code(ch: String) -> Int? {
+    if ch == "\t" { return Some(9) }
+    if ch == "\n" { return Some(10) }
+    if ch == "\r" { return Some(13) }
+    for index, item in ascii_table() {
+        if item == ch {
+            return Some(index + 32)
+        }
+    }
+    return None
+}
+
+fn from_ascii_code(code: Int) -> String!String {
+    if code == 9 { return Ok("\t") }
+    if code == 10 { return Ok("\n") }
+    if code == 13 { return Ok("\r") }
+    if code >= 32 && code <= 126 {
+        let table = ascii_table()
+        return Ok(table[code - 32])
+    }
+    return Err("unsupported byte value in percent-encoding: {code}")
+}
+
+fn is_unreserved(ch: String) -> Bool {
+    return contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~", ch)
+}
+
+fn chars_of(s: String) -> List<String> {
+    var out: List<String> = []
+    for ch in split(s, "") {
+        if ch != "" {
+            out = out.push(ch)
+        }
+    }
+    return out
+}
+
+export fn encode_component(text: String) -> String!String {
+    var out = ""
+    for ch in chars_of(text) {
+        if is_unreserved(ch) {
+            out = out + ch
+        } else {
+            match ascii_code(ch) {
+                Some(code) => {
+                    let h = hex.encode_byte(code)?.upper()
+                    out = out + "%{h}"
+                },
+                None => {
+                    return Err("query.encode_component supports ASCII characters only, found `{ch}`")
+                },
+            }
+        }
+    }
+    return Ok(out)
+}
+
+export fn decode_component(text: String) -> String!String {
+    let cs = chars_of(text)
+    var out = ""
+    var i = 0
+    while i < cs.len() {
+        let ch = cs[i]
+        if ch == "+" {
+            out = out + " "
+            i = i + 1
+        } else if ch == "%" {
+            if i + 2 >= cs.len() {
+                return Err("incomplete percent-escape at index {i}")
+            }
+            let pair = cs[i + 1] + cs[i + 2]
+            let code = hex.to_int(pair)?
+            out = out + from_ascii_code(code)?
+            i = i + 3
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return Ok(out)
+}
+
+export fn parse(raw: String) -> Map<String, String>!String {
+    var out: Map<String, String> = #{}
+    let cs = chars_of(raw)
+    var start = 0
+    if cs.len() > 0 && cs[0] == "?" {
+        start = 1
+    }
+    var trimmed = ""
+    var i = start
+    while i < cs.len() {
+        trimmed = trimmed + cs[i]
+        i = i + 1
+    }
+    if trimmed == "" {
+        return Ok(out)
+    }
+    for segment in split(trimmed, "&") {
+        if segment != "" {
+            let parts = split(segment, "=")
+            let key = decode_component(parts[0])?
+            var value_raw = ""
+            if parts.len() > 1 {
+                var j = 1
+                while j < parts.len() {
+                    if j > 1 {
+                        value_raw = value_raw + "="
+                    }
+                    value_raw = value_raw + parts[j]
+                    j = j + 1
+                }
+            }
+            let value = decode_component(value_raw)?
+            out[key] = value
+        }
+    }
+    return Ok(out)
+}
+
+export fn build(params: Map<String, String>) -> String!String {
+    var out = ""
+    var first = true
+    for k in keys(params) {
+        let ek = encode_component(k)?
+        let val = params[k] ?? ""
+        let ev = encode_component(val)?
+        if !first {
+            out = out + "&"
+        }
+        out = out + "{ek}={ev}"
+        first = false
+    }
+    return Ok(out)
+}

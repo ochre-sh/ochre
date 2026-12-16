@@ -1,0 +1,10 @@
+[package]
+name = "uuid"
+version = "1.0.0"
+edition = "2026"
+entry = "src/main.och"
+description = "Parse, validate, inspect and construct RFC 9562 UUIDs including v4 and v7 helpers."
+category = "Data"
+
+[dependencies]
+hex = { package = "hex", version = "^1" }

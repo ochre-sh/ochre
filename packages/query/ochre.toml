@@ -1,0 +1,10 @@
+[package]
+name = "query"
+version = "1.0.0"
+edition = "2026"
+entry = "src/main.och"
+description = "Percent-encode URL components and parse or build query strings."
+category = "Web"
+
+[dependencies]
+hex = { package = "hex", version = "^1" }

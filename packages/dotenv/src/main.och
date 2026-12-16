@@ -1,0 +1,187 @@
+fn chars_of(s: String) -> List<String> {
+    var out: List<String> = []
+    for ch in split(s, "") {
+        if ch != "" {
+            out = out.push(ch)
+        }
+    }
+    return out
+}
+
+fn slice_chars(cs: List<String>, start: Int, end: Int) -> String {
+    var out = ""
+    var i = start
+    while i < end {
+        out = out + cs[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn is_valid_key(key: String) -> Bool {
+    let cs = chars_of(key)
+    if cs.len() == 0 {
+        return false
+    }
+    let first_ok = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+    let rest_ok = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+    if !contains(first_ok, cs[0]) {
+        return false
+    }
+    var i = 1
+    while i < cs.len() {
+        if !contains(rest_ok, cs[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn parse_double_quoted(raw: String, line_no: Int) -> String!String {
+    let cs = chars_of(raw)
+    var out = ""
+    var i = 1
+    var closed = false
+    while i < cs.len() {
+        let ch = cs[i]
+        if ch == "\"" {
+            let rest = slice_chars(cs, i + 1, cs.len()).trim()
+            if rest != "" {
+                let rcs = chars_of(rest)
+                if rcs[0] != "#" {
+                    return Err("line {line_no}: unexpected text after closing quote")
+                }
+            }
+            closed = true
+            i = cs.len()
+        } else if ch == "\\" {
+            if i + 1 >= cs.len() {
+                return Err("line {line_no}: incomplete escape sequence")
+            }
+            let next = cs[i + 1]
+            if next == "n" {
+                out = out + "\n"
+            } else if next == "r" {
+                out = out + "\r"
+            } else if next == "t" {
+                out = out + "\t"
+            } else if next == "\"" {
+                out = out + "\""
+            } else if next == "\\" {
+                out = out + "\\"
+            } else {
+                out = out + next
+            }
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    if !closed {
+        return Err("line {line_no}: unclosed double-quoted value")
+    }
+    return Ok(out)
+}
+
+fn parse_single_quoted(raw: String, line_no: Int) -> String!String {
+    let cs = chars_of(raw)
+    var out = ""
+    var i = 1
+    var closed = false
+    while i < cs.len() {
+        let ch = cs[i]
+        if ch == "'" {
+            let rest = slice_chars(cs, i + 1, cs.len()).trim()
+            if rest != "" {
+                let rcs = chars_of(rest)
+                if rcs[0] != "#" {
+                    return Err("line {line_no}: unexpected text after closing quote")
+                }
+            }
+            closed = true
+            i = cs.len()
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    if !closed {
+        return Err("line {line_no}: unclosed single-quoted value")
+    }
+    return Ok(out)
+}
+
+fn parse_unquoted(raw: String) -> String {
+    let cs = chars_of(raw)
+    var out = ""
+    var i = 0
+    while i < cs.len() {
+        let ch = cs[i]
+        if ch == "#" && (i == 0 || cs[i - 1] == " " || cs[i - 1] == "\t") {
+            return out.trim()
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out.trim()
+}
+
+export fn parse(text: String) -> Map<String, String>!String {
+    var out: Map<String, String> = #{}
+    let normalized = text.replace("\r\n", "\n")
+    let lines = split(normalized, "\n")
+    for index, raw_line in lines {
+        let line_no = index + 1
+        let trimmed = raw_line.trim()
+        if trimmed != "" {
+            let tcs = chars_of(trimmed)
+            if tcs[0] != "#" {
+                var body = trimmed
+                if tcs.len() > 7 && slice_chars(tcs, 0, 7) == "export " {
+                    body = slice_chars(tcs, 7, tcs.len()).trim()
+                }
+                let bcs = chars_of(body)
+                var eq_idx = -1
+                var i = 0
+                while i < bcs.len() {
+                    if bcs[i] == "=" && eq_idx == -1 {
+                        eq_idx = i
+                    }
+                    i = i + 1
+                }
+                if eq_idx == -1 {
+                    return Err("line {line_no}: missing `=` in assignment")
+                }
+                let key = slice_chars(bcs, 0, eq_idx).trim()
+                if !is_valid_key(key) {
+                    return Err("line {line_no}: invalid variable name `{key}`")
+                }
+                let val_raw = slice_chars(bcs, eq_idx + 1, bcs.len()).trim()
+                var val = ""
+                if val_raw != "" {
+                    let vcs = chars_of(val_raw)
+                    if vcs[0] == "\"" {
+                        val = parse_double_quoted(val_raw, line_no)?
+                    } else if vcs[0] == "'" {
+                        val = parse_single_quoted(val_raw, line_no)?
+                    } else {
+                        val = parse_unquoted(val_raw)
+                    }
+                }
+                out[key] = val
+            }
+        }
+    }
+    return Ok(out)
+}
+
+export fn load(path: String) -> Map<String, String>!String {
+    let text = read_file(path)?
+    return parse(text)
+}
+
+export fn get(values: Map<String, String>, key: String, fallback: String) -> String {
+    return values[key] ?? fallback
+}

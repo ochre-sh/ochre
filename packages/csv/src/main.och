@@ -1,0 +1,141 @@
+fn chars_of(s: String) -> List<String> {
+    var out: List<String> = []
+    for ch in split(s, "") {
+        if ch != "" {
+            out = out.push(ch)
+        }
+    }
+    return out
+}
+
+export fn parse(text: String) -> List<List<String>>!String {
+    if text == "" {
+        return Ok([])
+    }
+    let normalized = text.replace("\r\n", "\n")
+    let cs = chars_of(normalized)
+    var rows: List<List<String>> = []
+    var row: List<String> = []
+    var field = ""
+    var in_quotes = false
+    var field_started = false
+    var after_quote = false
+    var i = 0
+
+    while i < cs.len() {
+        let ch = cs[i]
+        if in_quotes {
+            if ch == "\"" {
+                if i + 1 < cs.len() && cs[i + 1] == "\"" {
+                    field = field + "\""
+                    i = i + 2
+                } else {
+                    in_quotes = false
+                    after_quote = true
+                    i = i + 1
+                }
+            } else {
+                field = field + ch
+                i = i + 1
+            }
+        } else {
+            if after_quote {
+                if ch == "," {
+                    row = row.push(field)
+                    field = ""
+                    field_started = false
+                    after_quote = false
+                    i = i + 1
+                } else if ch == "\n" {
+                    row = row.push(field)
+                    rows = rows.push(row)
+                    row = []
+                    field = ""
+                    field_started = false
+                    after_quote = false
+                    i = i + 1
+                } else {
+                    return Err("unexpected character `{ch}` after closing quote")
+                }
+            } else if !field_started && ch == "\"" {
+                in_quotes = true
+                field_started = true
+                i = i + 1
+            } else if ch == "," {
+                row = row.push(field)
+                field = ""
+                field_started = false
+                i = i + 1
+            } else if ch == "\n" {
+                row = row.push(field)
+                rows = rows.push(row)
+                row = []
+                field = ""
+                field_started = false
+                i = i + 1
+            } else if ch == "\"" {
+                return Err("unexpected quote inside unquoted field")
+            } else {
+                field = field + ch
+                field_started = true
+                i = i + 1
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err("unclosed quoted field in CSV")
+    }
+    if field_started || after_quote || row.len() > 0 {
+        row = row.push(field)
+        rows = rows.push(row)
+    }
+    return Ok(rows)
+}
+
+export fn parse_records(text: String) -> List<Map<String, String>>!String {
+    let rows = parse(text)?
+    if rows.len() == 0 {
+        return Ok([])
+    }
+    let headers = rows[0]
+    var records: List<Map<String, String>> = []
+    var r = 1
+    while r < rows.len() {
+        let row = rows[r]
+        if row.len() != headers.len() {
+            return Err("row {r + 1} has {row.len()} columns, expected {headers.len()}")
+        }
+        var rec: Map<String, String> = #{}
+        for idx, header in headers {
+            rec[header] = row[idx]
+        }
+        records = records.push(rec)
+        r = r + 1
+    }
+    return Ok(records)
+}
+
+fn format_field(value: String) -> String {
+    if contains(value, ",") || contains(value, "\"") || contains(value, "\n") || contains(value, "\r") {
+        let escaped = value.replace("\"", "\"\"")
+        return "\"{escaped}\""
+    }
+    return value
+}
+
+export fn stringify(rows: List<List<String>>) -> String {
+    var out = ""
+    for r_idx, row in rows {
+        if r_idx > 0 {
+            out = out + "\n"
+        }
+        for c_idx, cell in row {
+            if c_idx > 0 {
+                out = out + ","
+            }
+            out = out + format_field(cell)
+        }
+    }
+    return out
+}

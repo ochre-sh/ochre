@@ -1,0 +1,52 @@
+import "src/main" as csv
+
+test "parse quoted, escaped and multiline fields" {
+    let input = "name,role,note\nAma,Lead,\"Builds, ships\"\nKofi,Ops,\"Says \"\"hi\"\"\nweekly\"\n"
+    match csv.parse(input) {
+        Ok(rows) => {
+            assert(rows.len() == 3)
+            assert(rows[0] == ["name", "role", "note"])
+            assert(rows[1] == ["Ama", "Lead", "Builds, ships"])
+            assert(rows[2] == ["Kofi", "Ops", "Says \"hi\"\nweekly"])
+        },
+        Err(_) => { assert(false) },
+    }
+}
+
+test "parse_records maps headers" {
+    let input = "id,city\r\n1,Accra\r\n2,Kumasi\r\n"
+    match csv.parse_records(input) {
+        Ok(recs) => {
+            assert(recs.len() == 2)
+            assert(recs[0]["id"] == Some("1"))
+            assert(recs[0]["city"] == Some("Accra"))
+            assert(recs[1]["city"] == Some("Kumasi"))
+        },
+        Err(_) => { assert(false) },
+    }
+}
+
+test "stringify round-trips special characters" {
+    let rows = [
+        ["name", "bio"],
+        ["Ama", "Lead, \"Ochre\"\nAccra"]
+    ]
+    let encoded = csv.stringify(rows)
+    assert(encoded == "name,bio\nAma,\"Lead, \"\"Ochre\"\"\nAccra\"")
+    assert(csv.parse(encoded) == Ok(rows))
+}
+
+test "reject malformed CSV" {
+    match csv.parse("a,\"unclosed") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match csv.parse("a,\"ok\"extra") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match csv.parse_records("a,b\n1") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}

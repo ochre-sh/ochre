@@ -1,0 +1,193 @@
+import "@hex"
+
+fn chars_of(s: String) -> List<String> {
+    var out: List<String> = []
+    for ch in split(s, "") {
+        if ch != "" {
+            out = out.push(ch)
+        }
+    }
+    return out
+}
+
+fn slice_chars(chars: List<String>, start: Int, end: Int) -> String {
+    var out = ""
+    var i = start
+    while i < end {
+        out = out + chars[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn format_compact(compact: String) -> String!String {
+    let lower = compact.lower()
+    if lower.len() != 32 || !hex.is_valid(lower) {
+        return Err("expected 32 hexadecimal characters")
+    }
+    let cs = chars_of(lower)
+    let p1 = slice_chars(cs, 0, 8)
+    let p2 = slice_chars(cs, 8, 12)
+    let p3 = slice_chars(cs, 12, 16)
+    let p4 = slice_chars(cs, 16, 20)
+    let p5 = slice_chars(cs, 20, 32)
+    return Ok("{p1}-{p2}-{p3}-{p4}-{p5}")
+}
+
+fn parse_hyphenated(raw: String) -> String!String {
+    let cs = chars_of(raw)
+    if cs.len() != 36 {
+        return Err("expected 36-character hyphenated UUID")
+    }
+    if cs[8] != "-" || cs[13] != "-" || cs[18] != "-" || cs[23] != "-" {
+        return Err("hyphens must appear at positions 8, 13, 18 and 23")
+    }
+    let p1 = slice_chars(cs, 0, 8)
+    let p2 = slice_chars(cs, 9, 13)
+    let p3 = slice_chars(cs, 14, 18)
+    let p4 = slice_chars(cs, 19, 23)
+    let p5 = slice_chars(cs, 24, 36)
+    return format_compact("{p1}{p2}{p3}{p4}{p5}")
+}
+
+export fn nil() => "00000000-0000-0000-0000-000000000000"
+
+export fn max() => "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+export fn is_valid(value: String) -> Bool {
+    match parse_hyphenated(value) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+export fn parse(value: String) -> String!String {
+    let trimmed = value.trim()
+    let cs = chars_of(trimmed)
+    let n = cs.len()
+    if n == 36 {
+        return parse_hyphenated(trimmed)
+    }
+    if n == 32 {
+        return format_compact(trimmed)
+    }
+    if n == 38 && cs[0] == '{' && cs[37] == '}' {
+        return parse_hyphenated(slice_chars(cs, 1, 37))
+    }
+    if n == 45 && slice_chars(cs, 0, 9).lower() == "urn:uuid:" {
+        return parse_hyphenated(slice_chars(cs, 9, 45))
+    }
+    return Err("invalid UUID format: `{value}`")
+}
+
+export fn to_compact(value: String) -> String!String {
+    let canonical = parse(value)?
+    return Ok(canonical.replace("-", ""))
+}
+
+export fn to_urn(value: String) -> String!String {
+    let canonical = parse(value)?
+    return Ok("urn:uuid:{canonical}")
+}
+
+export fn is_nil(value: String) -> Bool {
+    match parse(value) {
+        Ok(u) => u == nil(),
+        Err(_) => false,
+    }
+}
+
+export fn equal(a: String, b: String) -> Bool {
+    match parse(a) {
+        Ok(pa) => match parse(b) {
+            Ok(pb) => pa == pb,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+export fn version(value: String) -> Int!String {
+    let compact = to_compact(value)?
+    let cs = chars_of(compact)
+    return hex.to_int(cs[12])
+}
+
+export fn variant(value: String) -> String!String {
+    let compact = to_compact(value)?
+    let cs = chars_of(compact)
+    let nibble = hex.to_int(cs[16])?
+    if nibble < 8 {
+        return Ok("ncs")
+    }
+    if nibble < 12 {
+        return Ok("rfc4122")
+    }
+    if nibble < 14 {
+        return Ok("microsoft")
+    }
+    return Ok("future")
+}
+
+export fn from_bytes(bytes: List<Int>) -> String!String {
+    if bytes.len() != 16 {
+        return Err("UUID requires exactly 16 bytes, got {bytes.len()}")
+    }
+    let encoded = hex.encode_bytes(bytes)?
+    return format_compact(encoded)
+}
+
+export fn v4_from_bytes(bytes: List<Int>) -> String!String {
+    if bytes.len() != 16 {
+        return Err("UUID v4 requires exactly 16 bytes, got {bytes.len()}")
+    }
+    var out: List<Int> = []
+    for index, b in bytes {
+        if b < 0 || b > 255 {
+            return Err("byte at index {index} out of range: {b}")
+        }
+        if index == 6 {
+            out = out.push((b % 16) + 64)
+        } else if index == 8 {
+            out = out.push((b % 64) + 128)
+        } else {
+            out = out.push(b)
+        }
+    }
+    return from_bytes(out)
+}
+
+export fn v7_from_parts(unix_ms: Int, rand_bytes: List<Int>) -> String!String {
+    if unix_ms < 0 || unix_ms > 281474976710655 {
+        return Err("UUID v7 timestamp out of 48-bit range: {unix_ms}")
+    }
+    if rand_bytes.len() != 10 {
+        return Err("UUID v7 requires exactly 10 random bytes, got {rand_bytes.len()}")
+    }
+    let ts_hex = hex.from_int(unix_ms, 12)?
+    var tail: List<Int> = []
+    for index, b in rand_bytes {
+        if b < 0 || b > 255 {
+            return Err("random byte at index {index} out of range: {b}")
+        }
+        if index == 0 {
+            tail = tail.push((b % 16) + 112)
+        } else if index == 2 {
+            tail = tail.push((b % 64) + 128)
+        } else {
+            tail = tail.push(b)
+        }
+    }
+    let tail_hex = hex.encode_bytes(tail)?
+    return format_compact(ts_hex + tail_hex)
+}
+
+export fn v7_timestamp_ms(value: String) -> Int!String {
+    let ver = version(value)?
+    if ver != 7 {
+        return Err("expected UUID version 7, found version {ver}")
+    }
+    let compact = to_compact(value)?
+    let cs = chars_of(compact)
+    return hex.to_int(slice_chars(cs, 0, 12))
+}

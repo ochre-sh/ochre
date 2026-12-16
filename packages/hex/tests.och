@@ -1,0 +1,63 @@
+import "src/main" as hex
+
+test "validation" {
+    assert(hex.is_valid("0"))
+    assert(hex.is_valid("deadBEEF09"))
+    assert(!hex.is_valid(""))
+    assert(!hex.is_valid("0x10"))
+    assert(!hex.is_valid("zz"))
+    assert(!hex.is_valid("ab cd"))
+}
+
+test "encode and decode bytes" {
+    assert(hex.encode_byte(0) == Ok("00"))
+    assert(hex.encode_byte(15) == Ok("0f"))
+    assert(hex.encode_byte(255) == Ok("ff"))
+    assert(hex.encode_bytes([0, 10, 171, 255]) == Ok("000aabff"))
+    assert(hex.decode_bytes("000aABff") == Ok([0, 10, 171, 255]))
+    assert(hex.decode_bytes("") == Ok([]))
+}
+
+test "byte errors" {
+    match hex.encode_byte(-1) {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match hex.encode_byte(256) {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match hex.decode_bytes("abc") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match hex.decode_bytes("gg") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}
+
+test "integer conversion" {
+    assert(hex.from_int(0, 1) == Ok("0"))
+    assert(hex.from_int(0, 4) == Ok("0000"))
+    assert(hex.from_int(255, 4) == Ok("00ff"))
+    assert(hex.from_int(4096, 2) == Ok("1000"))
+    assert(hex.to_int("00ff") == Ok(255))
+    assert(hex.to_int("DEADBEEF") == Ok(3735928559))
+    assert(hex.to_int("018f6b4c8000") == Ok(1715492126720))
+}
+
+test "integer errors" {
+    match hex.from_int(-5, 2) {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match hex.to_int("") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+    match hex.to_int("1234567890abcdef") {
+        Err(_) => {},
+        Ok(_) => { assert(false) },
+    }
+}

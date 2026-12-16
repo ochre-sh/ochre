@@ -1,0 +1,140 @@
+fn nibble_char(n: Int) -> String {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    return digits[n]
+}
+
+fn char_value(ch: String) -> Int? {
+    let lower = ch.lower()
+    if lower == "0" { return Some(0) }
+    if lower == "1" { return Some(1) }
+    if lower == "2" { return Some(2) }
+    if lower == "3" { return Some(3) }
+    if lower == "4" { return Some(4) }
+    if lower == "5" { return Some(5) }
+    if lower == "6" { return Some(6) }
+    if lower == "7" { return Some(7) }
+    if lower == "8" { return Some(8) }
+    if lower == "9" { return Some(9) }
+    if lower == "a" { return Some(10) }
+    if lower == "b" { return Some(11) }
+    if lower == "c" { return Some(12) }
+    if lower == "d" { return Some(13) }
+    if lower == "e" { return Some(14) }
+    if lower == "f" { return Some(15) }
+    return None
+}
+
+export fn is_valid(text: String) -> Bool {
+    if text == "" {
+        return false
+    }
+    for ch in split(text, "") {
+        if ch != "" {
+            let v = char_value(ch)
+            match v {
+                Some(_) => {},
+                None => { return false },
+            }
+        }
+    }
+    return true
+}
+
+export fn encode_byte(n: Int) -> String!String {
+    if n < 0 || n > 255 {
+        return Err("byte out of range: {n} (expected 0..=255)")
+    }
+    let hi = n / 16
+    let lo = n % 16
+    return Ok(nibble_char(hi) + nibble_char(lo))
+}
+
+export fn encode_bytes(bytes: List<Int>) -> String!String {
+    var out = ""
+    for b in bytes {
+        out = out + encode_byte(b)?
+    }
+    return Ok(out)
+}
+
+export fn decode_bytes(text: String) -> List<Int>!String {
+    if text == "" {
+        return Ok([])
+    }
+    var nibbles: List<Int> = []
+    for ch in split(text, "") {
+        if ch != "" {
+            match char_value(ch) {
+                Some(v) => {
+                    nibbles = nibbles.push(v)
+                },
+                None => {
+                    return Err("invalid hex character: `{ch}`")
+                },
+            }
+        }
+    }
+    if nibbles.len() % 2 != 0 {
+        return Err("hex byte string must have an even number of digits")
+    }
+    var bytes: List<Int> = []
+    var i = 0
+    while i < nibbles.len() {
+        bytes = bytes.push(nibbles[i] * 16 + nibbles[i + 1])
+        i = i + 2
+    }
+    return Ok(bytes)
+}
+
+export fn from_int(n: Int, width: Int) -> String!String {
+    if n < 0 {
+        return Err("hex.from_int expects a non-negative integer, got {n}")
+    }
+    if width < 0 {
+        return Err("hex.from_int width must be non-negative, got {width}")
+    }
+    var digits: List<String> = []
+    var rem = n
+    if rem == 0 {
+        digits = ["0"]
+    } else {
+        while rem > 0 {
+            digits = digits.push(nibble_char(rem % 16))
+            rem = rem / 16
+        }
+    }
+    var rev = digits.reverse()
+    var out = ""
+    while rev.len() + out.len() < width {
+        out = out + "0"
+    }
+    for d in rev {
+        out = out + d
+    }
+    return Ok(out)
+}
+
+export fn to_int(text: String) -> Int!String {
+    if text == "" {
+        return Err("hex.to_int expects a non-empty hex string")
+    }
+    var count = 0
+    var acc = 0
+    for ch in split(text, "") {
+        if ch != "" {
+            count = count + 1
+            if count > 15 {
+                return Err("hex integer exceeds 15 digits (60-bit safe limit)")
+            }
+            match char_value(ch) {
+                Some(v) => {
+                    acc = acc * 16 + v
+                },
+                None => {
+                    return Err("invalid hex character: `{ch}`")
+                },
+            }
+        }
+    }
+    return Ok(acc)
+}
