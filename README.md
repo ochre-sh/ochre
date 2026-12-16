@@ -1,7 +1,8 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.7` (Developer Preview)
+> **Website & Live Playground:** https://ochrelang.org · **Status:** `v0.1.0-alpha.8` (Developer Preview)
 
+**Recommended for new code** — [alpha.8 syntax and migration](ALPHA8.md). From this checkout, run `cargo install --path crates/ochre-cli --force`. The published installers below still provide alpha.7 until the release changes.
 **Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
 ## Your first script

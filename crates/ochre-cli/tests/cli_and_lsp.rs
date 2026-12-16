@@ -20,7 +20,7 @@ fn cli_reports_alpha7_version() {
         .expect("failed to run ochre --version");
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(stdout.trim(), "ochre 0.1.0-alpha.7");
+    assert_eq!(stdout.trim(), "ochre 0.1.0-alpha.8");
 }
 
 #[test]

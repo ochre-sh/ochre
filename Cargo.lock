@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "ochre-cli"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "clap",
  "ochre-codegen",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "ochre-codegen"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -552,14 +552,14 @@ dependencies = [
 
 [[package]]
 name = "ochre-diagnostics"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "ariadne",
 ]
 
 [[package]]
 name = "ochre-lsp"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -573,21 +573,21 @@ dependencies = [
 
 [[package]]
 name = "ochre-project"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "ochre-syntax"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "ochre-diagnostics",
 ]
 
 [[package]]
 name = "ochre-types"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "ochre-diagnostics",
  "ochre-syntax",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "ochre-vm"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "ochre-diagnostics",
  "ochre-syntax",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "ochre-wasm"
-version = "0.1.0-alpha.7"
+version = "0.1.0-alpha.8"
 dependencies = [
  "ochre-diagnostics",
  "ochre-syntax",
