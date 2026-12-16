@@ -489,3 +489,163 @@ fn solver_backtracks_and_reports_conflicts() {
     let e = solve("1.1").err().unwrap();
     assert!(e.contains("app -> b") && e.contains("a -> b"), "{e}");
 }
+
+impl Project {
+    pub fn edit_dependency(
+        &self,
+        add: Option<&str>,
+        alias: Option<&str>,
+        version: &str,
+    ) -> Result<String> {
+        let file = self.root.join("ochre.toml");
+        let mut doc = fs::read_to_string(&file)
+            .map_err(|e| e.to_string())?
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?;
+        let key = alias
+            .or_else(|| add?.rsplit('/').next())
+            .ok_or("missing alias")?;
+        if !valid(key) {
+            return Err("invalid alias".into());
+        }
+        if !doc.contains_key("dependencies") {
+            doc["dependencies"] = toml_edit::Item::Table(Default::default());
+        }
+        let table = doc["dependencies"]
+            .as_table_mut()
+            .ok_or("invalid dependencies table")?;
+        if let Some(package) = add {
+            check(&Dep {
+                package: package.into(),
+                version: version.into(),
+            })?;
+            if table.contains_key(key) {
+                return Err(format!(
+                    "@{key} already exists. Try ochre add {package} --as my_{key}"
+                ));
+            }
+            let mut spec = toml_edit::InlineTable::new();
+            spec.insert("package", package.into());
+            spec.insert("version", version.into());
+            table.insert(key, toml_edit::value(spec));
+        } else if table.remove(key).is_none() {
+            return Err(format!("unknown alias {key}"));
+        }
+        let text = doc.to_string();
+        let changed = Project {
+            root: self.root.clone(),
+            manifest: text.parse().map_err(|e: toml::de::Error| e.to_string())?,
+        };
+        changed.graph(true, false)?;
+        save(&file, text.as_bytes())?;
+        Ok(format!(
+            "{} @{key}",
+            if add.is_some() { "Added" } else { "Removed" }
+        ))
+    }
+}
+
+fn credential() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .ok_or("missing home directory")?;
+    Ok(PathBuf::from(home)
+        .join(".ochre")
+        .join(format!("token-{:x}", Sha256::digest(registry()))))
+}
+fn request(endpoint: &str, data: Option<&[u8]>, token: &str) -> Result<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let base = registry();
+    if !(base.starts_with("https://")
+        || base
+            .strip_prefix("http://127.0.0.1:")
+            .is_some_and(|p| p.parse::<u16>().is_ok()))
+        || base.contains(['@', '#', '?', '\\'])
+    {
+        return Err("expected HTTPS or loopback registry".into());
+    }
+    if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected registry token".into());
+    }
+    let mut command = Command::new("curl");
+    command.args([
+        "-q",
+        "--globoff",
+        "-sS",
+        "--max-time",
+        "30",
+        "--fail-with-body",
+        "--config",
+        "-",
+        "--url",
+        &format!("{base}/api/{endpoint}"),
+    ]);
+    let mut cfg = format!("header = \"Authorization: Bearer {token}\"\n");
+    if let Some(data) = data {
+        // Send the body and credentials over stdin, never through the process arguments.
+        let body = String::from_utf8(data.to_vec()).map_err(|e| e.to_string())?;
+        cfg.push_str(&format!(
+            "data-binary = {}\n",
+            serde_json::to_string(&body).unwrap()
+        ));
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(cfg.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(format!("registry request failed: {text}"))
+    }
+}
+pub fn login() -> Result<String> {
+    use std::io::Write;
+    eprintln!("Create a CLI token in {}/dashboard and supply it through stdin.", registry());
+    let mut t = String::new();
+    std::io::stdin()
+        .read_line(&mut t)
+        .map_err(|e| e.to_string())?;
+    let me = request("me", None, t.trim())?;
+    let path = credential()?;
+    fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let tmp = path.with_extension(format!("new-{}", std::process::id()));
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(t.trim().as_bytes())
+        .map_err(|e| e.to_string())?;
+    drop(f);
+    fs::rename(tmp, path).map_err(|e| e.to_string())?;
+    Ok(me)
+}
+pub fn submit(endpoint: &str, data: &[u8]) -> Result<String> {
+    let token = std::env::var("OCHRE_TOKEN").or_else(|_| {
+        fs::read_to_string(credential()?).map_err(|_| "run ochre login first".to_string())
+    })?;
+    request(endpoint, Some(data), token.trim())
+}
+pub fn yank(spec: &str) -> Result<String> {
+    let (name, ver) = spec.rsplit_once('@').ok_or("expected package@version")?;
+    check(&Dep {
+        package: name.into(),
+        version: ver.into(),
+    })?;
+    let ver = Version::parse(ver).map_err(|e| e.to_string())?;
+    submit(&format!("yank/{name}/{ver}"), b"")
+}

@@ -38,6 +38,18 @@ struct Cli {
 enum Commands {
     /// Print package version, source revision and target as JSON
     BuildInfo,
+    /// Add a registry package
+    Add { package: String, #[arg(long="as")] alias: Option<String>, #[arg(long,default_value="*")] version:String },
+    /// Remove a dependency by local alias
+    Remove { alias:String },
+    /// Refresh compatible versions
+    Update,
+    /// Read a registry token on stdin
+    Login,
+    /// Package this project and publish it
+    Publish { #[arg(long)] dry_run:bool },
+    /// Withdraw package@version from new installs
+    Yank { release:String },
     /// Install and verify direct dependencies
     Deps { #[arg(long)] update: bool },
     /// Run a source file or the nearest project entry
@@ -91,6 +103,12 @@ enum Commands {
 }
 
 fn main() -> ExitCode {
+    use ochre_project::{packages, Project};
+    let project=||Project::find(Path::new("."));
+    let report=|r:Result<String,String>|match r {
+        Ok(s)=>{println!("{s}");ExitCode::SUCCESS}
+        Err(e)=>{eprintln!("error: {e}");ExitCode::FAILURE}
+    };
     let cli = Cli::parse();
     match (cli.command, cli.file) {
         (Some(Commands::BuildInfo), _) => {
@@ -99,6 +117,16 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         (Some(Commands::Run { file, args }), _) => with_entry(file, |path| run_file(path, args)),
+        (Some(Commands::Add{package,alias,version}),_)=>report(project().and_then(|p|p.edit_dependency(Some(&package),alias.as_deref(),&version))),
+        (Some(Commands::Remove{alias}),_)=>report(project().and_then(|p|p.edit_dependency(None,Some(&alias),"*"))),
+        (Some(Commands::Login),_)=>report(packages::login()),
+        (Some(Commands::Yank{release}),_)=>report(packages::yank(&release)),
+        (Some(Commands::Publish{dry_run}),_)=>report(project().and_then(|p|{
+            let (files,bytes)=p.bundle()?;
+            println!("{}",files.join("\n"));
+            if dry_run {Ok(format!("{} bytes, no upload",bytes.len()))}else{packages::submit("publish",&bytes)}
+        })),
+        (Some(Commands::Update),_)=>report(project().and_then(|p|p.list(true).map(|deps|format!("Updated {} dependencies",deps.len())))),
         (Some(Commands::Deps { update }), _) => {
             match ochre_project::Project::find(Path::new(".")).and_then(|p| p.list(update)) {
                 Ok(deps) => {
