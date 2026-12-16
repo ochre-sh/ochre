@@ -240,7 +240,7 @@ pub struct TypeChecker {
     methods: HashMap<(String, String), (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, VarInfo>>,
     type_vars: Vec<Option<Type>>,
-    pub float_sums: HashSet<(u32, usize, usize)>,
+    float_sums: HashSet<(u32, usize, usize)>,
     pending_returns: HashMap<String, FnDef>,
     inferring: HashSet<String>,
     return_ctx: Option<ReturnContext>,
@@ -290,6 +290,10 @@ impl TypeChecker {
         };
         checker.register_builtins();
         checker
+    }
+
+    pub fn is_float_sum(&self, span: Span) -> bool {
+        self.float_sums.contains(&(span.file_id, span.start, span.end))
     }
 
     fn fresh_var(&mut self) -> Type {

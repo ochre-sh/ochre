@@ -5,7 +5,7 @@ use ochre_diagnostics::{
 use ochre_syntax::ast::{Item, Program, TypeExprKind};
 use ochre_syntax::{format_source, parse, parse_with_file};
 use ochre_types::check;
-use ochre_vm::{compile, compile_for_repl, compile_for_test, TeardownReport, Value, Vm, VmOutcome};
+use ochre_vm::{compile_checked, compile_for_repl, compile_checked_tests, TeardownReport, Value, Vm, VmOutcome};
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
 use std::collections::HashSet;
@@ -413,13 +413,15 @@ fn run_tests(path: &Path) -> ExitCode {
             failed += 1;
             continue;
         };
-        let (symbols, diags) = ochre_types::analyze(&program);
+        let mut checker = ochre_types::TypeChecker::new();
+        let diags = checker.check_program(&program);
         if !diags.is_empty() {
             eprint_diagnostics_with_sources(&sources, &diags);
             failed += 1;
             continue;
         }
 
+        let symbols = checker.symbol_table();
         // Only discover tests declared in the target file itself (`file_id == 0`)
         // so imported helper modules' tests are not re-executed unintentionally.
         let test_fns: Vec<DiscoveredTest> = program
@@ -466,7 +468,7 @@ fn run_tests(path: &Path) -> ExitCode {
         discovered_total += test_fns.len();
 
         println!("running {} test(s) in `{name}`:", test_fns.len());
-        let compiled = compile_for_test(&program);
+        let compiled = compile_checked_tests(&program, &checker);
 
         for tf in test_fns {
             let t0 = Instant::now();
@@ -877,12 +879,13 @@ fn disasm_file(file: &Path) -> ExitCode {
     let Ok((_name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
-    let diags = check(&program);
+    let mut checker = ochre_types::TypeChecker::new();
+    let diags = checker.check_program(&program);
     if !diags.is_empty() {
         eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
-    let compiled = compile(&program);
+    let compiled = compile_checked(&program, &checker);
     print!("{}", compiled.disasm());
     ExitCode::SUCCESS
 }
@@ -891,12 +894,13 @@ fn run_file(file: &Path, script_args: Vec<String>) -> ExitCode {
     let Ok((_name, sources, program)) = load_program_with_imports(file) else {
         return ExitCode::FAILURE;
     };
-    let diags = check(&program);
+    let mut checker = ochre_types::TypeChecker::new();
+    let diags = checker.check_program(&program);
     if !diags.is_empty() {
         eprint_diagnostics_with_sources(&sources, &diags);
         return ExitCode::FAILURE;
     }
-    let compiled = compile(&program);
+    let compiled = compile_checked(&program, &checker);
     let mut vm = Vm::with_args(script_args);
     let mut stdout = io::stdout();
     let res = vm.run(compiled, &mut stdout);

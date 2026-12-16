@@ -5,7 +5,7 @@ pub mod stdlib;
 pub mod value;
 pub mod vm;
 
-pub use compiler::{compile, compile_for_repl, compile_for_test};
+pub use compiler::{compile, compile_checked, compile_checked_tests, compile_for_repl, compile_for_test};
 pub use value::{TeardownReport, Value};
 pub use vm::{Vm, VmOutcome};
 

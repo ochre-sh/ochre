@@ -1,7 +1,7 @@
 use ochre_diagnostics::Diagnostic;
 use ochre_syntax::{format_source, parse};
-use ochre_types::check;
-use ochre_vm::{compile, Value, Vm, VmOutcome};
+use ochre_types::TypeChecker;
+use ochre_vm::{compile_checked, Value, Vm, VmOutcome};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -74,7 +74,8 @@ pub fn run_ochre(source: &str) -> String {
         return serde_json::to_string(&resp).unwrap_or_default();
     }
 
-    let type_diags = check(&program);
+    let mut checker = TypeChecker::new();
+    let type_diags = checker.check_program(&program);
     if !type_diags.is_empty() {
         let resp = RunResponse {
             ok: false,
@@ -88,7 +89,7 @@ pub fn run_ochre(source: &str) -> String {
         return serde_json::to_string(&resp).unwrap_or_default();
     }
 
-    let compiled = compile(&program);
+    let compiled = compile_checked(&program, &checker);
     let mut vm = Vm::new();
     vm.enable_stderr_capture();
     let mut buf = Vec::new();

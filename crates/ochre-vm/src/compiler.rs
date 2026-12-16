@@ -770,31 +770,42 @@ impl<'a> FnCompiler<'a> {
 }
 
 pub fn compile(program: &Program) -> CompiledProgram {
-    compile_with_options(program, true, false)
+    compile_with_options(program, true, false, None)
 }
 
 pub fn compile_for_test(program: &Program) -> CompiledProgram {
-    compile_with_options(program, false, false)
+    compile_with_options(program, false, false, None)
 }
 
 pub fn compile_for_repl(program: &Program) -> CompiledProgram {
-    compile_with_options(program, false, true)
+    compile_with_options(program, false, true, None)
+}
+
+/// Reuse the analysis of this program for type-directed bytecode generation.
+pub fn compile_checked(program: &Program, checker: &ochre_types::TypeChecker) -> CompiledProgram {
+    compile_with_options(program, true, false, Some(checker))
+}
+
+pub fn compile_checked_tests(program: &Program, checker: &ochre_types::TypeChecker) -> CompiledProgram {
+    compile_with_options(program, false, false, Some(checker))
 }
 
 fn compile_with_options(
     program: &Program,
     auto_run_main: bool,
     repl_mode: bool,
+    checked: Option<&ochre_types::TypeChecker>,
 ) -> CompiledProgram {
     // An empty list has no runtime element tag. Recover the typed zero only
     // for programs using sum, sharing the answer across all nested functions.
     let sums = std::cell::OnceCell::new();
     let float_sum = |span: Span| {
-        sums.get_or_init(|| {
+        let checker = checked.unwrap_or_else(|| sums.get_or_init(|| {
             let mut checker = ochre_types::TypeChecker::new();
             checker.check_program(program);
-            checker.float_sums
-        }).contains(&(span.file_id, span.start, span.end))
+            checker
+        }));
+        checker.is_float_sum(span)
     };
     let mut functions = Vec::new();
     let mut fn_indices = HashMap::new();
