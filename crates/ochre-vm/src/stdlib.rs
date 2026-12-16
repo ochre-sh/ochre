@@ -92,6 +92,28 @@ pub fn call_native(
             Arc::make_mut(&mut list).push(args[1].clone());
             Ok(Value::List(list))
         }
+        "read_lines" | "append_file" => {
+            use std::io::Write;
+            let Some(Value::Str(path)) = args.first() else {
+                return Err(format!("`{name}` expects a String path"));
+            };
+            let result = if name == "read_lines" {
+                std::fs::read_to_string(path.as_str()).map(|text| {
+                    let lines = text.lines().map(|s| Value::Str(Arc::new(s.to_owned()))).collect();
+                    Value::List(Arc::new(lines))
+                })
+            } else {
+                let Some(Value::Str(text)) = args.get(1) else {
+                    return Err("`append_file` expects (String, String)".into());
+                };
+                std::fs::OpenOptions::new().create(true).append(true).open(path.as_str())
+                    .and_then(|mut file| file.write_all(text.as_bytes()))
+                    .map(|_| Value::Void)
+            };
+            Ok(Value::Result(result.map(Box::new).map_err(|error| {
+                Box::new(Value::Str(Arc::new(format!("{name} `{path}`: {error}"))))
+            })))
+        }
         "read_file" => match args.first() {
             Some(Value::Str(path)) => match std::fs::read_to_string(path.as_str()) {
                 Ok(content) => Ok(Value::Result(Ok(Box::new(Value::Str(Arc::new(content)))))),
@@ -423,6 +445,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "clock",
     "push",
     "read_file",
+    "read_lines",
+    "append_file",
     "write_file",
     "join",
     "channel",

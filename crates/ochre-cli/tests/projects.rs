@@ -1,0 +1,62 @@
+use std::{fs, path::PathBuf, process::Command};
+
+struct Project(PathBuf);
+impl Project {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("ochre-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn run(&self, args: &[&str], ok: bool) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_ochre"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.success(), ok, "{err}");
+        if ok {
+            String::from_utf8(out.stdout).unwrap()
+        } else {
+            err
+        }
+    }
+}
+impl Drop for Project {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn lines_and_append() {
+    let p = Project::new("lines");
+    fs::write(
+        p.0.join("main.och"),
+        r#"
+append_file("team", "Ama\r\n\n")
+append_file("team", "Kofi")
+match read_lines("team") {
+    Ok(lines) => say(lines.len()),
+    Err(e) => say(e),
+}
+match read_lines("missing") {
+    Ok(lines) => say("unexpected"),
+    Err(e) => say(e),
+}
+"#,
+    )
+    .unwrap();
+    let output = p.run(&["main.och"], true);
+    assert!(output.starts_with("3\nread_lines `missing`"), "{output}");
+    assert_eq!(
+        fs::read_to_string(p.0.join("team")).unwrap(),
+        "Ama\r\n\nKofi"
+    );
+    fs::write(
+        p.0.join("legacy.och"),
+        "fn read_lines() -> Int { return 42 }\nprintln(read_lines())",
+    )
+    .unwrap();
+    assert_eq!(p.run(&["legacy.och"], true), "42\n");
+}
