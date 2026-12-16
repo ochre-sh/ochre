@@ -6,6 +6,118 @@ pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
     if exact.is_file() || exact.extension().is_some() {
         return Ok(exact);
     }
+    if let Some(alias) = name.strip_prefix('@') {
+        return Project::find(base)?.dependency(alias);
+    }
     let source = exact.with_extension("och");
     Ok(if source.is_file() { source } else { exact })
+}
+
+pub struct Project {
+    root: PathBuf,
+    manifest: toml::Table,
+}
+
+impl Project {
+    pub fn find(base: &Path) -> Result<Self, String> {
+        let dir = std::path::absolute(base).map_err(|e| e.to_string())?;
+        let root = dir
+            .ancestors()
+            .find(|p| p.join("ochre.toml").is_file())
+            .ok_or_else(|| {
+                format!(
+                    "no ochre.toml above {}. Run ochre init to start a project",
+                    dir.display()
+                )
+            })?;
+        Self::load(root)
+    }
+
+    fn load(root: &Path) -> Result<Self, String> {
+        let file = root.join("ochre.toml");
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let manifest = text
+            .parse::<toml::Table>()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(Self {
+            root: root.into(),
+            manifest,
+        })
+    }
+
+    pub fn entry(&self) -> Result<PathBuf, String> {
+        let name = self
+            .manifest
+            .get("package")
+            .and_then(|p| p.get("entry"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "{}: expected [package] entry string",
+                    self.root.join("ochre.toml").display()
+                )
+            })?;
+        existing(self.root.join(name))
+    }
+
+    fn dependencies(&self) -> Result<Option<&toml::Table>, String> {
+        self.manifest
+            .get("dependencies")
+            .map(|v| {
+                v.as_table()
+                    .ok_or_else(|| "expected a [dependencies] table".to_string())
+            })
+            .transpose()
+    }
+
+    pub fn list(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut result = Vec::new();
+        if let Some(table) = self.dependencies()? {
+            for name in table.keys() {
+                result.push((name.clone(), self.dependency(name)?));
+            }
+        }
+        Ok(result)
+    }
+
+    fn dependency(&self, alias: &str) -> Result<PathBuf, String> {
+        if alias.is_empty()
+            || !alias
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("invalid dependency alias `{alias}`"));
+        }
+        let spec = self
+            .dependencies()?
+            .and_then(|t| t.get(alias))
+            .ok_or_else(|| {
+                format!(
+                    "unknown dependency `@{alias}` in {}",
+                    self.root.join("ochre.toml").display()
+                )
+            })?;
+        let path = spec
+            .get("path")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                format!("expected {alias} = {{ path = \"...\" }} under [dependencies]")
+            })?;
+        let target = self.root.join(path);
+        if target.is_dir() {
+            Self::load(&target)?.entry()
+        } else {
+            existing(target)
+        }
+    }
+}
+
+fn existing(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("missing project file `{}`", path.display()))
+    }
 }

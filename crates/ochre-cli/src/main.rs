@@ -38,9 +38,11 @@ struct Cli {
 enum Commands {
     /// Print package version, source revision and target as JSON
     BuildInfo,
-    /// Compile and run an Ochre source file
+    /// List and validate direct local dependencies
+    Deps,
+    /// Run a source file or the nearest project entry
     Run {
-        file: PathBuf,
+        file: Option<PathBuf>,
         /// Arguments forwarded to the Ochre script (`args()`)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -56,7 +58,7 @@ enum Commands {
         emit_obj: bool,
     },
     /// Parse and type-check an Ochre source file without running it
-    Check { file: PathBuf },
+    Check { file: Option<PathBuf> },
     /// Format an Ochre source file
     Fmt {
         file: PathBuf,
@@ -96,7 +98,17 @@ fn main() -> ExitCode {
                 env!("CARGO_PKG_VERSION"), env!("OCHRE_REVISION"), env!("OCHRE_TARGET"));
             ExitCode::SUCCESS
         }
-        (Some(Commands::Run { file, args }), _) => run_file(&file, args),
+        (Some(Commands::Run { file, args }), _) => with_entry(file, |path| run_file(path, args)),
+        (Some(Commands::Deps), _) => {
+            match ochre_project::Project::find(Path::new(".")).and_then(|p| p.list()) {
+                Ok(deps) => {
+                    if deps.is_empty() { println!("No local dependencies"); }
+                    for (name, path) in deps { println!("@{name}  {}", path.display()); }
+                    ExitCode::SUCCESS
+                }
+                Err(message) => { eprintln!("error: {message}"); ExitCode::FAILURE }
+            }
+        }
         (
             Some(Commands::Build {
                 file,
@@ -105,7 +117,7 @@ fn main() -> ExitCode {
             }),
             _,
         ) => build_file(&file, output, emit_obj),
-        (Some(Commands::Check { file }), _) => check_file(&file),
+        (Some(Commands::Check { file }), _) => with_entry(file, check_file),
         (Some(Commands::Fmt { file, write, check }), _) => fmt_file(&file, write, check),
         (Some(Commands::Test { path }), _) => run_tests(&path),
         (Some(Commands::Init { name }), _) => init_project(name),
@@ -115,6 +127,14 @@ fn main() -> ExitCode {
         (Some(Commands::Repl), _) => run_repl(),
         (None, Some(file)) => run_file(&file, cli.args),
         (None, None) => run_repl(),
+    }
+}
+
+fn with_entry(file: Option<PathBuf>, action: impl FnOnce(&Path) -> ExitCode) -> ExitCode {
+    if let Some(path) = file { return action(&path); }
+    match ochre_project::Project::find(Path::new(".")).and_then(|p| p.entry()) {
+        Ok(path) => action(&path),
+        Err(message) => { eprintln!("error: {message}"); ExitCode::FAILURE }
     }
 }
 

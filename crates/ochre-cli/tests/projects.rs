@@ -73,3 +73,23 @@ fn imports_prefer_literal_files() {
     fs::write(p.0.join("team"), "fn size() => 4").unwrap();
     assert_eq!(p.run(&["main.och"], true), "4\n");
 }
+
+#[test]
+fn local_packages() {
+    let p = Project::new("packages");
+    fs::create_dir(p.0.join("lib")).unwrap();
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nentry='main.och'\n[dependencies]\nteam={path='lib'}",
+    )
+    .unwrap();
+    fs::write(p.0.join("lib/ochre.toml"), "[package]\nentry='team.och'").unwrap();
+    fs::write(p.0.join("main.och"), "import \"@team\"\nsay(size())").unwrap();
+    assert!(p.run(&["deps"], false).contains("team.och"));
+    fs::write(p.0.join("lib/team.och"), "fn size() => 3").unwrap();
+    assert!(p.run(&["deps"], true).contains("@team"));
+    p.run(&["check"], true);
+    assert_eq!(p.run(&["run"], true), "3\n");
+    fs::write(p.0.join("main.och"), "import \"@absent\"").unwrap();
+    assert!(p.run(&["check"], false).contains("unknown dependency"));
+}

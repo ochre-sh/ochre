@@ -2,3 +2,6 @@
 name = "ochre-project"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+toml = { version = "0.9", default-features = false, features = ["parse","std","serde"] }
