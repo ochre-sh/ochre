@@ -513,7 +513,13 @@ fn load_imported_module(
             Item::Import { path, span } => {
                 load_imported_module(
                     ws,
-                    &base_dir.join(&path),
+                    &match ochre_project::resolve(base_dir, &path) {
+                        Ok(file) => file,
+                        Err(message) => {
+                            parse_diags.push(Diagnostic::error(message, span));
+                            continue;
+                        }
+                    },
                     span,
                     visited,
                     recorded_deps,
@@ -560,7 +566,13 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
                     let base = rp.parent().unwrap_or_else(|| Path::new("."));
                     load_imported_module(
                         ws,
-                        &base.join(&path),
+                        &match ochre_project::resolve(base, &path) {
+                            Ok(file) => file,
+                            Err(message) => {
+                                diags.push(Diagnostic::error(message, span));
+                                continue;
+                            }
+                        },
                         span,
                         &mut visited,
                         &mut recorded_deps,

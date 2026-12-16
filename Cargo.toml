@@ -9,6 +9,7 @@ members = [
     "crates/ochre-lsp",
     "crates/ochre-wasm",
     "crates/ochre-cli",
+    "crates/ochre-project",
 ]
 
 [workspace.package]

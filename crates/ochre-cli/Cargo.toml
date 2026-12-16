@@ -8,6 +8,7 @@ name = "ochre"
 path = "src/main.rs"
 
 [dependencies]
+ochre-project = { path = "../ochre-project" }
 clap.workspace = true
 rustyline.workspace = true
 ochre-diagnostics.workspace = true

@@ -60,3 +60,16 @@ match read_lines("missing") {
     .unwrap();
     assert_eq!(p.run(&["legacy.och"], true), "42\n");
 }
+
+#[test]
+fn imports_prefer_literal_files() {
+    let p = Project::new("modules");
+    fs::write(p.0.join("main.och"), "import \"team\"\nsay(size())").unwrap();
+    assert!(p
+        .run(&["check", "main.och"], false)
+        .contains("could not read imported file"));
+    fs::write(p.0.join("team.och"), "fn size() => 3").unwrap();
+    assert_eq!(p.run(&["main.och"], true), "3\n");
+    fs::write(p.0.join("team"), "fn size() => 4").unwrap();
+    assert_eq!(p.run(&["main.och"], true), "4\n");
+}

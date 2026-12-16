@@ -528,6 +528,7 @@ dependencies = [
  "ochre-codegen",
  "ochre-diagnostics",
  "ochre-lsp",
+ "ochre-project",
  "ochre-syntax",
  "ochre-types",
  "ochre-vm",
@@ -563,11 +564,16 @@ dependencies = [
  "lsp-server",
  "lsp-types",
  "ochre-diagnostics",
+ "ochre-project",
  "ochre-syntax",
  "ochre-types",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "ochre-project"
+version = "0.1.0-alpha.7"
 
 [[package]]
 name = "ochre-syntax"

@@ -1,0 +1,4 @@
+[package]
+name = "ochre-project"
+version.workspace = true
+edition.workspace = true

@@ -163,8 +163,17 @@ fn load_module_recursive(
 
     for item in program.items {
         match item {
-            Item::Import { path, .. } => {
-                let import_path = base_dir.join(&path);
+            Item::Import { path, span } => {
+                let import_path = ochre_project::resolve(base_dir, &path).and_then(|target| {
+                    if target.is_file() { Ok(target) } else {
+                        Err(format!("could not read imported file `{}`", target.display()))
+                    }
+                }).map_err(|message| {
+                    let error = Diagnostic::error(message, span)
+                        .with_help("check the path relative to the importing file or the dependency in ochre.toml");
+                    eprint_diagnostics_with_sources(sources, &[error]);
+                    ExitCode::FAILURE
+                })?;
                 load_module_recursive(&import_path, visited, sources, out_items)?;
             }
             other => local_items.push(other),
