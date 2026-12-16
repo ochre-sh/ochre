@@ -2,15 +2,24 @@ use std::path::{Path, PathBuf};
 
 /// A literal file always wins, including extensionless alpha.7 modules.
 pub fn resolve(base: &Path, name: &str) -> Result<PathBuf, String> {
+    resolve_with(base, name, Path::is_file)
+}
+
+/// Editors can include open buffers and record candidates for change notifications.
+pub fn resolve_with(
+    base: &Path,
+    name: &str,
+    mut available: impl FnMut(&Path) -> bool,
+) -> Result<PathBuf, String> {
     let exact = base.join(name);
-    if exact.is_file() || exact.extension().is_some() {
+    if available(&exact) || exact.extension().is_some() {
         return Ok(exact);
     }
     if let Some(alias) = name.strip_prefix('@') {
         return Project::find(base)?.dependency(alias);
     }
     let source = exact.with_extension("och");
-    Ok(if source.is_file() { source } else { exact })
+    Ok(if available(&source) { source } else { exact })
 }
 
 pub struct Project {

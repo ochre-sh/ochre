@@ -513,7 +513,7 @@ fn load_imported_module(
             Item::Import { path, span } => {
                 load_imported_module(
                     ws,
-                    &match ochre_project::resolve(base_dir, &path) {
+                    &match resolve_module(ws, base_dir, &path, recorded_deps) {
                         Ok(file) => file,
                         Err(message) => {
                             parse_diags.push(Diagnostic::error(message, span));
@@ -533,6 +533,20 @@ fn load_imported_module(
         }
     }
     out_items.extend(local_items);
+}
+
+fn resolve_module(
+    ws: &WorkspaceState,
+    base: &Path,
+    name: &str,
+    deps: &mut HashSet<PathBuf>,
+) -> Result<PathBuf, String> {
+    ochre_project::resolve_with(base, name, |file| {
+        let path = normalize_path(file);
+        let open = ws.path_to_uri.contains_key(&path);
+        deps.insert(path);
+        open || file.is_file()
+    })
 }
 
 fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
@@ -566,7 +580,7 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
                     let base = rp.parent().unwrap_or_else(|| Path::new("."));
                     load_imported_module(
                         ws,
-                        &match ochre_project::resolve(base, &path) {
+                        &match resolve_module(ws, base, &path, &mut recorded_deps) {
                             Ok(file) => file,
                             Err(message) => {
                                 diags.push(Diagnostic::error(message, span));
@@ -881,6 +895,22 @@ fn build_completions(symbols: Option<&SymbolTable>) -> Vec<CompletionItem> {
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn extensionless_import_tracks_unsaved_candidates() {
+        let mut ws = WorkspaceState::default();
+        let base = std::env::temp_dir().join("ochre-overlay-test");
+        let mut deps = HashSet::new();
+        let source = normalize_path(&base.join("team.och"));
+        let exact = normalize_path(&base.join("team"));
+        ws.path_to_uri.insert(source.clone(), file_path_to_uri(&source).unwrap());
+        let selected = resolve_module(&ws, &base, "team", &mut deps).unwrap();
+        assert_eq!(normalize_path(&selected), source);
+        assert!(deps.contains(&exact) && deps.contains(&source));
+        ws.path_to_uri.insert(exact.clone(), file_path_to_uri(&exact).unwrap());
+        let selected = resolve_module(&ws, &base, "team", &mut deps).unwrap();
+        assert_eq!(normalize_path(&selected), exact);
+    }
 
     #[test]
     fn hover_and_position_helpers() {
