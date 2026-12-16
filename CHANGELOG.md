@@ -8,6 +8,8 @@ The current official release is **v0.1.0-alpha.7**. Changes under **Unreleased**
 
 ### Alpha.8 development build
 
+- New projects use edition 2026 with private declarations, explicit exports and selective or namespaced imports. Registry packages support multi-file archives, transitive resolution, locked downloads, publishing and withdrawal.
+
 - The CLI now reports `0.1.0-alpha.8`. Remote single-file modules resolve semantic versions, verify SHA-256 and reuse `ochre.lock`. Run `ochre deps --update` to refresh pins.
 
 ### Language

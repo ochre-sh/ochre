@@ -5,6 +5,8 @@
 **Recommended for new code** — [alpha.8 syntax and migration](ALPHA8.md). From this checkout, run `cargo install --path crates/ochre-cli --force`. The published installers below still provide alpha.7 until the release changes.
 **Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
+See the [alpha.8 package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and local registry testing.
+
 ## Your first script
 
 Save this as `hello.och` and run `ochre hello.och`. Top-level statements run in order. You can add a `main` function later.
