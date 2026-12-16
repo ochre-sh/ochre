@@ -1,4 +1,4 @@
-# Writing Ochre in the alpha.8 preview
+# Writing Ochre in alpha.8
 
 This guide covers the development branch. The installed alpha.7 CLI and published playground still use the previous syntax. Build the preview from the repository root and try the [team workload](examples/alpha8.och).
 
@@ -186,4 +186,65 @@ ochre check
 ochre run
 ```
 
-The first lists and validates direct dependency paths. The next two check and run the nearest manifest’s entry. You should see `3`. Edit the dependency table to add or remove local paths. This preview has no registry, remote downloads, lockfile or version solver. Existing commands such as `ochre run main.och` still work without a manifest.
+The first lists and validates direct dependency paths. The next two check and run the nearest manifest’s entry. You should see `3`. Edit the dependency table to add or remove local paths. Existing commands such as `ochre run main.och` still work without a manifest.
+## Compare the same program
+
+In alpha.7 you might write this.
+
+```ochre runnable {"stdout":"Hello, Ama!\n"}
+fn greet(name: Str) -> Str {
+    return "Hello, {name}!"
+}
+println(greet("Ama"))
+```
+
+Here is the recommended alpha.8 form.
+
+```ochre runnable {"stdout":"Hello, Ama!\n"}
+fn greet(name: String) => "Hello, {name}!"
+say(greet("Ama"))
+```
+
+Use braces for longer functions. A project that defines its own `say` or type named `String` keeps that meaning. Keep `println` or `Str` in those scopes. Diagnostics and `type_of` still use `Str`.
+
+## Upgrade one feature at a time
+
+| Earlier form | Recommended in alpha.8 |
+| --- | --- |
+| `trim(name)` | `name.trim()` |
+| `map(ids, (n) => n + 1)` | `ids.map(n => n + 1)` |
+| `Member { name: name }` | `Member { name }` |
+| Repeated role values | Declare `role: String = "Member"` once |
+| Manual position counter | `for index, value in items` starting at zero |
+| `fn test_names() { ... }` | `test "names are unique" { ... }` |
+| `import "team.och"` | `import "team"` when no literal file shadows it |
+
+
+## Remote packages
+
+Start with `ochre init roster` and enter the new directory. Open `ochre.toml` and add one line under its existing dependencies heading. Replace the example URL with a package directory you trust. Ochre has no central registry.
+
+```toml
+[dependencies]
+people = { registry = "https://example.org/packages/people", version = "^1.2" }
+```
+
+In `src/main.och`, use `import "@people"` and call functions declared by the module. For example, use `say(member_count())` if it defines that function. To develop locally, replace the dependency line with `people = { path = "lib/people.och" }`.
+
+## Install once and reuse
+
+- `ochre deps` installs all direct dependencies without executing their code. The CLI also installs imported modules automatically during checking and running. The editor reads the cache offline.
+- The first install uses curl to fetch the package’s HTTPS `index.toml`. Ochre chooses the highest compatible semantic version. For example, `^1.2` accepts 1.9.0 and excludes 2.0.0. Use `=1.2.3` for an exact pin.
+- Ochre checks the module’s SHA-256 before caching it under `.ochre/packages`. Commit `ochre.lock` with your manifest. Ignore `.ochre/`. Compatible pins work offline while cached. A missing file is downloaded at its locked version.
+- Run `ochre deps --update` to refresh direct dependencies. Review the lockfile diff and run tests before committing. If a checksum fails, inspect the source and cache before retrying. A checksum from a registry does not establish the author's identity.
+
+## Host a module
+
+Serve a self-contained UTF-8 file called `1.2.3.och` and an `index.toml` alongside it. Compute the actual digest with `sha256sum 1.2.3.och` and substitute the 64 hexadecimal characters below.
+
+```toml
+[versions]
+"1.2.3" = "replace-with-sha256"
+```
+
+Use a direct HTTPS endpoint without redirects. The downloader requests at most 4 MiB per file and allows 20 seconds per request. Remote dependencies are single files. There is no transitive version solver or publishing service. Local project directories remain supported.

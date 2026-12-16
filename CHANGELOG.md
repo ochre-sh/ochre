@@ -6,6 +6,10 @@ The current official release is **v0.1.0-alpha.7**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Alpha.8 development build
+
+- The CLI now reports `0.1.0-alpha.8`. Remote single-file modules resolve semantic versions, verify SHA-256 and reuse `ochre.lock`. Run `ochre deps --update` to refresh pins.
+
 ### Language
 
 - Unknown assignments suggest a nearby variable or a declaration. Missing imports point at the import statement.

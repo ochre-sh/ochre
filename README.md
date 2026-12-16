@@ -11,12 +11,12 @@ Save this as `hello.och` and run `ochre hello.och`. Top-level statements run in 
 
 ```ochre
 let name = "Ama"
-println("Hello, {name}!")
+say("Hello, {name}!")
 ```
 
 The output is `Hello, Ama!`. Change the name, then try [doubling a list of prices](examples/first_steps.och). The compiler infers the callback parameter type from the list.
 
-**Alpha.8 development preview.** Try `say("Hello, Ochre!")` with the CLI built from this branch. It writes a line just like `println`. Read the [syntax guide](ALPHA8.md), run the [shopping cart example](examples/alpha8.och), or review the [next alpha plan](NEXT-ALPHA.md). Use `ochre build-info` to identify the source revision and target. The revision identifies HEAD and excludes uncommitted edits.
+**Alpha.8 development preview.** Try `say("Hello, Ochre!")` with the CLI built from this branch. It writes a line just like `println`. Read the [syntax guide](ALPHA8.md), run the [team roster example](examples/alpha8.och), or review the [next alpha plan](NEXT-ALPHA.md). Use `ochre build-info` to identify the source revision and target. The revision identifies HEAD and excludes uncommitted edits.
 
 ---
 
@@ -34,7 +34,7 @@ The output is `Hello, Ama!`. Change the name, then try [doubling a list of price
 
 ```ochre
 struct User {
-    name: Str,
+    name: String,
     age: Int,
 }
 
@@ -44,7 +44,7 @@ enum Role {
 }
 
 impl User {
-    fn greet(self, role: Role) -> Str {
+    fn greet(self, role: Role) -> String {
         let badge = match role {
             Role.Admin => "admin",
             Role.Member(lvl) => "member(lv.{lvl})",
@@ -53,23 +53,23 @@ impl User {
     }
 }
 
-fn divide(a: Float, b: Float) -> Float!Str {
+fn divide(a: Float, b: Float) -> Float!String {
     if b == 0.0 { return Err("division by zero") }
     return Ok(a / b)
 }
 
 fn main() {
     let ada = User { name: "Ada", age: 28 }
-    println(ada.greet(Role.Member(3)))
+    say(ada.greet(Role.Member(3)))
 
     // TypeScript-style closures + higher-order functions
     let nums = [1, 2, 3, 4, 5]
     let doubled = map(nums, (n: Int) => n * 2)
-    println("doubled = {doubled}")
+    say("doubled = {doubled}")
 
     // Error handling with `??`
     let q = divide(10.0, 2.0) ?? 0.0
-    println("10 / 2 = {q}")
+    say("10 / 2 = {q}")
 }
 ```
 
@@ -138,10 +138,10 @@ ochre upgrade                            # Upgrade to the latest release
 ## Language & Runtime Semantics (Current Alpha)
 
 - **Deep immutability & Copy-on-Write (`let` vs `var`):** `let` bindings are deeply immutable — attempting to reassign or mutate nested list/map/struct elements (`xs[0] = 9`, `rows[0][1] = 7`, `p.x = 2`) is rejected at compile time. Use `var` to mutate; Copy-on-Write (`Arc`) guarantees aliased snapshots remain isolated.
-- **Dynamic JSON & Checked Extraction (`json_parse`, `as_*`):** `json_parse(raw: Str)` returns a dynamically typed JSON value wrapped in `Result`. Dynamic values cannot be implicitly assigned to concrete types — use the explicit checked extractors (`as_int`, `as_float`, `as_str`, `as_bool`, `as_list`, `as_map`) to validate and extract concrete values. Finite IEEE 754 `Float` values (including `-0.0`) round-trip bit-exactly through `json_stringify` / `json_parse`; non-finite floats (`NaN`, `Infinity`) serialize to JSON `null`, integers in `i64` range retain `Int`, and wider JSON integers fall back to `Float`.
-- **HTTP Server (`http_serve`):** Requires a 1-argument handler `(req: Map<Str, Str>) -> Map<Str, ...>`. Response `"status"` accepts an `Int` (`200..=599`) or numeric `Str` (`"200"`..`"599"`); missing status defaults to `200`. Invalid/informational (`1xx`) status values or handler errors are logged server-side and return a clean `500 Internal Server Error` without exposing internal runtime details. `204 No Content` and `304 Not Modified` omit body and `Content-Length`; `205 Reset Content` emits `Content-Length: 0` with no body; `HEAD` preserves representation headers with no body.
+- **Dynamic JSON & Checked Extraction (`json_parse`, `as_*`):** `json_parse(raw: String)` returns a dynamically typed JSON value wrapped in `Result`. Dynamic values cannot be implicitly assigned to concrete types — use the explicit checked extractors (`as_int`, `as_float`, `as_str`, `as_bool`, `as_list`, `as_map`) to validate and extract concrete values. Finite IEEE 754 `Float` values (including `-0.0`) round-trip bit-exactly through `json_stringify` / `json_parse`; non-finite floats (`NaN`, `Infinity`) serialize to JSON `null`, integers in `i64` range retain `Int`, and wider JSON integers fall back to `Float`.
+- **HTTP Server (`http_serve`):** Requires a 1-argument handler `(req: Map<String, String>) -> Map<String, ...>`. Response `"status"` accepts an `Int` (`200..=599`) or numeric `String` (`"200"`..`"599"`); missing status defaults to `200`. Invalid/informational (`1xx`) status values or handler errors are logged server-side and return a clean `500 Internal Server Error` without exposing internal runtime details. `204 No Content` and `304 Not Modified` omit body and `Content-Length`; `205 Reset Content` emits `Content-Length: 0` with no body; `HEAD` preserves representation headers with no body.
 - **Test Runner (`ochre test`):** Runs each parameterless `fn test_*()` (returning `Void` or `T!E`) in an isolated fresh VM after module initialization. Returned/propagated `Err`, assertion/runtime failures, explicit `exit(...)` calls, unjoined spawned tasks, unsupported signatures, and zero-test suites all fail with a nonzero process exit status.
-- **Cranelift Native AOT (`ochre build`):** Currently targets the core native subset (`Int`, `Float`, `Bool`, `Str` literals, functions, recursion, `if`/`else`, `while`, `for ..`, short-circuit `&&`/`||`, `print`/`println`/`eprintln`, `is_finite`, `exit`, `--emit-obj`). Structs, enums, lists, maps, closures, channels, and `http_serve` currently execute on the bytecode VM (`ochre run`). Linking a native executable requires a system C compiler (`cc`) and links dynamically against system `libc` and `libm` (`-lm`).
+- **Cranelift Native AOT (`ochre build`):** Currently targets the core native subset (`Int`, `Float`, `Bool`, `String` literals, functions, recursion, `if`/`else`, `while`, `for ..`, short-circuit `&&`/`||`, `print`/`println`/`eprintln`, `is_finite`, `exit`, `--emit-obj`). Structs, enums, lists, maps, closures, channels, and `http_serve` currently execute on the bytecode VM (`ochre run`). Linking a native executable requires a system C compiler (`cc`) and links dynamically against system `libc` and `libm` (`-lm`).
 
 ---
 
