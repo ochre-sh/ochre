@@ -1315,10 +1315,15 @@ impl TypeChecker {
                                 ));
                             }
                         } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                format!("undefined variable `{name}`"),
-                                *span,
-                            ));
+                            let mut error = Diagnostic::error(
+                                format!("undefined variable `{name}`"), *span,
+                            ).with_label("assignment needs an existing binding");
+                            let visible = self.scopes.iter().flat_map(|scope| scope.keys());
+                            error = match spelling_hint(name, visible) {
+                                Some(candidate) => error.with_help(format!("did you mean `{candidate}`?")),
+                                None => error.with_help(format!("declare it first with `var {name} = ...`")),
+                            };
+                            self.diagnostics.push(error);
                         }
                     }
                     AssignTarget::Field {
@@ -3972,6 +3977,10 @@ mod tests {
 
     #[test]
     fn suggests_only_unambiguous_visible_names() {
+        let errors = check_src("var count = 1\nconut = 2");
+        assert_eq!(errors[0].help.as_deref(), Some("did you mean `count`?"));
+        let errors = check_src("members = 2");
+        assert!(errors[0].help.as_ref().unwrap().contains("var members"));
         let errors = check_src("pritnln(42)");
         assert_eq!(errors[0].help.as_deref(), Some("did you mean `println`?"));
         let errors = check_src("let price = 1\nprintln(prcie)");
