@@ -795,6 +795,11 @@ impl Vm {
                     let mut args: Vec<Value> = self.stack.drain(args_start..).collect();
                     let receiver = self.pop(span)?;
                     match &receiver {
+                        Value::List(_) | Value::Map(_) => {
+                            args.insert(0, receiver);
+                            let result = self.collection_method(&method_name, args, span, stdout)?;
+                            self.stack.push(result);
+                        }
                         Value::Str(text) => {
                             let result = match (method_name.as_str(), args.as_slice()) {
                                 ("upper", []) => Value::Str(Arc::new(text.to_uppercase())),
@@ -1201,6 +1206,47 @@ impl Vm {
             )
             .into()),
         }
+    }
+
+    fn collection_method(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        span: Span,
+        stdout: &mut dyn Write,
+    ) -> Result<Value, ExecStop> {
+        if matches!(name, "map" | "filter" | "reduce" | "push" | "contains" | "len") {
+            return self.call_native_builtin(name, args, span, stdout);
+        }
+        if let [Value::Map(map)] = args.as_slice() {
+            if name == "is_empty" { return Ok(Value::Bool(map.is_empty())); }
+        }
+        let Some(Value::List(list)) = args.first() else {
+            return Err(ExecStop::error(format!("invalid collection method `{name}`"), span));
+        };
+        if let [_, callback] = args.as_slice() {
+            if matches!(name, "find" | "all" | "any") {
+                for item in list.iter() {
+                    if self.ctx.is_cancelled() { return Err(ExecStop::Cancelled); }
+                    let result = self.call_callable(callback, vec![item.clone()], span, stdout)?;
+                    let Value::Bool(hit) = result else {
+                        return Err(ExecStop::error(format!("`{name}` predicate must return Bool"), span));
+                    };
+                    if name == "find" && hit {
+                        return Ok(Value::Option(Some(Box::new(item.clone()))));
+                    }
+                    if (name == "all" && !hit) || (name == "any" && hit) {
+                        return Ok(Value::Bool(hit));
+                    }
+                }
+                return Ok(if name == "find" { Value::Option(None) } else { Value::Bool(name == "all") });
+            }
+        }
+        if args.len() != 1 {
+            return Err(ExecStop::error(format!("invalid arguments to `{name}`"), span));
+        }
+        crate::collections::list_method(name, list, &self.ctx)
+            .map_err(|message| ExecStop::error(message, span))
     }
 
     fn run_map(

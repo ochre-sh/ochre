@@ -174,6 +174,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_methods_preserve_values_and_short_circuit() {
+        let src = r#"fn double(n: Int) => n * 2
+let nums = [3, 1, 2, 1]
+let total = nums
+    .map(double)
+    .filter(n => n > 2)
+    .sum()
+say(total)
+say(nums.unique().sort().reverse())
+say(nums)
+say(nums.first() ?? 0)
+say(nums.last() ?? 0)
+say(nums.min() ?? 0)
+say(nums.max() ?? 0)
+say(nums.contains(2))
+say(nums.push(9).len())
+say(nums.reduce(0, (acc, n) => acc + n))
+say(nums.find(n => n > 1) ?? 0)
+say([1, 0].any(n => 1 / n == 1))
+say([1, 0].all(n => 1 / n == 0))
+let empty: List<Float> = []
+say(empty.is_empty())
+say(empty.first() ?? 2.5)
+say(empty.sum() + 0.5)
+say([1.5, 2.0].sum())
+let prices = #{"lime": 12}
+say(prices.len())
+say(prices.contains("lime"))
+say(prices.is_empty())"#;
+        let formatted = ochre_syntax::format_source(src).unwrap();
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(&formatted)).unwrap();
+        assert_eq!(r["output"], "10\n[3, 2, 1]\n[3, 1, 2, 1]\n3\n1\n1\n3\ntrue\n5\n7\n3\ntrue\nfalse\ntrue\n2.5\n0.5\n3.5\n1\ntrue\nfalse\n", "{r}");
+    }
+
+    #[test]
+    fn list_method_errors_are_static() {
+        for bad in [
+            "[1].filter(n => n)", "[1].map()", "[1].sum(2)", "[true].sort()",
+            "[1].contains(false)", "[1].find(n => 1)", "[1].push(false)",
+            "[1].reduce(0, (x, y) => true)", "[1].any((x: Str) => true)",
+            r#"["hi"].sum()"#, "[1].first().sum()",
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(bad)).unwrap();
+            assert_eq!(r["phase"], "typecheck", "{bad}: {r}");
+        }
+    }
+
+    #[test]
     fn string_methods_are_checked_and_unicode_aware() {
         let src = r#"let original = "  Café "
 let text = original

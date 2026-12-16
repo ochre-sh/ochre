@@ -6,4 +6,5 @@ edition.workspace = true
 [dependencies]
 ochre-diagnostics.workspace = true
 ochre-syntax.workspace = true
+ochre-types.workspace = true
 serde_json.workspace = true

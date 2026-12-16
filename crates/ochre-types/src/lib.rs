@@ -240,6 +240,7 @@ pub struct TypeChecker {
     methods: HashMap<(String, String), (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, VarInfo>>,
     type_vars: Vec<Option<Type>>,
+    pub float_sums: HashSet<(u32, usize, usize)>,
     pending_returns: HashMap<String, FnDef>,
     inferring: HashSet<String>,
     return_ctx: Option<ReturnContext>,
@@ -277,6 +278,7 @@ impl TypeChecker {
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             type_vars: Vec::new(),
+            float_sums: HashSet::new(),
             pending_returns: HashMap::new(),
             inferring: HashSet::new(),
             return_ctx: None,
@@ -1755,7 +1757,7 @@ impl TypeChecker {
                 // Method call: `obj.method(args...)`
                 if let ExprKind::Field { object, field } = &callee.kind {
                     let obj_ty = self.check_expr(object);
-                    if matches!(obj_ty, Type::Str) {
+                    if matches!(obj_ty, Type::Str | Type::List(_) | Type::Map(_, _)) {
                         let ty = self.check_value_method(&obj_ty, field, args, expr.span);
                         return (ty, ControlFlow::Fallthrough);
                     }

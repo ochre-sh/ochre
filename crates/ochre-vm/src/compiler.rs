@@ -23,10 +23,11 @@ struct FnCompiler<'a> {
     loops: Vec<LoopCtx>,
     extra_fns: &'a mut Vec<CompiledFn>,
     base_fn_count: usize,
+    float_sum: &'a dyn Fn(Span) -> bool,
 }
 
 impl<'a> FnCompiler<'a> {
-    fn new(is_script: bool, extra_fns: &'a mut Vec<CompiledFn>, base_fn_count: usize) -> Self {
+    fn new(is_script: bool, extra_fns: &'a mut Vec<CompiledFn>, base_fn_count: usize, float_sum: &'a dyn Fn(Span) -> bool) -> Self {
         Self {
             chunk: Chunk::default(),
             scopes: vec![HashMap::new()],
@@ -35,6 +36,7 @@ impl<'a> FnCompiler<'a> {
             loops: Vec::new(),
             extra_fns,
             base_fn_count,
+            float_sum,
         }
     }
 
@@ -502,8 +504,12 @@ impl<'a> FnCompiler<'a> {
                     for a in args {
                         self.compile_expr(a);
                     }
-                    self.chunk
-                        .emit(Op::CallMethod(field.clone(), args.len()), expr.span);
+                    let method = if field == "sum" && (self.float_sum)(expr.span) {
+                        "sum#float".to_owned()
+                    } else {
+                        field.clone()
+                    };
+                    self.chunk.emit(Op::CallMethod(method, args.len()), expr.span);
                     return;
                 }
                 self.compile_expr(callee);
@@ -705,7 +711,7 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Spawn(block) => {
                 let captured = self.visible_locals();
-                let mut child = FnCompiler::new(false, self.extra_fns, self.base_fn_count);
+                let mut child = FnCompiler::new(false, self.extra_fns, self.base_fn_count, self.float_sum);
                 for (name, _) in &captured {
                     child.alloc_local(Some(name.clone()));
                 }
@@ -730,7 +736,7 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Closure { params, body, .. } => {
                 let captured = self.visible_locals();
-                let mut child = FnCompiler::new(false, self.extra_fns, self.base_fn_count);
+                let mut child = FnCompiler::new(false, self.extra_fns, self.base_fn_count, self.float_sum);
                 for (name, _) in &captured {
                     child.alloc_local(Some(name.clone()));
                 }
@@ -780,6 +786,16 @@ fn compile_with_options(
     auto_run_main: bool,
     repl_mode: bool,
 ) -> CompiledProgram {
+    // An empty list has no runtime element tag. Recover the typed zero only
+    // for programs using sum, sharing the answer across all nested functions.
+    let sums = std::cell::OnceCell::new();
+    let float_sum = |span: Span| {
+        sums.get_or_init(|| {
+            let mut checker = ochre_types::TypeChecker::new();
+            checker.check_program(program);
+            checker.float_sums
+        }).contains(&(span.file_id, span.start, span.end))
+    };
     let mut functions = Vec::new();
     let mut fn_indices = HashMap::new();
 
@@ -820,7 +836,7 @@ fn compile_with_options(
     for item in &program.items {
         match item {
             Item::Fn(f) => {
-                let mut fc = FnCompiler::new(false, &mut extra_fns, base_fn_count);
+                let mut fc = FnCompiler::new(false, &mut extra_fns, base_fn_count, &float_sum);
                 for p in &f.params {
                     fc.alloc_local(Some(p.name.clone()));
                 }
@@ -832,7 +848,7 @@ fn compile_with_options(
             }
             Item::Impl(imp) => {
                 for m in &imp.methods {
-                    let mut fc = FnCompiler::new(false, &mut extra_fns, base_fn_count);
+                    let mut fc = FnCompiler::new(false, &mut extra_fns, base_fn_count, &float_sum);
                     for p in &m.params {
                         fc.alloc_local(Some(p.name.clone()));
                     }
@@ -857,7 +873,7 @@ fn compile_with_options(
         })
         .collect();
 
-    let mut script_compiler = FnCompiler::new(true, &mut extra_fns, base_fn_count);
+    let mut script_compiler = FnCompiler::new(true, &mut extra_fns, base_fn_count, &float_sum);
 
     // Top-level statements always execute in source order.
     // In REPL mode only, keep the last expression's value for interactive display.

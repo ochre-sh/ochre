@@ -1,4 +1,5 @@
 pub mod bytecode;
+mod collections;
 pub mod compiler;
 pub mod stdlib;
 pub mod value;
