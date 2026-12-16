@@ -31,6 +31,7 @@ pub struct ClosureParam {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
+    pub test_label: Option<String>,
     pub expression_body: bool,
     pub name: String,
     pub name_span: Span,

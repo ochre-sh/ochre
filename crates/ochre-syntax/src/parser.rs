@@ -83,6 +83,12 @@ impl Parser {
 
     fn parse_item(&mut self) -> Option<Item> {
         match self.peek_kind() {
+            TokenKind::Ident(name) if name == "test" && self.tokens.get(self.pos + 1)
+                .is_some_and(|t| !t.preceded_by_newline && matches!(t.kind,
+                    TokenKind::Str(_) | TokenKind::RawStr(_) | TokenKind::InterpolatedStr(_))) =>
+            {
+                self.parse_named_test().map(Item::Fn)
+            }
             TokenKind::Import => self.parse_import(),
             TokenKind::Fn => self.parse_fn(None).map(Item::Fn),
             TokenKind::Struct => self.parse_struct().map(Item::Struct),
@@ -90,6 +96,34 @@ impl Parser {
             TokenKind::Impl => self.parse_impl().map(Item::Impl),
             _ => self.parse_stmt().map(Item::Stmt),
         }
+    }
+
+    fn parse_named_test(&mut self) -> Option<FnDef> {
+        let start = self.bump().span;
+        let label = self.bump();
+        let text = match label.kind {
+            TokenKind::Str(s) | TokenKind::RawStr(s)
+                if !s.trim().is_empty() && !s.chars().any(char::is_control) => s,
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    "test names must be nonempty, single-line string literals without interpolation",
+                    label.span,
+                ));
+                return None;
+            }
+        };
+        let body = self.parse_block()?;
+        Some(FnDef {
+            // Unspellable as an identifier, and local to the declaring file.
+            name: format!("test#{}#{text}", start.file_id),
+            test_label: Some(text),
+            expression_body: false,
+            name_span: label.span,
+            params: Vec::new(),
+            return_type: None,
+            span: start.merge(body.span),
+            body,
+        })
     }
 
     fn parse_import(&mut self) -> Option<Item> {
@@ -182,6 +216,7 @@ impl Parser {
         };
         let span = start.merge(body.span);
         Some(FnDef {
+            test_label: None,
             expression_body,
             name,
             name_span,

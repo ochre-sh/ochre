@@ -67,7 +67,7 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Run all `fn test_*()` tests in a file or directory
+    /// Run named test blocks and `fn test_*()` tests in a file or directory
     Test {
         /// File or directory to search for `.och` tests (defaults to current directory)
         #[arg(default_value = ".")]
@@ -388,6 +388,7 @@ enum TestOutcome {
 }
 
 struct DiscoveredTest {
+    symbol: String,
     name: String,
     span: Span,
     signature_error: Option<String>,
@@ -412,20 +413,20 @@ fn run_tests(path: &Path) -> ExitCode {
             failed += 1;
             continue;
         };
-        let diags = check(&program);
+        let (symbols, diags) = ochre_types::analyze(&program);
         if !diags.is_empty() {
             eprint_diagnostics_with_sources(&sources, &diags);
             failed += 1;
             continue;
         }
 
-        // Only discover `test_*` functions declared in the target file itself (`file_id == 0`)
+        // Only discover tests declared in the target file itself (`file_id == 0`)
         // so imported helper modules' tests are not re-executed unintentionally.
         let test_fns: Vec<DiscoveredTest> = program
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Fn(f) if f.name.starts_with("test_") && f.span.file_id == 0 => {
+                Item::Fn(f) if (f.test_label.is_some() || f.name.starts_with("test_")) && f.span.file_id == 0 => {
                     let signature_error = if !f.params.is_empty() {
                         Some(format!(
                             "test function `{}` must take 0 parameters, found {}",
@@ -434,6 +435,9 @@ fn run_tests(path: &Path) -> ExitCode {
                         ))
                     } else {
                         match &f.return_type {
+                            None if f.expression_body && !matches!(symbols.functions[&f.name].1,
+                                ochre_types::Type::Void | ochre_types::Type::Result(_, _)) =>
+                                Some(format!("test function `{}` must return Void or a Result", f.name)),
                             None => None,
                             Some(t) => match &t.kind {
                                 TypeExprKind::Named(n) if n == "Void" => None,
@@ -446,7 +450,8 @@ fn run_tests(path: &Path) -> ExitCode {
                         }
                     };
                     Some(DiscoveredTest {
-                        name: f.name.clone(),
+                        symbol: f.name.clone(),
+                        name: f.test_label.clone().unwrap_or_else(|| f.name.clone()),
                         span: f.name_span,
                         signature_error,
                     })
@@ -481,7 +486,7 @@ fn run_tests(path: &Path) -> ExitCode {
                     Err(err) => TestOutcome::RuntimeFail(err),
                     Ok(VmOutcome::Value(_)) => {
                         let mut out = Vec::new();
-                        match vm.call_by_name(&tf.name, vec![], &mut out) {
+                        match vm.call_by_name(&tf.symbol, vec![], &mut out) {
                             Ok(VmOutcome::Exit(code)) => TestOutcome::UnexpectedExit {
                                 code,
                                 during_init: false,

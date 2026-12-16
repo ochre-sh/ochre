@@ -221,6 +221,11 @@ impl<'a> Formatter<'a> {
     }
 
     fn fmt_fn(&mut self, f: &FnDef, level: usize) {
+        if let Some(label) = &f.test_label {
+            self.out.push_str(&format!("test \"{}\" ", escape_double_quoted_str(label)));
+            self.fmt_block(&f.body, level);
+            return;
+        }
         let params: Vec<String> = f
             .params
             .iter()

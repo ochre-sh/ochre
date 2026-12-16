@@ -1158,3 +1158,21 @@ fn build_info_identifies_the_compiled_binary() {
         )
     );
 }
+
+#[test]
+fn named_tests_share_the_runner_and_keep_test_available_as_a_name() {
+    let src = r#"fn test(n: Int) => n + 1
+test "adds one" { assert(test(2) == 3) }
+test "reports failure" { assert(false) }
+fn test_legacy() { assert(true) }"#;
+    let formatted = ochre_syntax::format_source(src).unwrap();
+    assert!(formatted.contains("test \"adds one\""));
+    let script = write_temp_script("named", &formatted);
+    let out = Command::new(ochre_bin()).arg("test").arg(&script).output().unwrap();
+    std::fs::remove_file(script).unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!out.status.success());
+    for expected in ["PASS adds one", "FAIL reports failure [assertion]", "PASS test_legacy"] {
+        assert!(text.contains(expected), "{text}");
+    }
+}

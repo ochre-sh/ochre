@@ -933,12 +933,15 @@ impl TypeChecker {
                     } else if let Some(&prev_span) = fn_decls.get(&f.name) {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                format!("duplicate function declaration `{}`", f.name),
+                                match &f.test_label {
+                                    Some(label) => format!("duplicate test `{label}`"),
+                                    None => format!("duplicate function declaration `{}`", f.name),
+                                },
                                 f.name_span,
                             )
                             .with_related(
                                 prev_span,
-                                format!("first definition of `{}` is here", f.name),
+                                format!("first definition of `{}` is here", f.test_label.as_ref().unwrap_or(&f.name)),
                             ),
                         );
                     } else {

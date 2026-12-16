@@ -958,6 +958,7 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
     let mut top_level_globals: HashSet<String> = HashSet::new();
     for item in &program.items {
         match item {
+            Item::Fn(f) if f.test_label.is_some() => continue,
             Item::Fn(f) => {
                 if f.name == "main" {
                     if !f.params.is_empty() {
