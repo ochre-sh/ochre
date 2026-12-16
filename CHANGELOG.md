@@ -8,6 +8,8 @@ The current official release is **v0.1.0-alpha.7**. Changes under **Unreleased**
 
 ### Language
 
+- Added the `String` spelling of `Str`, typed literal defaults on struct fields and zero-based `for index, value in items` loops. Legacy user types named `String` retain their meaning.
+
 - The [alpha.8 preview](ALPHA8.md) adds `say(value)`, expression functions, single-parameter callback shorthand, leading-dot chains and typed string, list and map methods. Previous output functions, function bodies and callback forms remain valid.
 - Named `test "description" { ... }` blocks share the existing CLI test runner. Equality assertion failures include both values. Parser diagnostics use source spellings and the checker offers spelling suggestions.
 - New projects greet users with `say`. Concurrent project initialization claims the manifest before creating the source directory to avoid a cleanup race.

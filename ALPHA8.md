@@ -74,6 +74,31 @@ say(label.split(" "))
 
 Output is `lime juice` and then `[mango, juice]`. Strings also support `upper()`, `contains(text)`, `is_empty()` and `len()`. Length counts Unicode scalar values. String operations leave the original intact.
 
+## Give fields defaults and number a list
+
+```ochre
+struct Member {
+    name: String,
+    role: String = "Member",
+}
+
+let team = [
+    Member { name: "Ama", role: "Lead" },
+    Member { name: "Kofi" }
+]
+
+for index, person in team {
+    say("{index + 1}. {person.name} · {person.role}")
+}
+```
+
+This prints `1. Ama · Lead` and `2. Kofi · Member`. The explicit role wins. The compiler still requires a name.
+
+- `String` and `Str` describe the same type. Existing declarations of a struct or enum called `String` take precedence. Runtime `type_of` still returns `"Str"` for text.
+- Defaults accept literals, negative numbers, lists, maps, `None`, `Some`, `Ok` and `Err` containing literal data. Each instance can change its own collections independently. Supply calculated fields at the point of construction.
+- `for index, value in items` gives you a zero-based Int position and the value. Both bindings are immutable and scoped to the loop. For `5..8`, positions are 0, 1, 2 and values are 5, 6, 7. The existing `for value in items` form still works.
+- Native builds support the string alias and indexed ranges. Use the VM or development WASM for lists and structs.
+
 ## Build a record and test it
 
 ```ochre
