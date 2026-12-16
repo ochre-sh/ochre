@@ -844,7 +844,7 @@ fn init_project(name: Option<String>) -> ExitCode {
         "[package]\nname = \"{toml_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
     );
     let main_och = format!(
-        "// {comment_name} — Ochre project\n\nfn main() {{\n    println(\"Hello from {ochre_name}!\")\n}}\n"
+        "// {comment_name} — Ochre project\n\nfn main() {{\n    say(\"Hello from {ochre_name}!\")\n}}\n"
     );
 
     let write_exclusive = |path: &Path, content: &str, created: &mut Vec<PathBuf>| -> io::Result<()> {
