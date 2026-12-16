@@ -1145,3 +1145,16 @@ fn lsp_did_change_watched_files_refreshes_dependencies_and_preserves_overlays() 
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_info_identifies_the_compiled_binary() {
+    let out = Command::new(ochre_bin()).arg("build-info").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!(
+            r#"{{"version":"{}","revision":"{}","target":"{}"}}"#,
+            env!("CARGO_PKG_VERSION"), env!("OCHRE_REVISION"), env!("OCHRE_TARGET")
+        )
+    );
+}

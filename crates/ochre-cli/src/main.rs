@@ -36,6 +36,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Print package version, source revision and target as JSON
+    BuildInfo,
     /// Compile and run an Ochre source file
     Run {
         file: PathBuf,
@@ -89,6 +91,11 @@ enum Commands {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match (cli.command, cli.file) {
+        (Some(Commands::BuildInfo), _) => {
+            println!(r#"{{"version":"{}","revision":"{}","target":"{}"}}"#,
+                env!("CARGO_PKG_VERSION"), env!("OCHRE_REVISION"), env!("OCHRE_TARGET"));
+            ExitCode::SUCCESS
+        }
         (Some(Commands::Run { file, args }), _) => run_file(&file, args),
         (
             Some(Commands::Build {
