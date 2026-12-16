@@ -174,6 +174,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_callbacks_keep_inference_and_capture() {
+        let source = "let k = 3\nsay(map([1, 2], n => n * k))\nsay(filter([1, 2], (n) => n > 1))";
+        let formatted = ochre_syntax::format_source(source).unwrap();
+        assert!(formatted.contains("n => n * k"));
+        assert!(formatted.contains("(n) => n > 1"));
+        let r: serde_json::Value = serde_json::from_str(&run_ochre(&formatted)).unwrap();
+        assert_eq!(r["output"], "[3, 6]\n[2]\n", "{r}");
+    }
+
+    #[test]
     fn say_and_println_share_output() {
         let source = "say([1, 2])\nprintln([1, 2])\nprint(1)\nsay(true)";
         let r: serde_json::Value = serde_json::from_str(&run_ochre(source)).unwrap();

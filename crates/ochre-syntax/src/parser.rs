@@ -505,6 +505,23 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Option<Expr> {
+        if matches!(self.peek_kind(), TokenKind::Ident(_))
+            && self.tokens.get(self.pos + 1).is_some_and(|t| {
+                !t.preceded_by_newline && t.kind == TokenKind::FatArrow
+            })
+        {
+            let (name, span) = self.expect_ident("closure parameter")?;
+            self.bump();
+            let body = self.parse_expr()?;
+            return Some(Expr {
+                span: span.merge(body.span),
+                kind: ExprKind::Closure {
+                    params: vec![ClosureParam { name, ty: None, span }],
+                    return_type: None,
+                    body: Box::new(body),
+                },
+            });
+        }
         self.parse_prec(1)
     }
 

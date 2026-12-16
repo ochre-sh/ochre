@@ -609,7 +609,12 @@ impl<'a> Formatter<'a> {
                         None => p.name.clone(),
                     })
                     .collect();
-                self.out.push_str(&format!("({})", ps.join(", ")));
+                // A bare parameter starts at the closure's first token.
+                if params.len() == 1 && params[0].span.start == expr.span.start {
+                    self.out.push_str(&ps[0]);
+                } else {
+                    self.out.push_str(&format!("({})", ps.join(", ")));
+                }
                 if let Some(rt) = return_type {
                     self.out.push_str(&format!(" -> {}", fmt_type(rt)));
                 }
