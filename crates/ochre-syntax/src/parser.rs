@@ -696,7 +696,9 @@ impl Parser {
         let mut expr = self.parse_primary()?;
 
         loop {
-            if self.peek().preceded_by_newline {
+            // A leading dot cannot start a statement. Other postfix operators
+            // still stop at a newline so adjacent statements stay independent.
+            if self.peek().preceded_by_newline && !self.at(&TokenKind::Dot) {
                 break;
             }
             match self.peek_kind() {

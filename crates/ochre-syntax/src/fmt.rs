@@ -473,6 +473,14 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::Field { object, field } => {
                 self.fmt_postfix_target(object, level);
+                if self.source.get(object.span.end..expr.span.end)
+                    .is_some_and(|gap| gap.contains('\n'))
+                {
+                    self.emit_trailing_comment(object.span.end);
+                    self.out.push('\n');
+                    self.emit_comments_before(expr.span.end, level + 1);
+                    self.indent(level + 1);
+                }
                 self.out.push('.');
                 self.out.push_str(field);
             }

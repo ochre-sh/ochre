@@ -46,6 +46,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn leading_dot_continues_a_chain_and_keeps_comments() {
+        let src = "let n = [1, 2]\n.map(x => x + 1) // next\n.filter(x => x > 2)\n[3]";
+        let formatted = format_source(src).unwrap();
+        assert!(formatted.contains("    .map(x => x + 1) // next\n    .filter"));
+        assert_eq!(parse(&formatted).0.items.len(), 2);
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn preserves_initializer_spelling() {
         let formatted = format_source("Point{x,y:y,}").unwrap();
         assert_eq!(formatted.trim(), "Point { x, y: y }");
