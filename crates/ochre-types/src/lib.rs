@@ -238,6 +238,8 @@ pub struct TypeChecker {
     methods: HashMap<(String, String), (Vec<Type>, Type)>,
     scopes: Vec<HashMap<String, VarInfo>>,
     type_vars: Vec<Option<Type>>,
+    pending_returns: HashMap<String, FnDef>,
+    inferring: HashSet<String>,
     return_ctx: Option<ReturnContext>,
     loop_depth: usize,
     loop_breaks: Vec<bool>,
@@ -273,6 +275,8 @@ impl TypeChecker {
             methods: HashMap::new(),
             scopes: vec![HashMap::new()],
             type_vars: Vec::new(),
+            pending_returns: HashMap::new(),
+            inferring: HashSet::new(),
             return_ctx: None,
             loop_depth: 0,
             loop_breaks: Vec::new(),
@@ -982,14 +986,38 @@ impl TypeChecker {
             }
         }
 
+        // Infer expression signatures on demand so forward calls see the same type.
+        for item in &program.items {
+            match item {
+                Item::Fn(f) if f.expression_body && f.return_type.is_none() => {
+                    self.pending_returns.insert(f.name.clone(), f.clone());
+                }
+                Item::Impl(imp) => {
+                    for m in &imp.methods {
+                        if m.expression_body && m.return_type.is_none() {
+                            self.pending_returns.insert(format!("{}::{}", imp.target, m.name), m.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Pass 3: type-check function bodies, impl methods, and top-level statements
         let mut top_level_vars: HashMap<String, Span> = HashMap::new();
         for item in &program.items {
             match item {
+                Item::Fn(f) if f.expression_body && f.return_type.is_none() => {
+                    self.infer_signature(&f.name, f.name_span);
+                }
                 Item::Fn(f) => self.check_fn(f, None),
                 Item::Impl(imp) => {
                     for m in &imp.methods {
-                        self.check_fn(m, Some(&imp.target));
+                        if m.expression_body && m.return_type.is_none() {
+                            self.infer_signature(&format!("{}::{}", imp.target, m.name), m.name_span);
+                        } else {
+                            self.check_fn(m, Some(&imp.target));
+                        }
                     }
                 }
                 Item::Stmt(stmt) => {
@@ -1031,6 +1059,46 @@ impl TypeChecker {
         }
 
         std::mem::take(&mut self.diagnostics)
+    }
+
+    fn infer_signature(&mut self, key: &str, span: Span) {
+        if self.inferring.contains(key) {
+            self.diagnostics.push(Diagnostic::error(
+                format!("recursive function `{key}` needs an explicit return type"), span,
+            ).with_help("add a return type before `=>`, for example `-> Int`"));
+            return;
+        }
+        let Some(f) = self.pending_returns.remove(key) else { return };
+        if self.inferring.len() >= 32 {
+            self.diagnostics.push(Diagnostic::error(
+                "return type inference is nested too deeply; add an explicit return type", span,
+            ));
+            return;
+        }
+        self.inferring.insert(key.to_owned());
+        // A forward reference must never capture a caller's local variables.
+        let locals = self.scopes.split_off(1);
+        let params: Vec<_> = f.params.iter().map(|p| ClosureParam {
+            name: p.name.clone(), ty: Some(p.ty.clone()), span: p.span,
+        }).collect();
+        let signature = self.check_closure_with_hints(
+            &params, &None, f.body.tail.as_deref().expect("expression body"), &[],
+        );
+        self.scopes.extend(locals);
+        self.inferring.remove(key);
+        let Type::Fn { ret, .. } = signature else { unreachable!() };
+        if key == "main" && !matches!(*ret, Type::Void | Type::Result(_, _) | Type::Error) {
+            self.diagnostics.push(Diagnostic::error(
+                format!("`main` must return `Void` or a `Result`, found `{ret}`"), f.name_span,
+            ));
+        }
+        if let Some((target, name)) = key.split_once("::") {
+            if let Some(sig) = self.methods.get_mut(&(target.to_owned(), name.to_owned())) {
+                sig.1 = *ret;
+            }
+        } else if let Some(sig) = self.functions.get_mut(key) {
+            sig.1 = *ret;
+        }
     }
 
     fn check_fn(&mut self, f: &FnDef, _impl_target: Option<&str>) {
@@ -1489,6 +1557,7 @@ impl TypeChecker {
                 if let Some(&kind) = self.builtins.get(name) {
                     return (Type::Builtin(kind), ControlFlow::Fallthrough);
                 }
+                self.infer_signature(name, expr.span);
                 if let Some((params, ret)) = self.functions.get(name) {
                     return (
                         Type::Fn {
@@ -1682,6 +1751,7 @@ impl TypeChecker {
                 if let ExprKind::Field { object, field } = &callee.kind {
                     let obj_ty = self.check_expr(object);
                     if let Type::Struct(ref sname) = obj_ty {
+                        self.infer_signature(&format!("{sname}::{field}"), callee.span);
                         if let Some((params, ret)) =
                             self.methods.get(&(sname.clone(), field.clone())).cloned()
                         {
@@ -3848,6 +3918,16 @@ mod tests {
             }
         "#);
         assert!(ok_poly.is_empty(), "valid polymorphic/checked patterns must pass: {ok_poly:?}");
+    }
+
+    #[test]
+    fn expression_signatures_are_checked() {
+        assert!(check_src("fn twice(n: Int) => n * 2\nlet x: Str = twice(1)").len() > 0);
+        assert!(check_src("fn looped(n: Int) => looped(n)").iter()
+            .any(|d| d.message.contains("explicit return type")));
+        assert!(!check_src("fn main() => 4").is_empty());
+        assert!(!check_src("fn f(x: Int) => g()\nfn g() => x").is_empty());
+        assert!(check_src("struct P { x: Int }\nimpl P { fn get(self) => self.x }\nlet x: Int = P { x: 1 }.get()").is_empty());
     }
 
     #[test]

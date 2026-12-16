@@ -386,6 +386,7 @@ fn main() {
         }
         fn norm_fn(f: &FnDef) -> FnDef {
             FnDef {
+                expression_body: f.expression_body,
                 name: f.name.clone(),
                 name_span: norm_span(),
                 params: f

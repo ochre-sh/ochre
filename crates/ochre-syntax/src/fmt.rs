@@ -237,8 +237,13 @@ impl<'a> Formatter<'a> {
         if let Some(rt) = &f.return_type {
             self.out.push_str(&format!(" -> {}", fmt_type(rt)));
         }
-        self.out.push(' ');
-        self.fmt_block(&f.body, level);
+        if f.expression_body {
+            self.out.push_str(" => ");
+            self.fmt_expr(f.body.tail.as_deref().expect("expression body"), level);
+        } else {
+            self.out.push(' ');
+            self.fmt_block(&f.body, level);
+        }
     }
 
     fn fmt_block(&mut self, block: &Block, level: usize) {

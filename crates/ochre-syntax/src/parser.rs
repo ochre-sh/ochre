@@ -173,9 +173,16 @@ impl Parser {
         } else {
             None
         };
-        let body = self.parse_block()?;
+        let expression_body = self.eat(&TokenKind::FatArrow);
+        let body = if expression_body {
+            let value = self.parse_expr()?;
+            Block { span: value.span, stmts: Vec::new(), tail: Some(Box::new(value)) }
+        } else {
+            self.parse_block()?
+        };
         let span = start.merge(body.span);
         Some(FnDef {
+            expression_body,
             name,
             name_span,
             params,

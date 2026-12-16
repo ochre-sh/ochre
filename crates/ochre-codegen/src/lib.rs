@@ -941,6 +941,16 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
         panic_mod_overflow: decl_rt("ochre_panic_mod_overflow", &[], None)?,
     };
 
+    let inferred = if program.items.iter().any(|item| {
+        matches!(item, Item::Fn(f) if f.expression_body && f.return_type.is_none())
+    }) {
+        let (symbols, errors) = ochre_types::analyze(program);
+        if !errors.is_empty() { return Err(errors); }
+        Some(symbols.functions)
+    } else {
+        None
+    };
+
     // Pass 1: declare all Ochre functions and collect top-level statements
     let mut funcs: HashMap<String, FnSigInfo> = HashMap::new();
     let mut fn_defs: Vec<&FnDef> = Vec::new();
@@ -981,7 +991,22 @@ pub fn compile_to_object(program: &Program) -> Result<Vec<u8>, Vec<Diagnostic>> 
                         sig.params.push(AbiParam::new(ct));
                     }
                 }
-                let ret_ty = resolve_native_ty(f.return_type.as_ref()).map_err(|d| vec![d])?;
+                let ret_ty = if f.expression_body && f.return_type.is_none() {
+                    use ochre_types::Type;
+                    match &inferred.as_ref().unwrap()[&f.name].1 {
+                        Type::Int => NativeTy::Int,
+                        Type::Float => NativeTy::Float,
+                        Type::Bool => NativeTy::Bool,
+                        Type::Str => NativeTy::Str,
+                        Type::Void => NativeTy::Void,
+                        ty => return Err(vec![Diagnostic::error(
+                            format!("inferred return type `{ty}` is not supported in native builds"),
+                            f.body.span,
+                        )]),
+                    }
+                } else {
+                    resolve_native_ty(f.return_type.as_ref()).map_err(|d| vec![d])?
+                };
                 if let Some(ct) = ret_ty.to_clif(ptr_ty) {
                     sig.returns.push(AbiParam::new(ct));
                 }
@@ -1885,6 +1910,12 @@ pub fn build_executable(program: &Program, output_path: &Path) -> Result<(), Vec
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn expression_functions_infer_forward_calls() {
+        let src = "fn twice(n: Int) => add(n, n)\nfn add(x: Int, y: Int) => x + y\nsay(twice(5))";
+        assert_vm_matches_aot("arrow", &ochre_syntax::format_source(src).unwrap(), "10\n");
+    }
 
     #[test]
     fn say_prints_lines_and_preserves_user_functions() {
