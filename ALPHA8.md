@@ -1,6 +1,6 @@
 # Writing Ochre in the alpha.8 preview
 
-This guide covers the development branch. The installed alpha.7 CLI and published playground still use the previous syntax. Build the preview from the repository root and try the [shopping cart](examples/alpha8.och).
+This guide covers the development branch. The installed alpha.7 CLI and published playground still use the previous syntax. Build the preview from the repository root and try the [team workload](examples/alpha8.och).
 
 ```sh
 cargo build --release -p ochre-cli
@@ -42,21 +42,21 @@ The expression after `=>` supplies the result. The compiler infers the return ty
 ## Work with a list
 
 ```ochre
-let prices = [10, 12, 15]
-let total = prices
-    .filter(price => price >= 12)
-    .map(price => price * 2)
+let hourss = [10, 12, 15]
+let total = hourss
+    .filter(hours => hours >= 12)
+    .map(hours => hours * 2)
     .sum()
 
 say(total)
 ```
 
-This prints `54`. A dot at the start of a line continues the preceding expression. Keep parentheses around typed or multiple callback parameters, such as `(n: Int) => n * 2` or `(acc, n) => acc + n`. Existing calls such as `map(prices, (n) => n * 2)` still work.
+This prints `54`. A dot at the start of a line continues the preceding expression. Keep parentheses around typed or multiple callback parameters, such as `(n: Int) => n * 2` or `(acc, n) => acc + n`. Existing calls such as `map(hourss, (n) => n * 2)` still work.
 
 | Methods | Behavior |
 | --- | --- |
 | `len()`, `is_empty()`, `contains(value)` | Query a list, string or map. Maps check keys. |
-| `first()`, `last()`, `find(predicate)` | Return an optional value. Use `prices.first() ?? 0` for a default. |
+| `first()`, `last()`, `find(predicate)` | Return an optional value. Use `hourss.first() ?? 0` for a default. |
 | `min()`, `max()` | Return an optional minimum or maximum for Int, Float or Str. |
 | `sum()` | Sum Int or Float values. A typed empty list gives zero of the same type. Integer addition wraps like ordinary Ochre addition. |
 | `sort()`, `reverse()`, `unique()`, `push(value)` | Return a new list. Sorting accepts Int, Float or Str. Unique keeps the first occurrence. |
@@ -67,12 +67,12 @@ This prints `54`. A dot at the start of a line continues the preceding expressio
 ## Clean up text
 
 ```ochre
-let label = "  Mango Juice  ".trim().lower()
-say(label.replace("mango", "lime"))
+let label = "  Team Lead  ".trim().lower()
+say(label.replace("team", "project"))
 say(label.split(" "))
 ```
 
-Output is `lime juice` and then `[mango, juice]`. Strings also support `upper()`, `contains(text)`, `is_empty()` and `len()`. Length counts Unicode scalar values. String operations leave the original intact.
+Output is `project lead` and then `[team, lead]`. Strings also support `upper()`, `contains(text)`, `is_empty()` and `len()`. Length counts Unicode scalar values. String operations leave the original intact.
 
 ## Give fields defaults and number a list
 

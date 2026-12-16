@@ -15,7 +15,7 @@ fn preview_example_runs_formats_and_tests() {
         match args[0] {
             "run" => assert_eq!(
                 stdout,
-                "1. mango: GHS 12\n2. lime: GHS 8\n3. ginger: GHS 15\nItems costing at least GHS 10 total GHS 27\n"
+                "1. ama: 12 hours\n2. kofi: 8 hours\n3. elorm: 15 hours\nHours from members with at least 10 hours: 27\n"
             ),
             "test" => assert!(stdout.contains("2 passed, 0 failed"), "{stdout}"),
             _ => {}

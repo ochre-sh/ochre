@@ -1,30 +1,30 @@
 // Development preview. Run with the CLI built from this branch.
-struct Product {
+struct Member {
     name: String,
-    price: Int,
-    currency: String = "GHS",
+    hours: Int,
+    unit: String = "hours",
 }
 
-fn product(name: String, price: Int) => Product { name, price }
+fn member(name: String, hours: Int) => Member { name, hours }
 
-let cart = [product("  Mango ", 12), product(" Lime", 8), product("Ginger", 15)]
+let team = [member("  Ama ", 12), member(" Kofi", 8), member("Elorm", 15)]
 
-for index, item in cart {
-    let label = item.name.trim().lower()
-    say("{index + 1}. {label}: {item.currency} {item.price}")
+for index, person in team {
+    let label = person.name.trim().lower()
+    say("{index + 1}. {label}: {person.hours} {person.unit}")
 }
 
-let total = cart
-    .map(item => item.price)
-    .filter(price => price >= 10)
+let total = team
+    .map(person => person.hours)
+    .filter(hours => hours >= 10)
     .sum()
 
-say("Items costing at least GHS 10 total GHS {total}")
+say("Hours from members with at least 10 hours: {total}")
 
-test "only qualifying items count" {
+test "only members with ten or more hours count" {
     assert(total == 27)
 }
 
 test "normalizing a name leaves the original intact" {
-    assert(cart[0].name == "  Mango ")
+    assert(team[0].name == "  Ama ")
 }
