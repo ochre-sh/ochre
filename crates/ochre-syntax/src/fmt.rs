@@ -474,12 +474,15 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::StructLit { name, fields } => {
                 self.out.push_str(&format!("{name} {{ "));
-                for (i, (k, v)) in fields.iter().enumerate() {
+                for (i, field) in fields.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.out.push_str(&format!("{k}: "));
-                    self.fmt_expr(v, level);
+                    self.out.push_str(&field.name);
+                    if !field.shorthand {
+                        self.out.push_str(": ");
+                        self.fmt_expr(&field.value, level);
+                    }
                 }
                 self.out.push_str(" }");
             }

@@ -46,6 +46,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preserves_initializer_spelling() {
+        let formatted = format_source("Point{x,y:y,}").unwrap();
+        assert_eq!(formatted.trim(), "Point { x, y: y }");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn parses_interpolated_string_and_struct() {
         let src = r#"
             struct User { name: Str, age: Int }
@@ -248,7 +255,12 @@ fn main() {
                         name: name.clone(),
                         fields: fields
                             .iter()
-                            .map(|(k, v)| (k.clone(), norm_expr(v)))
+                            .map(|field| FieldInit {
+                                name: field.name.clone(),
+                                name_span: norm_span(),
+                                value: norm_expr(&field.value),
+                                shorthand: field.shorthand,
+                            })
                             .collect(),
                     },
                     ExprKind::EnumLit {

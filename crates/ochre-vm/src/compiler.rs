@@ -523,9 +523,9 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::StructLit { name, fields } => {
                 let mut field_names = Vec::with_capacity(fields.len());
-                for (fname, fexpr) in fields {
-                    field_names.push(fname.clone());
-                    self.compile_expr(fexpr);
+                for field in fields {
+                    field_names.push(field.name.clone());
+                    self.compile_expr(&field.value);
                 }
                 self.chunk
                     .emit(Op::MakeStruct(name.clone(), field_names), expr.span);

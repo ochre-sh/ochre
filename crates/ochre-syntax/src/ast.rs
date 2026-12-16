@@ -55,6 +55,14 @@ pub struct StructDef {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct FieldInit {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
+    pub shorthand: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef {
     pub name: String,
     pub ty: TypeExpr,
@@ -187,7 +195,7 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
-        fields: Vec<(String, Expr)>,
+        fields: Vec<FieldInit>,
     },
     EnumLit {
         enum_name: String,

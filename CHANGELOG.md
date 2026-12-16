@@ -6,6 +6,10 @@ The current official release is **v0.1.0-alpha.7**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Language
+
+- Use `User { name, age: 28 }` when the local binding has the same name as the field. The explicit `name: name` form remains valid. Duplicate and unknown field diagnostics highlight field names. Rust consumers of the syntax crate now receive `FieldInit` records in struct literals.
+
 ### Fixed (Development — Pending Independent Verification)
 
 - **Test runner task lifecycle & cooperative cancellation** (refs #14, #15):

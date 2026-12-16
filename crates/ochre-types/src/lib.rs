@@ -1825,13 +1825,15 @@ impl TypeChecker {
                     return (Type::Any, ControlFlow::Fallthrough);
                 };
                 let mut seen: HashMap<String, Span> = HashMap::new();
-                for (fname, fexpr) in fields {
+                for field in fields {
+                    let fname = &field.name;
+                    let fexpr = &field.value;
                     let fty = self.check_expr(fexpr);
                     if let Some(&first_span) = seen.get(fname) {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 format!("duplicate field `{fname}` in struct `{name}` initializer"),
-                                fexpr.span,
+                                field.name_span,
                             )
                             .with_related(
                                 first_span,
@@ -1839,7 +1841,7 @@ impl TypeChecker {
                             ),
                         );
                     } else {
-                        seen.insert(fname.clone(), fexpr.span);
+                        seen.insert(fname.clone(), field.name_span);
                     }
                     if let Some(expected) = sinfo.fields.get(fname) {
                         if self.unify(expected, &fty).is_err() {
@@ -1855,7 +1857,7 @@ impl TypeChecker {
                     } else {
                         self.diagnostics.push(Diagnostic::error(
                             format!("struct `{name}` has no field `{fname}`"),
-                            fexpr.span,
+                            field.name_span,
                         ));
                     }
                 }
@@ -3821,6 +3823,22 @@ mod tests {
             }
         "#);
         assert!(ok_poly.is_empty(), "valid polymorphic/checked patterns must pass: {ok_poly:?}");
+    }
+
+    #[test]
+    fn shorthand_uses_lexical_types_and_reports_field_names() {
+        let src = "struct Box { item: Int }
+let item = 2
+Box { item: 1, item }";
+        let errors = check_src(src);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].span.start, src.rfind("item").unwrap());
+        assert_eq!(errors[0].related[0].0.start, src.find("item: 1").unwrap());
+        assert!(!check_src("struct Box { item: Int }
+Box { item }").is_empty());
+        assert!(!check_src("struct Box { item: Int }
+let item = false
+Box { item }").is_empty());
     }
 
     #[test]

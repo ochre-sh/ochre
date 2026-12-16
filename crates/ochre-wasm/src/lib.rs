@@ -174,6 +174,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shorthand_reads_the_nearest_binding() {
+        let source = r#"struct User { name: Str, age: Int }
+let name = "Ada"
+fn main() {
+    let name = "Ama"
+    let user = User { name, age: 28 }
+    println(user.name)
+}"#;
+        let result: serde_json::Value = serde_json::from_str(&run_ochre(source)).unwrap();
+        assert_eq!(result["output"], "Ama\n", "{result}");
+    }
+
+    #[test]
     fn run_ochre_reports_accurate_phase_and_outcome() {
         let parse_err: serde_json::Value =
             serde_json::from_str(&run_ochre("println(")).unwrap();

@@ -862,10 +862,15 @@ impl Parser {
                     self.bump(); // '{'
                     let mut fields = Vec::new();
                     while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                        let (fname, _) = self.expect_ident("field name")?;
-                        self.expect(&TokenKind::Colon)?;
-                        let fval = self.parse_expr()?;
-                        fields.push((fname, fval));
+                        let (name, name_span) = self.expect_ident("field name")?;
+                        let shorthand = self.at(&TokenKind::Comma) || self.at(&TokenKind::RBrace);
+                        let value = if shorthand {
+                            Expr { kind: ExprKind::Ident(name.clone()), span: name_span }
+                        } else {
+                            self.expect(&TokenKind::Colon)?;
+                            self.parse_expr()?
+                        };
+                        fields.push(FieldInit { name, name_span, value, shorthand });
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
