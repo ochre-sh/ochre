@@ -62,10 +62,10 @@ pub enum TokenKind {
     Colon,
     Semi,
     Dot,
-    DotDot,     // ..
-    Arrow,      // ->
-    FatArrow,   // =>
-    Question,   // ?
+    DotDot,           // ..
+    Arrow,            // ->
+    FatArrow,         // =>
+    Question,         // ?
     QuestionQuestion, // ??
     Plus,
     Minus,
@@ -88,6 +88,60 @@ pub enum TokenKind {
     SlashEq,
 
     Eof,
+}
+
+impl TokenKind {
+    /// Describe source text rather than exposing the lexer's enum names.
+    pub fn description(&self) -> String {
+        use TokenKind::*;
+        let spelling = match self {
+            Eof => return "end of file".into(),
+            Ident(s) => return format!("`{s}`"),
+            Str(_) | RawStr(_) | InterpolatedStr(_) => return "a string".into(),
+            Int(_) | Float(_) => return "a number".into(),
+            LParen => "(",
+            RParen => ")",
+            LBrace => "{",
+            RBrace => "}",
+            LBracket => "[",
+            RBracket => "]",
+            HashBrace => "#{",
+            Comma => ",",
+            Colon => ":",
+            Semi => ";",
+            Dot => ".",
+            DotDot => "..",
+            Arrow => "->",
+            FatArrow => "=>",
+            Question => "?",
+            QuestionQuestion => "??",
+            Plus => "+",
+            Minus => "-",
+            Star => "*",
+            Slash => "/",
+            Percent => "%",
+            Bang => "!",
+            Eq => "=",
+            EqEq => "==",
+            BangEq => "!=",
+            Lt => "<",
+            LtEq => "<=",
+            Gt => ">",
+            GtEq => ">=",
+            AmpAmp => "&&",
+            PipePipe => "||",
+            PlusEq => "+=",
+            MinusEq => "-=",
+            StarEq => "*=",
+            SlashEq => "/=",
+            Ok => "Ok",
+            Err => "Err",
+            Some => "Some",
+            None => "None",
+            keyword => return format!("`{}`", format!("{keyword:?}").to_lowercase()),
+        };
+        format!("`{spelling}`")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

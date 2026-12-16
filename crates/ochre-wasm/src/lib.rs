@@ -175,6 +175,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostics_show_source_spellings_and_repairs() {
+        for (src, expected) in [
+            ("say(42", "expected `)`, found end of file"),
+            ("fn twice(n Int) => n * 2", "expected `:`, found `Int`"),
+            ("let age: Int = \"twenty\"", "let age: Int = 20"),
+        ] {
+            let r: serde_json::Value = serde_json::from_str(&run_ochre(src)).unwrap();
+            assert!(r["error"].as_str().unwrap().contains(expected), "{r}");
+        }
+    }
+
+    #[test]
     fn list_methods_preserve_values_and_short_circuit() {
         let src = r#"fn double(n: Int) => n * 2
 let nums = [3, 1, 2, 1]

@@ -1014,7 +1014,7 @@ impl Parser {
             _ => {
                 self.diagnostics.push(
                     Diagnostic::error("expected an expression", tok.span)
-                        .with_label(format!("found `{:?}`", tok.kind)),
+                        .with_label(format!("found {}", tok.kind.description())),
                 );
                 None
             }
@@ -1365,10 +1365,10 @@ impl Parser {
             let found = self.peek().clone();
             self.diagnostics.push(
                 Diagnostic::error(
-                    format!("expected `{expected:?}`, found `{:?}`", found.kind),
+                    format!("expected {}, found {}", expected.description(), found.kind.description()),
                     found.span,
                 )
-                .with_label(format!("expected `{expected:?}` here")),
+                .with_label(format!("expected {} here", expected.description())),
             );
             None
         }
@@ -1382,7 +1382,7 @@ impl Parser {
         } else {
             self.diagnostics.push(
                 Diagnostic::error(
-                    format!("expected {what}, found `{:?}`", tok.kind),
+                    format!("expected {what}, found {}", tok.kind.description()),
                     tok.span,
                 )
                 .with_label(format!("expected {what}")),

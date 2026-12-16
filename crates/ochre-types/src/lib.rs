@@ -1255,6 +1255,10 @@ impl TypeChecker {
                         .with_label(format!("expected `{ann_ty}`"));
                         if let Some(help) = Self::dynamic_conversion_help(&ann_ty, &shown) {
                             diag = diag.with_help(help);
+                        } else if ann_ty == Type::Int && shown == Type::Str {
+                            diag = diag.with_help(format!(
+                                "use an integer such as `let {name}: Int = 20`, or use `Str` for text"
+                            ));
                         }
                         self.diagnostics.push(diag);
                     }
