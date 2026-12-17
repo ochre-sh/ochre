@@ -3,10 +3,10 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
     DidSaveTextDocument, Notification as _, PublishDiagnostics,
 };
-use lsp_types::request::{Completion, Formatting, HoverRequest};
+use lsp_types::request::{Completion, Formatting, GotoDefinition, HoverRequest};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse,
-    DiagnosticRelatedInformation, DiagnosticSeverity, Hover, HoverContents,
+    DiagnosticRelatedInformation, DiagnosticSeverity, GotoDefinitionResponse, Hover, HoverContents,
     HoverProviderCapability, Location, MarkupContent, MarkupKind, OneOf, Position,
     PublishDiagnosticsParams, Range, ServerCapabilities, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
@@ -24,6 +24,9 @@ struct DocState {
     path: Option<PathBuf>,
     symbols: SymbolTable,
     deps: HashSet<PathBuf>,
+    namespaces: HashMap<String, HashMap<String, String>>,
+    imports: HashMap<String, String>,
+    definitions: HashMap<String, Location>,
 }
 
 #[derive(Default)]
@@ -56,7 +59,11 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             },
         )),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
-        completion_provider: Some(CompletionOptions::default()),
+        definition_provider: Some(OneOf::Left(true)),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![".".to_string()]),
+            ..Default::default()
+        }),
         document_formatting_provider: Some(OneOf::Left(true)),
         ..Default::default()
     })?;
@@ -76,8 +83,9 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         let pos = params.text_document_position_params.position;
                         let hover = ws.docs.get(uri).and_then(|d| {
                             let off = position_to_offset(&d.text, pos);
-                            let word = ident_at_offset(&d.text, off)?;
-                            let md = hover_markdown(&word, &d.symbols)?;
+                            let (ns, word) = qualified_ident_at_offset(&d.text, off)?;
+                            let (display, lookup) = resolve_symbol_lookup(d, ns.as_deref(), &word);
+                            let md = hover_markdown_for(&display, &lookup, &d.symbols)?;
                             Some(Hover {
                                 contents: HoverContents::Markup(MarkupContent {
                                     kind: MarkupKind::Markdown,
@@ -94,10 +102,42 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     Err(_) => continue,
                 };
 
+                let req = match cast_req::<GotoDefinition>(req) {
+                    Ok((id, params)) => {
+                        let uri = &params.text_document_position_params.text_document.uri;
+                        let pos = params.text_document_position_params.position;
+                        let loc = ws.docs.get(uri).and_then(|d| {
+                            let off = position_to_offset(&d.text, pos);
+                            let (ns, word) = qualified_ident_at_offset(&d.text, off)?;
+                            let (_, lookup) = resolve_symbol_lookup(d, ns.as_deref(), &word);
+                            d.definitions
+                                .get(&lookup)
+                                .cloned()
+                                .map(GotoDefinitionResponse::Scalar)
+                        });
+                        let resp = Response::new_ok(id, loc);
+                        connection.sender.send(Message::Response(resp))?;
+                        continue;
+                    }
+                    Err(ExtractError::MethodMismatch(r)) => r,
+                    Err(_) => continue,
+                };
+
                 let req = match cast_req::<Completion>(req) {
                     Ok((id, params)) => {
                         let uri = &params.text_document_position.text_document.uri;
-                        let items = build_completions(ws.docs.get(uri).map(|d| &d.symbols));
+                        let pos = params.text_document_position.position;
+                        let items = match ws.docs.get(uri) {
+                            Some(d) => {
+                                let off = position_to_offset(&d.text, pos);
+                                if let Some(ns) = namespace_prefix_at_offset(&d.text, off) {
+                                    build_namespace_completions(&ns, d)
+                                } else {
+                                    build_doc_completions(d)
+                                }
+                            }
+                            None => build_completions(None),
+                        };
                         let resp = Response::new_ok(id, Some(CompletionResponse::Array(items)));
                         connection.sender.send(Message::Response(resp))?;
                         continue;
@@ -146,6 +186,9 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 path: path.clone(),
                                 symbols: SymbolTable::default(),
                                 deps: HashSet::new(),
+                                namespaces: HashMap::new(),
+                                imports: HashMap::new(),
+                                definitions: HashMap::new(),
                             },
                         );
                         recheck_affected(&connection, &mut ws, &uri, path.as_deref())?;
@@ -188,6 +231,9 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                         path: path.clone(),
                                         symbols: SymbolTable::default(),
                                         deps: HashSet::new(),
+                                        namespaces: HashMap::new(),
+                                        imports: HashMap::new(),
+                                        definitions: HashMap::new(),
                                     },
                                 );
                             }
@@ -284,6 +330,20 @@ pub fn run_lsp() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                     && seen_recheck.insert(imp_uri.clone())
                                 {
                                     to_recheck.push(imp_uri);
+                                }
+                            }
+                            let is_project_meta = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|n| matches!(n, "ochre.toml" | "ochre.lock"))
+                                || path
+                                    .components()
+                                    .any(|c| c.as_os_str() == ".ochre");
+                            if is_project_meta {
+                                for doc_uri in ws.docs.keys() {
+                                    if seen_recheck.insert(doc_uri.clone()) {
+                                        to_recheck.push(doc_uri.clone());
+                                    }
                                 }
                             }
                         }
@@ -561,63 +621,103 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
 
     let mut sources = SourceMap::new();
     let mut file_uris: HashMap<u32, Uri> = HashMap::new();
-    let (full_prog,mut diags,recorded_deps)=if let Some(path)=root_path.as_ref().filter(|p|ochre_project::modules::edition(p)){
-        let mut modules=ochre_project::modules::Modules::default();
-        let result=modules.load(path,text.clone(),&mut sources,false,&|p|{
-            ws.path_to_uri.get(&normalize_path(p)).and_then(|u|ws.docs.get(u)).map(|d|d.text.clone())
-        });
-        for (id,p) in modules.files.iter().enumerate(){
-            if let Some(u)=file_path_to_uri(p){file_uris.insert(id as u32,u);}
-        }
-        file_uris.insert(0,uri.clone());
-        (Program{items:modules.items},result.err().into_iter().collect::<Vec<_>>(),modules.watched)
-    }else{
-        let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
-        file_uris.insert(root_id, uri.clone());
-        let (root_prog, mut diags) = parse_with_file(&text, root_id);
-
-        let mut merged_items = Vec::new();
-        let mut visited = HashSet::new();
-        let mut recorded_deps = HashSet::new();
-        if let Some(ref p) = root_path {
-            visited.insert(p.clone());
-        }
-
-        let mut local_items = Vec::new();
-        for item in root_prog.items {
-            match item {
-                Item::Import { path, span, .. } => {
-                    if let Some(ref rp) = root_path {
-                        let base = rp.parent().unwrap_or_else(|| Path::new("."));
-                        load_imported_module(
-                            ws,
-                            &match resolve_module(ws, base, &path, &mut recorded_deps) {
-                                Ok(file) => file,
-                                Err(message) => {
-                                    diags.push(Diagnostic::error(message, span));
-                                    continue;
-                                }
-                            },
-                            span,
-                            &mut visited,
-                            &mut recorded_deps,
-                            &mut sources,
-                            &mut file_uris,
-                            &mut merged_items,
-                            &mut diags,
-                        );
-                    }
+    let (full_prog, mut diags, recorded_deps, namespaces, imports, raw_defs) =
+        if let Some(path) = root_path
+            .as_ref()
+            .filter(|p| ochre_project::modules::edition(p))
+        {
+            let mut modules = ochre_project::modules::Modules::default();
+            let result = modules.load(path, text.clone(), &mut sources, false, &|p| {
+                ws.path_to_uri
+                    .get(&normalize_path(p))
+                    .and_then(|u| ws.docs.get(u))
+                    .map(|d| d.text.clone())
+            });
+            for (id, p) in modules.files.iter().enumerate() {
+                if let Some(u) = file_path_to_uri(p) {
+                    file_uris.insert(id as u32, u);
                 }
-                other => local_items.push(other),
             }
-        }
-        merged_items.extend(local_items);
-        let full_prog = Program {
-            items: merged_items,
-        };
+            file_uris.insert(0, uri.clone());
+            (
+                Program {
+                    items: modules.items,
+                },
+                result.err().into_iter().collect::<Vec<_>>(),
+                modules.watched,
+                modules.root_namespaces,
+                modules.root_imports,
+                modules.definitions,
+            )
+        } else {
+            let root_id = sources.add_file(uri.as_str().to_string(), text.clone());
+            file_uris.insert(root_id, uri.clone());
+            let (root_prog, mut diags) = parse_with_file(&text, root_id);
 
-        (full_prog,diags,recorded_deps)
-    };
+            let mut merged_items = Vec::new();
+            let mut visited = HashSet::new();
+            let mut recorded_deps = HashSet::new();
+            if let Some(ref p) = root_path {
+                visited.insert(p.clone());
+            }
+
+            let mut local_items = Vec::new();
+            for item in root_prog.items {
+                match item {
+                    Item::Import { path, span, .. } => {
+                        if let Some(ref rp) = root_path {
+                            let base = rp.parent().unwrap_or_else(|| Path::new("."));
+                            load_imported_module(
+                                ws,
+                                &match resolve_module(ws, base, &path, &mut recorded_deps) {
+                                    Ok(file) => file,
+                                    Err(message) => {
+                                        diags.push(Diagnostic::error(message, span));
+                                        continue;
+                                    }
+                                },
+                                span,
+                                &mut visited,
+                                &mut recorded_deps,
+                                &mut sources,
+                                &mut file_uris,
+                                &mut merged_items,
+                                &mut diags,
+                            );
+                        }
+                    }
+                    other => local_items.push(other),
+                }
+            }
+            merged_items.extend(local_items);
+            let mut raw_defs = HashMap::new();
+            for item in &merged_items {
+                match item {
+                    Item::Fn(f) if f.test_label.is_none() => {
+                        raw_defs.insert(f.name.clone(), f.name_span);
+                    }
+                    Item::Struct(s) => {
+                        raw_defs.insert(s.name.clone(), s.name_span);
+                    }
+                    Item::Enum(e) => {
+                        raw_defs.insert(e.name.clone(), e.name_span);
+                    }
+                    _ => {}
+                }
+            }
+            let full_prog = Program {
+                items: merged_items,
+            };
+
+            (
+                full_prog,
+                diags,
+                recorded_deps,
+                HashMap::new(),
+                HashMap::new(),
+                raw_defs,
+            )
+        };
     let (symbols, type_diags) = if diags.is_empty() {
         analyze(&full_prog)
     } else {
@@ -625,12 +725,30 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
     };
     diags.extend(type_diags);
 
+    let mut definitions = HashMap::new();
+    for (name, span) in raw_defs {
+        if let Some(target_uri) = file_uris.get(&span.file_id).cloned() {
+            let src_text = sources
+                .get(span.file_id)
+                .map(|f| f.source.as_str())
+                .unwrap_or("");
+            let range = Range::new(
+                offset_to_position(src_text, span.start),
+                offset_to_position(src_text, span.end),
+            );
+            definitions.insert(name, Location::new(target_uri, range));
+        }
+    }
+
     // Update reverse dependency graph for `uri`
     let old_deps = ws
         .docs
         .get_mut(uri)
         .map(|d| {
             d.symbols = symbols;
+            d.namespaces = namespaces;
+            d.imports = imports;
+            d.definitions = definitions;
             std::mem::replace(&mut d.deps, recorded_deps.clone())
         })
         .unwrap_or_default();
@@ -841,16 +959,90 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+pub fn qualified_ident_at_offset(text: &str, offset: usize) -> Option<(Option<String>, String)> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = offset.min(bytes.len().saturating_sub(1));
+    if !is_ident_char(bytes[idx]) && idx > 0 && is_ident_char(bytes[idx - 1]) {
+        idx -= 1;
+    }
+    if !is_ident_char(bytes[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_ident_char(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < bytes.len() && is_ident_char(bytes[end]) {
+        end += 1;
+    }
+    let word = text[start..end].to_string();
+    let ns = if start >= 2 && bytes[start - 1] == b'.' && is_ident_char(bytes[start - 2]) {
+        let mut ns_start = start - 2;
+        while ns_start > 0 && is_ident_char(bytes[ns_start - 1]) {
+            ns_start -= 1;
+        }
+        Some(text[ns_start..start - 1].to_string())
+    } else {
+        None
+    };
+    Some((ns, word))
+}
+
+fn namespace_prefix_at_offset(text: &str, offset: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = offset.min(bytes.len());
+    while i > 0 && is_ident_char(bytes[i - 1]) {
+        i -= 1;
+    }
+    if i >= 2 && bytes[i - 1] == b'.' && is_ident_char(bytes[i - 2]) {
+        let mut start = i - 2;
+        while start > 0 && is_ident_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        return Some(text[start..i - 1].to_string());
+    }
+    None
+}
+
+fn resolve_symbol_lookup(doc: &DocState, ns: Option<&str>, word: &str) -> (String, String) {
+    if let Some(alias) = ns {
+        if let Some(target) = doc.namespaces.get(alias).and_then(|api| api.get(word)) {
+            return (format!("{alias}.{word}"), target.clone());
+        }
+    }
+    if let Some(target) = doc.imports.get(word) {
+        return (word.to_string(), target.clone());
+    }
+    (word.to_string(), word.to_string())
+}
+
 pub fn hover_markdown(word: &str, symbols: &SymbolTable) -> Option<String> {
-    if let Some((params, ret)) = symbols.functions.get(word) {
+    hover_markdown_for(word, word, symbols)
+}
+
+pub fn hover_markdown_for(display: &str, lookup: &str, symbols: &SymbolTable) -> Option<String> {
+    if let Some((params, ret)) = symbols.functions.get(lookup) {
         let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
-        return Some(format!("```ochre\nfn {word}({}) -> {ret}\n```", ps.join(", ")));
+        return Some(format!(
+            "```ochre\nfn {display}({}) -> {ret}\n```",
+            ps.join(", ")
+        ));
     }
-    if let Some(fields) = symbols.structs.get(word) {
-        let body: Vec<String> = fields.iter().map(|(n, t)| format!("    {n}: {t},")).collect();
-        return Some(format!("```ochre\nstruct {word} {{\n{}\n}}\n```", body.join("\n")));
+    if let Some(fields) = symbols.structs.get(lookup) {
+        let body: Vec<String> = fields
+            .iter()
+            .map(|(n, t)| format!("    {n}: {t},"))
+            .collect();
+        return Some(format!(
+            "```ochre\nstruct {display} {{\n{}\n}}\n```",
+            body.join("\n")
+        ));
     }
-    if let Some(variants) = symbols.enums.get(word) {
+    if let Some(variants) = symbols.enums.get(lookup) {
         let body: Vec<String> = variants
             .iter()
             .map(|(n, tys)| {
@@ -862,9 +1054,131 @@ pub fn hover_markdown(word: &str, symbols: &SymbolTable) -> Option<String> {
                 }
             })
             .collect();
-        return Some(format!("```ochre\nenum {word} {{\n{}\n}}\n```", body.join("\n")));
+        return Some(format!(
+            "```ochre\nenum {display} {{\n{}\n}}\n```",
+            body.join("\n")
+        ));
     }
     None
+}
+
+fn is_mangled_internal(name: &str) -> bool {
+    name.rsplit_once('#')
+        .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn build_namespace_completions(ns: &str, doc: &DocState) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    let Some(api) = doc.namespaces.get(ns) else {
+        return items;
+    };
+    let mut keys: Vec<_> = api.keys().collect();
+    keys.sort();
+    for export_name in keys {
+        let target = &api[export_name];
+        if let Some((params, ret)) = doc.symbols.functions.get(target) {
+            let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+            items.push(CompletionItem {
+                label: export_name.clone(),
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: Some(format!("fn({}) -> {ret}", ps.join(", "))),
+                ..Default::default()
+            });
+        } else if doc.symbols.structs.contains_key(target) {
+            items.push(CompletionItem {
+                label: export_name.clone(),
+                kind: Some(CompletionItemKind::STRUCT),
+                ..Default::default()
+            });
+        } else if doc.symbols.enums.contains_key(target) {
+            items.push(CompletionItem {
+                label: export_name.clone(),
+                kind: Some(CompletionItemKind::ENUM),
+                ..Default::default()
+            });
+        }
+    }
+    items
+}
+
+fn build_doc_completions(doc: &DocState) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for &kw in KEYWORDS {
+        items.push(CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            ..Default::default()
+        });
+    }
+    let mut ns_names: Vec<_> = doc.namespaces.keys().collect();
+    ns_names.sort();
+    for ns in ns_names {
+        items.push(CompletionItem {
+            label: ns.clone(),
+            kind: Some(CompletionItemKind::MODULE),
+            ..Default::default()
+        });
+    }
+    for (name, (params, ret)) in &doc.symbols.functions {
+        if is_mangled_internal(name) {
+            continue;
+        }
+        let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+        items.push(CompletionItem {
+            label: name.clone(),
+            kind: Some(CompletionItemKind::FUNCTION),
+            detail: Some(format!("fn({}) -> {ret}", ps.join(", "))),
+            ..Default::default()
+        });
+    }
+    for name in doc.symbols.structs.keys() {
+        if is_mangled_internal(name) {
+            continue;
+        }
+        items.push(CompletionItem {
+            label: name.clone(),
+            kind: Some(CompletionItemKind::STRUCT),
+            ..Default::default()
+        });
+    }
+    for name in doc.symbols.enums.keys() {
+        if is_mangled_internal(name) {
+            continue;
+        }
+        items.push(CompletionItem {
+            label: name.clone(),
+            kind: Some(CompletionItemKind::ENUM),
+            ..Default::default()
+        });
+    }
+    // Include selectively imported symbols under their local names
+    for (local, target) in &doc.imports {
+        if local == target || !is_mangled_internal(target) {
+            continue;
+        }
+        if let Some((params, ret)) = doc.symbols.functions.get(target) {
+            let ps: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+            items.push(CompletionItem {
+                label: local.clone(),
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: Some(format!("fn({}) -> {ret}", ps.join(", "))),
+                ..Default::default()
+            });
+        } else if doc.symbols.structs.contains_key(target) {
+            items.push(CompletionItem {
+                label: local.clone(),
+                kind: Some(CompletionItemKind::STRUCT),
+                ..Default::default()
+            });
+        } else if doc.symbols.enums.contains_key(target) {
+            items.push(CompletionItem {
+                label: local.clone(),
+                kind: Some(CompletionItemKind::ENUM),
+                ..Default::default()
+            });
+        }
+    }
+    items
 }
 
 fn build_completions(symbols: Option<&SymbolTable>) -> Vec<CompletionItem> {

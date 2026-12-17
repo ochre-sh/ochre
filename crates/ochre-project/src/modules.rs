@@ -51,6 +51,9 @@ pub struct Modules {
     pub files: Vec<PathBuf>,
     pub watched: HashSet<PathBuf>,
     pub items: Vec<Item>,
+    pub root_namespaces: HashMap<String, Names>,
+    pub root_imports: Names,
+    pub definitions: HashMap<String, Span>,
     loaded: HashMap<PathBuf, Names>,
     active: HashSet<PathBuf>,
 }
@@ -183,12 +186,17 @@ impl Modules {
                 } else {
                     format!("{label}.{n}#{id}")
                 };
+                self.definitions.insert(actual.clone(), span);
                 scope.bind(n, actual.clone(), span)?;
                 if public || !modern {
                     exports.insert(n.clone(), actual);
                 }
             }
             local.push(item);
+        }
+        if id == 0 {
+            self.root_namespaces = scope.modules.clone();
+            self.root_imports = scope.names.clone();
         }
         for mut item in local {
             match &mut item {
