@@ -578,6 +578,7 @@ dependencies = [
 name = "ochre-cli"
 version = "0.1.0-alpha.8"
 dependencies = [
+ "base64",
  "clap",
  "ochre-codegen",
  "ochre-diagnostics",
@@ -587,6 +588,8 @@ dependencies = [
  "ochre-types",
  "ochre-vm",
  "rustyline",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
