@@ -753,13 +753,16 @@ impl Parser {
             match self.peek_kind() {
                 TokenKind::LParen => {
                     self.bump();
-                    let mut args = Vec::new();
-                    while !self.at(&TokenKind::RParen) && !self.at_eof() {
-                        args.push(self.parse_expr()?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
+                    let args = self.with_struct_lit(|p| {
+                        let mut args = Vec::new();
+                        while !p.at(&TokenKind::RParen) && !p.at_eof() {
+                            args.push(p.parse_expr()?);
+                            if !p.eat(&TokenKind::Comma) {
+                                break;
+                            }
                         }
-                    }
+                        Some(args)
+                    })?;
                     let end = self.expect(&TokenKind::RParen)?.span;
                     let span = expr.span.merge(end);
                     // Convert `EnumName.Variant(args)` into `ExprKind::EnumLit`
@@ -813,7 +816,7 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.bump();
-                    let index = self.parse_expr()?;
+                    let index = self.with_struct_lit(|p| p.parse_expr())?;
                     let end = self.expect(&TokenKind::RBracket)?.span;
                     let span = expr.span.merge(end);
                     expr = Expr {
@@ -934,7 +937,7 @@ impl Parser {
             TokenKind::Some => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;
-                let inner = self.parse_expr()?;
+                let inner = self.with_struct_lit(|p| p.parse_expr())?;
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(Expr {
                     kind: ExprKind::Some(Box::new(inner)),
@@ -944,7 +947,7 @@ impl Parser {
             TokenKind::Ok => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;
-                let inner = self.parse_expr()?;
+                let inner = self.with_struct_lit(|p| p.parse_expr())?;
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(Expr {
                     kind: ExprKind::Ok(Box::new(inner)),
@@ -954,7 +957,7 @@ impl Parser {
             TokenKind::Err => {
                 self.bump();
                 self.expect(&TokenKind::LParen)?;
-                let inner = self.parse_expr()?;
+                let inner = self.with_struct_lit(|p| p.parse_expr())?;
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(Expr {
                     kind: ExprKind::Err(Box::new(inner)),
@@ -1001,7 +1004,7 @@ impl Parser {
                     return self.parse_closure();
                 }
                 self.bump();
-                let inner = self.parse_expr()?;
+                let inner = self.with_struct_lit(|p| p.parse_expr())?;
                 let end = self.expect(&TokenKind::RParen)?.span;
                 Some(Expr {
                     kind: inner.kind,
@@ -1010,13 +1013,16 @@ impl Parser {
             }
             TokenKind::LBracket => {
                 self.bump();
-                let mut elems = Vec::new();
-                while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-                    elems.push(self.parse_expr()?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                let elems = self.with_struct_lit(|p| {
+                    let mut elems = Vec::new();
+                    while !p.at(&TokenKind::RBracket) && !p.at_eof() {
+                        elems.push(p.parse_expr()?);
+                        if !p.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                }
+                    Some(elems)
+                })?;
                 let end = self.expect(&TokenKind::RBracket)?.span;
                 Some(Expr {
                     kind: ExprKind::List(elems),
@@ -1025,16 +1031,19 @@ impl Parser {
             }
             TokenKind::HashBrace => {
                 self.bump();
-                let mut entries = Vec::new();
-                while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                    let k = self.parse_expr()?;
-                    self.expect(&TokenKind::Colon)?;
-                    let v = self.parse_expr()?;
-                    entries.push((k, v));
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                let entries = self.with_struct_lit(|p| {
+                    let mut entries = Vec::new();
+                    while !p.at(&TokenKind::RBrace) && !p.at_eof() {
+                        let k = p.parse_expr()?;
+                        p.expect(&TokenKind::Colon)?;
+                        let v = p.parse_expr()?;
+                        entries.push((k, v));
+                        if !p.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                }
+                    Some(entries)
+                })?;
                 let end = self.expect(&TokenKind::RBrace)?.span;
                 Some(Expr {
                     kind: ExprKind::Map(entries),
@@ -1369,6 +1378,14 @@ impl Parser {
     fn with_no_struct_lit<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let prev = self.no_struct_lit;
         self.no_struct_lit = true;
+        let out = f(self);
+        self.no_struct_lit = prev;
+        out
+    }
+
+    fn with_struct_lit<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.no_struct_lit;
+        self.no_struct_lit = false;
         let out = f(self);
         self.no_struct_lit = prev;
         out

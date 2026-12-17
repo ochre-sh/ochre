@@ -74,7 +74,10 @@ fn needs_parens_as_postfix_target(expr: &Expr) -> bool {
     expr_prec(expr) < prec::POSTFIX
         || matches!(
             expr.kind,
-            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Spawn(_)
+            ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Spawn(_)
+                | ExprKind::StructLit { .. }
         )
 }
 
