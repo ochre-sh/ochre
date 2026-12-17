@@ -333,6 +333,7 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExprKind {
     Named(String),
+    Qualified { module: String, name: String },
     List(Box<TypeExpr>),
     Map(Box<TypeExpr>, Box<TypeExpr>),
     Option(Box<TypeExpr>),

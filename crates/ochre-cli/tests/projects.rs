@@ -123,3 +123,85 @@ fn editions_link_exports_without_polluting_scope() {
     .unwrap();
     assert!(p.run(&["check"], false).contains("does not export"));
 }
+
+#[test]
+fn edition_2026_qualified_types_constructors_enums_and_nominal_diagnostics() {
+    let p = Project::new("qualified_types");
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("a.och"),
+        r#"
+export struct Point { x: Int, y: Int }
+struct Hidden { secret: Int }
+export enum Color { Red, Rgb(Int, Int, Int) }
+impl Point {
+    fn sum(self) => self.x + self.y
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("b.och"),
+        r#"
+export struct Point { x: Int, y: Int }
+"#,
+    )
+    .unwrap();
+    let main_src = r#"import "a" as geo
+import "b"
+from "b" import Point
+
+fn make_opt(p: geo.Point) -> geo.Point? => Some(p)
+
+fn describe(c: geo.Color) -> Str {
+    match c {
+        geo.Color.Red => "red",
+        geo.Color.Rgb(r, g, b) => "{r},{g},{b}",
+    }
+}
+
+fn main() {
+    let items: List<geo.Point> = [geo.Point { x: 10, y: 20 }]
+    let other: Point = b.Point { x: 1, y: 2 }
+    let opt: geo.Point? = make_opt(items[0])
+    match opt {
+        Some(pt) => say(pt.sum()),
+        None => say(0),
+    }
+    say(other.x + other.y)
+    say(describe(geo.Color.Red))
+    say(describe(geo.Color.Rgb(1, 2, 3)))
+}
+"#;
+    fs::write(p.0.join("main.och"), main_src).unwrap();
+
+    // Formatter roundtrip preserves qualified syntax
+    let formatted = ochre_syntax::format_source(main_src).unwrap();
+    assert!(formatted.contains("List<geo.Point>"), "{formatted}");
+    assert!(formatted.contains("geo.Point {"), "{formatted}");
+    assert!(formatted.contains("geo.Color.Rgb("), "{formatted}");
+    assert_eq!(p.run(&["run"], true), "30\n3\nred\n1,2,3\n");
+
+    // Nominal identity: a.Point != b.Point, and diagnostics show clean names (no `#1` / `#2`)
+    fs::write(
+        p.0.join("main.och"),
+        "import \"a\"\nimport \"b\"\nlet p: a.Point = b.Point { x: 1, y: 2 }\n",
+    )
+    .unwrap();
+    let err = p.run(&["check"], false);
+    assert!(err.contains("a.Point") && err.contains("b.Point"), "{err}");
+    assert!(!err.contains("#1") && !err.contains("#2"), "{err}");
+
+    // Private type cannot be referenced via namespace qualification
+    fs::write(
+        p.0.join("main.och"),
+        "import \"a\"\nlet h: a.Hidden = a.Hidden { secret: 1 }\n",
+    )
+    .unwrap();
+    let priv_err = p.run(&["check"], false);
+    assert!(priv_err.contains("does not export `Hidden`"), "{priv_err}");
+}

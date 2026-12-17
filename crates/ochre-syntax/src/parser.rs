@@ -391,6 +391,16 @@ impl Parser {
                 span: span.merge(end),
             });
         }
+        if self.eat(&TokenKind::Dot) {
+            let (member, end) = self.expect_ident("type name")?;
+            return Some(TypeExpr {
+                kind: TypeExprKind::Qualified {
+                    module: name,
+                    name: member,
+                },
+                span: span.merge(end),
+            });
+        }
         Some(TypeExpr {
             kind: TypeExprKind::Named(name),
             span,
@@ -802,6 +812,46 @@ impl Parser {
                             };
                             continue;
                         }
+                        // Qualified struct constructor: `module.Type { field: val }`
+                        if !self.no_struct_lit
+                            && self.at(&TokenKind::LBrace)
+                            && !self.peek().preceded_by_newline
+                            && field.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            let (fields, end) = self.parse_struct_lit_fields()?;
+                            expr = Expr {
+                                kind: ExprKind::StructLit {
+                                    name: format!("{name}.{field}"),
+                                    fields,
+                                },
+                                span: expr.span.merge(end),
+                            };
+                            continue;
+                        }
+                    }
+                    // Qualified enum variant: `module.Enum.Variant`
+                    if let ExprKind::Field {
+                        ref object,
+                        field: ref type_name,
+                    } = expr.kind
+                    {
+                        if let ExprKind::Ident(ref module) = object.kind {
+                            if type_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_uppercase())
+                            {
+                                expr = Expr {
+                                    kind: ExprKind::EnumLit {
+                                        enum_name: format!("{module}.{type_name}"),
+                                        variant: field,
+                                        args: Vec::new(),
+                                    },
+                                    span,
+                                };
+                                continue;
+                            }
+                        }
                     }
                     expr = Expr {
                         kind: ExprKind::Field {
@@ -969,23 +1019,7 @@ impl Parser {
                     && !self.peek().preceded_by_newline
                     && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
                 {
-                    self.bump(); // '{'
-                    let mut fields = Vec::new();
-                    while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                        let (name, name_span) = self.expect_ident("field name")?;
-                        let shorthand = self.at(&TokenKind::Comma) || self.at(&TokenKind::RBrace);
-                        let value = if shorthand {
-                            Expr { kind: ExprKind::Ident(name.clone()), span: name_span }
-                        } else {
-                            self.expect(&TokenKind::Colon)?;
-                            self.parse_expr()?
-                        };
-                        fields.push(FieldInit { name, name_span, value, shorthand });
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    let end = self.expect(&TokenKind::RBrace)?.span;
+                    let (fields, end) = self.parse_struct_lit_fields()?;
                     return Some(Expr {
                         kind: ExprKind::StructLit { name, fields },
                         span: tok.span.merge(end),
@@ -1329,7 +1363,14 @@ impl Parser {
             TokenKind::Ident(name) => {
                 self.bump();
                 if self.eat(&TokenKind::Dot) {
-                    let (variant, mut end) = self.expect_ident("variant name")?;
+                    let (first, mut end) = self.expect_ident("variant or enum name")?;
+                    let (enum_name, variant) = if self.eat(&TokenKind::Dot) {
+                        let (v, v_end) = self.expect_ident("variant name")?;
+                        end = v_end;
+                        (format!("{name}.{first}"), v)
+                    } else {
+                        (name, first)
+                    };
                     let mut bindings = Vec::new();
                     if self.eat(&TokenKind::LParen) {
                         while !self.at(&TokenKind::RParen) && !self.at_eof() {
@@ -1343,7 +1384,7 @@ impl Parser {
                     }
                     Some(Pattern {
                         kind: PatternKind::Enum {
-                            enum_name: name,
+                            enum_name,
                             variant,
                             bindings,
                         },
@@ -1364,6 +1405,35 @@ impl Parser {
                 None
             }
         }
+    }
+
+    fn parse_struct_lit_fields(&mut self) -> Option<(Vec<FieldInit>, Span)> {
+        self.bump(); // '{'
+        let mut fields = Vec::new();
+        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            let (name, name_span) = self.expect_ident("field name")?;
+            let shorthand = self.at(&TokenKind::Comma) || self.at(&TokenKind::RBrace);
+            let value = if shorthand {
+                Expr {
+                    kind: ExprKind::Ident(name.clone()),
+                    span: name_span,
+                }
+            } else {
+                self.expect(&TokenKind::Colon)?;
+                self.parse_expr()?
+            };
+            fields.push(FieldInit {
+                name,
+                name_span,
+                value,
+                shorthand,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some((fields, end))
     }
 
     fn with_no_struct_lit<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {

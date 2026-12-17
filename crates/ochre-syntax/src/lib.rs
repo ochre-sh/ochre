@@ -196,6 +196,10 @@ fn main() {
             TypeExpr {
                 kind: match &t.kind {
                     TypeExprKind::Named(n) => TypeExprKind::Named(n.clone()),
+                    TypeExprKind::Qualified { module, name } => TypeExprKind::Qualified {
+                        module: module.clone(),
+                        name: name.clone(),
+                    },
                     TypeExprKind::List(i) => TypeExprKind::List(Box::new(norm_type(i))),
                     TypeExprKind::Map(k, v) => {
                         TypeExprKind::Map(Box::new(norm_type(k)), Box::new(norm_type(v)))
