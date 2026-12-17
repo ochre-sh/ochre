@@ -1,5 +1,5 @@
 use super::{
-    remote::{fetch, save},
+    remote::{fetch, save, unique_suffix},
     Project,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -7,10 +7,14 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
+
+const MAX_ARCHIVE_FILES: usize = 1024;
+const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, String>;
 type Files = BTreeMap<String, String>;
@@ -54,18 +58,93 @@ fn check(d: &Dep) -> Result<VersionReq> {
     }
     VersionReq::parse(&d.version).map_err(|e| e.to_string())
 }
+fn is_windows_reserved(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or(segment);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn safe(n: &str) -> Result<()> {
     if n.is_empty()
         || n.contains(['\\', ':', '\0'])
+        || n.bytes().any(|b| b < 0x20 || b == 0x7f)
         || n.split('/').any(|s| {
             s.is_empty()
                 || s.starts_with('.')
+                || s.ends_with('.')
+                || s.ends_with(' ')
                 || matches!(s, "target" | "node_modules" | "ochre.lock")
+                || is_windows_reserved(s)
         })
     {
         return Err(format!("unsafe package path {n}"));
     }
     Ok(())
+}
+
+fn decode_and_validate_archive(
+    bytes: &[u8],
+    expected_entry: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    if bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err("archive exceeds 4 MiB limit".into());
+    }
+    let files: Files = serde_json::from_slice(bytes).map_err(|e| format!("invalid archive JSON: {e}"))?;
+    if files.len() > MAX_ARCHIVE_FILES
+        || !files.contains_key("ochre.toml")
+        || !files.contains_key(expected_entry)
+    {
+        return Err("invalid package contents".into());
+    }
+    let mut seen_lower = HashSet::with_capacity(files.len());
+    let mut decoded = BTreeMap::new();
+    let mut total_decoded: usize = 0;
+    for (name, encoded) in files {
+        safe(&name)?;
+        if name.ends_with("/ochre.toml") {
+            return Err("nested package manifests are not supported".into());
+        }
+        if !seen_lower.insert(name.to_ascii_lowercase()) {
+            return Err(format!("case-insensitive path collision in archive: {name}"));
+        }
+        let data = B64
+            .decode(encoded)
+            .map_err(|e| format!("invalid base64 for {name}: {e}"))?;
+        total_decoded = total_decoded
+            .checked_add(data.len())
+            .ok_or_else(|| "decoded archive size overflow".to_string())?;
+        if total_decoded > MAX_DECODED_BYTES {
+            return Err(format!(
+                "decoded archive exceeds {} MiB limit",
+                MAX_DECODED_BYTES / (1024 * 1024)
+            ));
+        }
+        decoded.insert(name, data);
+    }
+    Ok(decoded)
 }
 fn collect(root: &Path, name: &str, all: bool, files: &mut Files) -> Result<()> {
     safe(name)?;
@@ -156,6 +235,16 @@ impl Project {
                 if let ochre_syntax::ast::Item::Import { path, .. } = item {
                     if let Some(alias) = path.strip_prefix('@') {
                         if !self.graph_deps()?.contains_key(alias) {
+                            let is_local_path = self
+                                .dependencies()?
+                                .and_then(|t| t.get(alias))
+                                .and_then(|v| v.get("path"))
+                                .is_some();
+                            if is_local_path {
+                                return Err(format!(
+                                    "{name}: local path dependency {path} cannot be published; publish it to the registry and declare a registry version in ochre.toml first"
+                                ));
+                            }
                             return Err(format!("{name}: undeclared registry dependency {path}"));
                         }
                     } else {
@@ -177,9 +266,7 @@ impl Project {
             }
         }
         let bytes = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
-        if bytes.len() > 4194304 {
-            return Err("archive exceeds 4 MiB".into());
-        }
+        decode_and_validate_archive(&bytes, entry)?;
         Ok((files.into_keys().collect(), bytes))
     }
 }
@@ -197,9 +284,22 @@ mod tests {
             ".git/config",
             "a/./f",
             "target/out",
+            "src/CON.och",
+            "src/nul",
+            "src/file ",
+            "src/file.",
+            "src/bad\x01.och",
         ] {
-            assert!(safe(s).is_err())
+            assert!(safe(s).is_err(), "expected {s:?} to be rejected");
         }
+        // Case-insensitive collision in archive rejected
+        let mut files = Files::new();
+        files.insert("ochre.toml".into(), B64.encode(b""));
+        files.insert("src/Lib.och".into(), B64.encode(b""));
+        files.insert("src/lib.och".into(), B64.encode(b""));
+        let bytes = serde_json::to_vec(&files).unwrap();
+        let err = decode_and_validate_archive(&bytes, "src/lib.och").unwrap_err();
+        assert!(err.contains("case-insensitive path collision"), "{err}");
     }
 }
 
@@ -316,65 +416,25 @@ impl Solver<'_> {
     }
 }
 
-fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
-    let digest = &pin.info.sha256;
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("bad package digest".into());
-    }
-    safe(&pin.info.entry)?;
-    let cache = root.join(".ochre/store");
-    let dir = cache.join(digest);
-    if root.join(".ochre").is_symlink() || cache.is_symlink() || dir.is_symlink() {
+fn acquire_install_lock(root: &Path) -> Result<fs::File> {
+    let io = |e: std::io::Error| e.to_string();
+    let ochre_dir = root.join(".ochre");
+    if ochre_dir.is_symlink() {
         return Err("unexpected link in package cache".into());
     }
-    let archive = cache.join(format!("{digest}.json"));
-    let bytes = match fs::read(&archive) {
-        Ok(data) => data,
-        Err(_) if online => fetch(&format!(
-            "{}/api/archive/{id}/{}",
-            pin.registry, pin.version
-        ))?,
-        Err(_) => return Err(format!("missing cached {id}. Run ochre deps")),
-    };
-    if format!("{:x}", Sha256::digest(&bytes)) != *digest {
-        return Err(format!("checksum mismatch: {id}"));
-    }
-    let files: Files = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if files.len() > 1024
-        || !files.contains_key("ochre.toml")
-        || !files.contains_key(&pin.info.entry)
-    {
-        return Err("invalid package contents".into());
-    }
-    let io = |e: std::io::Error| e.to_string();
-    for (n, v) in files {
-        safe(&n)?;
-        if n.ends_with("/ochre.toml") {
-            return Err("nested package manifests are not supported".into());
-        }
-        let mut path = dir.clone();
-        for part in n.split('/') {
-            path.push(part);
-            if path.is_symlink() {
-                return Err("symlink in package cache".into());
-            }
-        }
-        let data = B64.decode(v).map_err(|e| e.to_string())?;
-        if let Ok(found) = fs::read(&path) {
-            if found != data {
-                return Err(format!("modified cached file {n}"));
-            }
-        } else if online {
-            fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
-            save(&path, &data)?;
-        } else {
-            return Err(format!("missing cached file {n}"));
-        }
-    }
-    if online && !archive.exists() {
-        save(&archive, &bytes)?
-    }
-    let pkg = Project::load(&dir)?;
+    fs::create_dir_all(&ochre_dir).map_err(io)?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(ochre_dir.join("install.lock"))
+        .map_err(io)?;
+    f.lock().map_err(io)?;
+    Ok(f)
+}
+
+fn validate_package_metadata(dir: &Path, id: &str, pin: &Pin) -> Result<()> {
+    let pkg = Project::load(dir)?;
     let manifest = pkg
         .manifest
         .get("package")
@@ -388,6 +448,172 @@ fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
         || deps != pin.info.dependencies
     {
         return Err("package metadata mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_extracted_dir(
+    dir: &Path,
+    id: &str,
+    pin: &Pin,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "missing extracted package {id}@{}. Run ochre cache repair",
+            pin.version
+        ));
+    }
+    for (n, data) in files {
+        let mut path = dir.to_path_buf();
+        for part in n.split('/') {
+            path.push(part);
+            if path.is_symlink() {
+                return Err("symlink in package cache".into());
+            }
+        }
+        match fs::read(&path) {
+            Ok(found) if found == *data => {}
+            Ok(_) => {
+                return Err(format!(
+                    "modified cached file {n} in {id}@{}. Run ochre cache repair",
+                    pin.version
+                ))
+            }
+            Err(_) => {
+                return Err(format!(
+                    "missing cached file {n} in {id}@{}. Run ochre cache repair",
+                    pin.version
+                ))
+            }
+        }
+    }
+    validate_package_metadata(dir, id, pin)
+}
+
+fn create_staging_dir(cache: &Path, digest: &str) -> Result<PathBuf> {
+    let io = |e: std::io::Error| e.to_string();
+    fs::create_dir_all(cache).map_err(io)?;
+    for _ in 0..64 {
+        let candidate = cache.join(format!(".staging-{digest}-{}", unique_suffix()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create package staging directory".into())
+}
+
+fn stage_and_promote(
+    cache: &Path,
+    dir: &Path,
+    id: &str,
+    pin: &Pin,
+    files: &BTreeMap<String, Vec<u8>>,
+    replace_existing: bool,
+) -> Result<()> {
+    let io = |e: std::io::Error| e.to_string();
+    let staging = create_staging_dir(cache, &pin.info.sha256)?;
+    let write_res: Result<()> = (|| {
+        for (n, data) in files {
+            let path = staging.join(n);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(io)?;
+            }
+            save(&path, data)?;
+        }
+        validate_package_metadata(&staging, id, pin)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if replace_existing && dir.exists() {
+        let backup = cache.join(format!(".corrupt-{}-{}", pin.info.sha256, unique_suffix()));
+        fs::rename(dir, &backup).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging);
+            e.to_string()
+        })?;
+        match fs::rename(&staging, dir) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&backup);
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = fs::rename(&backup, dir);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e.to_string());
+            }
+        }
+    }
+    match fs::rename(&staging, dir) {
+        Ok(()) => Ok(()),
+        Err(_) if dir.is_dir() => {
+            // Another process may have promoted the same content-addressed digest concurrently.
+            let _ = fs::remove_dir_all(&staging);
+            verify_extracted_dir(dir, id, pin, files)
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(e.to_string())
+        }
+    }
+}
+
+fn unpack(root: &Path, id: &str, pin: &Pin, online: bool) -> Result<PathBuf> {
+    let digest = &pin.info.sha256;
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad package digest".into());
+    }
+    safe(&pin.info.entry)?;
+    let cache = root.join(".ochre/store");
+    let dir = cache.join(digest);
+    let archive = cache.join(format!("{digest}.json"));
+    if root.join(".ochre").is_symlink()
+        || cache.is_symlink()
+        || dir.is_symlink()
+        || archive.is_symlink()
+    {
+        return Err("unexpected link in package cache".into());
+    }
+    let bytes = match fs::read(&archive) {
+        Ok(data) => data,
+        Err(_) if online => {
+            let fetched = fetch(&format!(
+                "{}/api/archive/{id}/{}",
+                pin.registry, pin.version
+            ))?;
+            if format!("{:x}", Sha256::digest(&fetched)) != *digest {
+                return Err(format!("checksum mismatch: {id}"));
+            }
+            fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+            save(&archive, &fetched)?;
+            fetched
+        }
+        Err(_) => {
+            return Err(format!(
+                "missing cached {id}@{}. Run ochre deps or ochre cache repair",
+                pin.version
+            ))
+        }
+    };
+    if format!("{:x}", Sha256::digest(&bytes)) != *digest {
+        return Err(format!(
+            "checksum mismatch: {id}@{}. Run ochre cache repair",
+            pin.version
+        ));
+    }
+    let files = decode_and_validate_archive(&bytes, &pin.info.entry)?;
+    if dir.exists() {
+        verify_extracted_dir(&dir, id, pin, &files)?;
+    } else if online {
+        stage_and_promote(&cache, &dir, id, pin, &files, false)?;
+    } else {
+        return Err(format!(
+            "missing extracted package {id}@{}. Run ochre cache repair",
+            pin.version
+        ));
     }
     Ok(dir.join(&pin.info.entry))
 }
@@ -428,6 +654,19 @@ impl Project {
         Ok(out)
     }
     pub(super) fn graph(&self, online: bool, update: bool) -> Result<BTreeMap<String, PathBuf>> {
+        let nested = self.root.parent().filter(|p| p.ends_with(".ochre/store"));
+        let root = nested
+            .and_then(|p| p.parent()?.parent())
+            .unwrap_or(&self.root);
+        let _guard = if online {
+            Some(acquire_install_lock(root)?)
+        } else {
+            None
+        };
+        self.graph_unlocked(online, update)
+    }
+
+    fn graph_unlocked(&self, online: bool, update: bool) -> Result<BTreeMap<String, PathBuf>> {
         let deps = self.graph_deps()?;
         let mut paths = BTreeMap::new();
         let nested = self.root.parent().filter(|p| p.ends_with(".ochre/store"));
@@ -436,19 +675,6 @@ impl Project {
             .unwrap_or(&self.root);
         let lock = root.join("ochre.lock");
         let io = |e: std::io::Error| e.to_string();
-        let _guard = if online {
-            fs::create_dir_all(root.join(".ochre")).map_err(io)?;
-            let f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(root.join(".ochre/install.lock"))
-                .map_err(io)?;
-            f.lock().map_err(io)?;
-            Some(f)
-        } else {
-            None
-        };
         let mut doc: serde_json::Value = if lock.exists() {
             serde_json::from_slice(&fs::read(&lock).map_err(io)?).map_err(|e| e.to_string())?
         } else {
@@ -556,12 +782,120 @@ fn solver_backtracks_and_reports_conflicts() {
 }
 
 impl Project {
+    fn read_locked_pins(&self) -> Result<Pins> {
+        let lock = self.root.join("ochre.lock");
+        if !lock.exists() {
+            return Ok(Pins::new());
+        }
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&lock).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("invalid ochre.lock: {e}"))?;
+        if !doc.is_object() {
+            return Err("invalid lockfile".into());
+        }
+        serde_json::from_value(
+            doc.get("$packages")
+                .cloned()
+                .unwrap_or(serde_json::json!({})),
+        )
+        .map_err(|e| format!("invalid $packages in ochre.lock: {e}"))
+    }
+
+    /// Read-only verification of all locked registry packages in `.ochre/store`.
+    pub fn cache_verify(&self) -> Result<String> {
+        let pins = self.read_locked_pins()?;
+        let mut issues = Vec::new();
+        for (id, pin) in &pins {
+            if let Err(err) = unpack(&self.root, id, pin, false) {
+                issues.push(format!("{id}@{}: {err}", pin.version));
+            }
+        }
+        if issues.is_empty() {
+            Ok(format!("Verified {} locked package(s); cache is healthy", pins.len()))
+        } else {
+            Err(format!(
+                "cache verification failed ({} issue(s)):\n  - {}\nRun `ochre cache repair` to recover.",
+                issues.len(),
+                issues.join("\n  - ")
+            ))
+        }
+    }
+
+    /// Repair missing or corrupted cached packages for the exact versions and digests
+    /// pinned in `ochre.lock` without modifying `ochre.toml` or `ochre.lock`.
+    pub fn cache_repair(&self, offline: bool) -> Result<String> {
+        let _guard = acquire_install_lock(&self.root)?;
+        let pins = self.read_locked_pins()?;
+        if pins.is_empty() {
+            return Ok("No locked packages to repair".into());
+        }
+        let cache = self.root.join(".ochre/store");
+        if self.root.join(".ochre").is_symlink() || cache.is_symlink() {
+            return Err("unexpected link in package cache".into());
+        }
+        let mut repaired = 0usize;
+        let mut intact = 0usize;
+        for (id, pin) in &pins {
+            let digest = &pin.info.sha256;
+            if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{id}@{}: bad package digest in ochre.lock", pin.version));
+            }
+            safe(&pin.info.entry)?;
+            let dir = cache.join(digest);
+            let archive = cache.join(format!("{digest}.json"));
+            if dir.is_symlink() || archive.is_symlink() {
+                return Err(format!("{id}@{}: unexpected symlink in package cache", pin.version));
+            }
+            let mut needs_repair = false;
+            let bytes = match fs::read(&archive) {
+                Ok(data) if format!("{:x}", Sha256::digest(&data)) == *digest => data,
+                _ if !offline => {
+                    needs_repair = true;
+                    let fetched = fetch(&format!(
+                        "{}/api/archive/{id}/{}",
+                        pin.registry, pin.version
+                    ))?;
+                    if format!("{:x}", Sha256::digest(&fetched)) != *digest {
+                        return Err(format!(
+                            "cannot repair {id}@{}: registry archive digest does not match ochre.lock",
+                            pin.version
+                        ));
+                    }
+                    fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
+                    save(&archive, &fetched)?;
+                    fetched
+                }
+                _ => {
+                    return Err(format!(
+                        "cannot repair {id}@{} offline: verified archive missing or corrupted",
+                        pin.version
+                    ));
+                }
+            };
+            let files = decode_and_validate_archive(&bytes, &pin.info.entry)?;
+            let dir_ok = dir.is_dir() && verify_extracted_dir(&dir, id, pin, &files).is_ok();
+            if !dir_ok {
+                needs_repair = true;
+                stage_and_promote(&cache, &dir, id, pin, &files, true)?;
+            }
+            if needs_repair {
+                repaired += 1;
+            } else {
+                intact += 1;
+            }
+        }
+        Ok(format!(
+            "Repaired {repaired} package(s) ({intact} already verified)"
+        ))
+    }
+
     pub fn edit_dependency(
         &self,
         add: Option<&str>,
         alias: Option<&str>,
         version: &str,
     ) -> Result<String> {
+        let _guard = acquire_install_lock(&self.root)?;
         let file = self.root.join("ochre.toml");
         let mut doc = fs::read_to_string(&file)
             .map_err(|e| e.to_string())?
@@ -601,7 +935,7 @@ impl Project {
             root: self.root.clone(),
             manifest: text.parse().map_err(|e: toml::de::Error| e.to_string())?,
         };
-        changed.graph(true, false)?;
+        changed.graph_unlocked(true, false)?;
         save(&file, text.as_bytes())?;
         Ok(format!(
             "{} @{key}",
@@ -694,7 +1028,7 @@ pub fn login() -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let tmp = path.with_extension(format!("new-{}", std::process::id()));
+    let tmp = path.with_extension(format!("new-{}", unique_suffix()));
     let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
     f.write_all(t.trim().as_bytes())
         .map_err(|e| e.to_string())?;

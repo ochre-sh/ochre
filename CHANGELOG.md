@@ -12,6 +12,14 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
   - Explicit `-> Void` expression-bodied functions, methods, and closures now reject non-`Void`, non-diverging expressions at compile time (e.g. `fn f() -> Void => 4`).
   - Block-bodied `Void` functions, methods, and closures continue to allow discarded function/method call statements (including as the final statement) while rejecting pure non-`Void` tail expressions (`fn f() -> Void { 4 }`).
   - VM and WASM bytecode compilation now discards tail results and explicitly returns `Void` for `Void`-returning functions, methods, and closures, ensuring VM, WASM, and native AOT agree.
+### Packages & Cache
+
+- **Package cache verification and repair**: Added read-only `ochre cache verify` and `ochre cache repair` (with `--offline` support) to detect and recover missing or corrupted cached packages for the exact versions and SHA-256 digests pinned in `ochre.lock` without modifying `ochre.toml` or `ochre.lock`.
+- **Safe archive extraction & concurrency hardening**:
+  - Staged package extraction into uniquely named temporary directories and validated package manifests before atomic promotion into `.ochre/store/<digest>/`.
+  - Replaced PID-only temporary file suffixes with unique process+sequence names and serialized `ochre add`/`remove`/`deps`/`cache repair` under `.ochre/install.lock`.
+  - Hardened archive path validation consistently across `ochre publish` and extraction (rejecting control characters, trailing spaces/dots, Windows reserved names, case-insensitive path collisions, and decoded archives exceeding 16 MiB).
+  - Improved HTTP download failure messages to include HTTP status codes and exit status, and clarified `ochre publish --dry-run` diagnostics for local path dependencies.
 
 ## [0.1.0-alpha.8] - 2026-12-16
 
