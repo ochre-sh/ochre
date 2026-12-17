@@ -6,6 +6,15 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### CLI & Language Server
+
+- **Manifest entrypoint arguments (`ochre run -- args`)**: `ochre run -- <args...>` now forwards all arguments after `--` to the nearest `ochre.toml` project entrypoint (preserving `ochre run <file> -- <args...>` and `ochre run <file> <args...>`).
+- **LSP cross-package hover, go-to-definition, and namespace completion**:
+  - Added `textDocument/definition` support across local modules and cached packages.
+  - Updated `textDocument/hover` to resolve namespace-qualified (`mod.func`, `pkg.Type`) and selectively imported symbols.
+  - Added `.`-triggered namespace completion (`mod.` suggests only exported functions, structs, and enums) and filtered internal mangled names from root completions.
+  - Added `workspace/didChangeWatchedFiles` refresh when `ochre.toml`, `ochre.lock`, or `.ochre/` package cache files change.
+
 ## [0.1.0-alpha.8] - 2026-12-16
 
 ### Packages & Edition 2026

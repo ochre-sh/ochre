@@ -109,6 +109,16 @@ fn main() -> ExitCode {
         Ok(s)=>{println!("{s}");ExitCode::SUCCESS}
         Err(e)=>{eprintln!("error: {e}");ExitCode::FAILURE}
     };
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).and_then(|s| s.to_str()) == Some("run")
+        && raw_args.get(2).and_then(|s| s.to_str()) == Some("--")
+    {
+        let forwarded: Vec<String> = raw_args[3..]
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        return with_entry(None, |path| run_file(path, forwarded));
+    }
     let cli = Cli::parse();
     match (cli.command, cli.file) {
         (Some(Commands::BuildInfo), _) => {

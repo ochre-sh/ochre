@@ -1170,3 +1170,200 @@ fn test_legacy() { assert(true) }"#;
         assert!(text.contains(expected), "{text}");
     }
 }
+
+#[test]
+fn cli_run_manifest_entry_args_edge_cases() {
+    let dir = std::env::temp_dir().join(format!("ochre_run_args_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("nested dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("ochre.toml"),
+        "[package]\nname = \"argtest\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.och\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.och"),
+        "say(args().len())\nfor a in args() {\n    say(\"[{a}]\")\n}\n",
+    )
+    .unwrap();
+
+    // 1. `ochre run -- a b` uses manifest entry
+    let o1 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["run", "--", "a", "b"])
+        .output()
+        .unwrap();
+    assert!(o1.status.success(), "{}", String::from_utf8_lossy(&o1.stderr));
+    assert_eq!(String::from_utf8_lossy(&o1.stdout), "2\n[a]\n[b]\n");
+
+    // 2. `ochre run --` passes zero args to manifest entry
+    let o2 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["run", "--"])
+        .output()
+        .unwrap();
+    assert!(o2.status.success());
+    assert_eq!(String::from_utf8_lossy(&o2.stdout), "0\n");
+
+    // 3. Hyphenated, empty, and spaced args from a subdirectory
+    let o3 = Command::new(ochre_bin())
+        .current_dir(&sub)
+        .args(["run", "--", "-v", "--flag", "", "hello world"])
+        .output()
+        .unwrap();
+    assert!(o3.status.success(), "{}", String::from_utf8_lossy(&o3.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o3.stdout),
+        "4\n[-v]\n[--flag]\n[]\n[hello world]\n"
+    );
+
+    // 4. Explicit file with `--` and without `--`, including Unicode/space path
+    let unicode_file = sub.join("café script.och");
+    std::fs::write(&unicode_file, "say(args())\n").unwrap();
+    let o4 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["run", unicode_file.to_str().unwrap(), "--", "-x", "y"])
+        .output()
+        .unwrap();
+    assert!(o4.status.success(), "{}", String::from_utf8_lossy(&o4.stderr));
+    assert_eq!(String::from_utf8_lossy(&o4.stdout), "[-x, y]\n");
+
+    let o5 = Command::new(ochre_bin())
+        .current_dir(&dir)
+        .args(["run", "src/main.och", "foo", "bar"])
+        .output()
+        .unwrap();
+    assert!(o5.status.success());
+    assert_eq!(String::from_utf8_lossy(&o5.stdout), "2\n[foo]\n[bar]\n");
+
+    // 5. Missing manifest fails cleanly
+    let empty_dir = std::env::temp_dir().join(format!("ochre_no_manifest_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let o6 = Command::new(ochre_bin())
+        .current_dir(&empty_dir)
+        .args(["run", "--", "a"])
+        .output()
+        .unwrap();
+    assert!(!o6.status.success());
+    assert!(String::from_utf8_lossy(&o6.stderr).contains("no ochre.toml"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
+#[test]
+fn lsp_cross_package_hover_definition_and_namespace_completion() {
+    let dir = std::env::temp_dir().join(format!("ochre_lsp_pkg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+
+    let pkg_lib = dir.join("pkg/src/lib.och");
+    std::fs::write(
+        dir.join("pkg/ochre.toml"),
+        "[package]\nname = \"helper\"\nversion = \"1.0.0\"\nedition = \"2026\"\nentry = \"src/lib.och\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &pkg_lib,
+        "export struct Greeting { text: Str }\nexport fn greet(name: Str) -> Str => \"hi \" + name\nfn secret() => 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("ochre.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"src/main.och\"\n\n[dependencies]\nhelper = { path = \"pkg\" }\n",
+    )
+    .unwrap();
+    let main_path = dir.join("src/main.och");
+    let main_src = "import \"@helper\"\nlet msg = helper.greet(\"Ochre\")\nsay(msg)\n";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let to_uri = |p: &std::path::Path| {
+        let s = p.canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let main_uri = to_uri(&main_path);
+    let pkg_uri = to_uri(&pkg_lib);
+
+    let mut child = Command::new(ochre_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ochre lsp");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    send_lsp_msg(
+        &mut stdin,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}"#,
+    );
+    let init_resp = read_lsp_msg(&mut reader);
+    assert!(init_resp.contains("\"definitionProvider\":true"), "{init_resp}");
+    send_lsp_msg(&mut stdin, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#);
+
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"ochre","version":1,"text":"{}"}}}}}}"#,
+            esc(main_src)
+        ),
+    );
+    let diag = read_lsp_msg(&mut reader);
+    assert!(diag.contains("\"diagnostics\":[]"), "{diag}");
+
+    // 1. Hover on `helper.greet` (line 1, char 18 is inside `greet`)
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":1,"character":18}}}}}}"#
+        ),
+    );
+    let hover_resp = read_lsp_msg(&mut reader);
+    assert!(
+        hover_resp.contains("fn helper.greet(Str) -> Str"),
+        "expected cross-package hover signature, got:\n{hover_resp}"
+    );
+
+    // 2. Go-to-definition on `helper.greet` jumps to pkg/src/lib.och
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":1,"character":18}}}}}}"#
+        ),
+    );
+    let def_resp = read_lsp_msg(&mut reader);
+    assert!(
+        def_resp.contains(&pkg_uri),
+        "expected definition URI {pkg_uri}, got:\n{def_resp}"
+    );
+
+    // 3. Namespace completion after `helper.` (line 1, char 17 right after `.`)
+    send_lsp_msg(
+        &mut stdin,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":1,"character":17}}}}}}"#
+        ),
+    );
+    let comp_resp = read_lsp_msg(&mut reader);
+    assert!(comp_resp.contains("\"label\":\"greet\""), "{comp_resp}");
+    assert!(comp_resp.contains("\"label\":\"Greeting\""), "{comp_resp}");
+    assert!(!comp_resp.contains("\"label\":\"secret\""), "private fn leaked in completion: {comp_resp}");
+
+    send_lsp_msg(&mut stdin, r#"{"jsonrpc":"2.0","id":5,"method":"shutdown","params":null}"#);
+    let _ = read_lsp_msg(&mut reader);
+    send_lsp_msg(&mut stdin, r#"{"jsonrpc":"2.0","method":"exit","params":null}"#);
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+}
