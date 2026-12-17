@@ -1001,6 +1001,9 @@ fn main() {
         "#;
         let out = run_and_capture(src);
         assert_eq!(out, "Void\nVoid\nVoid\nVoid\nVoid\nVoid\n42\n");
+    }
+
+    #[test]
     fn phase4_nested_struct_literals_split_empty_and_float_total_order() {
         // 1. Nested struct literals in match/if/while/for headers + formatter roundtrip
         let nested = r#"

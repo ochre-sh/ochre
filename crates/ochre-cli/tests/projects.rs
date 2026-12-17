@@ -127,10 +127,6 @@ fn editions_link_exports_without_polluting_scope() {
 #[test]
 fn issue_18_imported_void_functions_enforce_contract() {
     let p = Project::new("void_import");
-fn edition_2026_qualified_types_constructors_enums_and_nominal_diagnostics() {
-    let p = Project::new("qualified_types");
-fn edition_2026_deterministic_dependency_first_module_init_order() {
-    let p = Project::new("mod_init_order");
     fs::write(
         p.0.join("ochre.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
@@ -139,15 +135,6 @@ fn edition_2026_deterministic_dependency_first_module_init_order() {
     fs::write(
         p.0.join("helper.och"),
         "fn calc() => 42\nexport fn work() -> Void {\n    calc()\n}\n",
-    fs::write(p.0.join("shared.och"), "say(\"shared\")\nexport fn tag() => \"s\"\n").unwrap();
-    fs::write(
-        p.0.join("left.och"),
-        "import \"shared\"\nsay(\"left\")\nexport fn tag() => shared.tag()\n",
-    )
-    .unwrap();
-    fs::write(
-        p.0.join("right.och"),
-        "import \"shared\"\nsay(\"right\")\nexport fn tag() => shared.tag()\n",
     )
     .unwrap();
     fs::write(
@@ -168,6 +155,17 @@ fn edition_2026_deterministic_dependency_first_module_init_order() {
     )
     .unwrap();
     assert!(p.run(&["check"], false).contains("expects return type `Void`, found `Int`"));
+}
+
+#[test]
+fn edition_2026_qualified_types_constructors_enums_and_nominal_diagnostics() {
+    let p = Project::new("qualified_types");
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
+    )
+    .unwrap();
+    fs::write(
         p.0.join("a.och"),
         r#"
 export struct Point { x: Int, y: Int }
@@ -214,14 +212,12 @@ fn main() {
 "#;
     fs::write(p.0.join("main.och"), main_src).unwrap();
 
-    // Formatter roundtrip preserves qualified syntax
     let formatted = ochre_syntax::format_source(main_src).unwrap();
     assert!(formatted.contains("List<geo.Point>"), "{formatted}");
     assert!(formatted.contains("geo.Point {"), "{formatted}");
     assert!(formatted.contains("geo.Color.Rgb("), "{formatted}");
     assert_eq!(p.run(&["run"], true), "30\n3\nred\n1,2,3\n");
 
-    // Nominal identity: a.Point != b.Point, and diagnostics show clean names (no `#1` / `#2`)
     fs::write(
         p.0.join("main.och"),
         "import \"a\"\nimport \"b\"\nlet p: a.Point = b.Point { x: 1, y: 2 }\n",
@@ -231,7 +227,6 @@ fn main() {
     assert!(err.contains("a.Point") && err.contains("b.Point"), "{err}");
     assert!(!err.contains("#1") && !err.contains("#2"), "{err}");
 
-    // Private type cannot be referenced via namespace qualification
     fs::write(
         p.0.join("main.och"),
         "import \"a\"\nlet h: a.Hidden = a.Hidden { secret: 1 }\n",
@@ -239,9 +234,31 @@ fn main() {
     .unwrap();
     let priv_err = p.run(&["check"], false);
     assert!(priv_err.contains("does not export `Hidden`"), "{priv_err}");
+}
+
+#[test]
+fn edition_2026_deterministic_dependency_first_module_init_order() {
+    let p = Project::new("mod_init_order");
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
+    )
+    .unwrap();
+    fs::write(p.0.join("shared.och"), "say(\"shared\")\nexport fn tag() => \"s\"\n").unwrap();
+    fs::write(
+        p.0.join("left.och"),
+        "import \"shared\"\nsay(\"left\")\nexport fn tag() => shared.tag()\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("right.och"),
+        "import \"shared\"\nsay(\"right\")\nexport fn tag() => shared.tag()\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("main.och"),
         "import \"left\"\nimport \"right\"\nsay(\"main\")\nsay(left.tag() + right.tag())\n",
     )
     .unwrap();
-    // Diamond dependency initializes `shared` exactly once, before `left` and `right`, before `main`
     assert_eq!(p.run(&["run"], true), "shared\nleft\nright\nmain\nss\n");
 }
