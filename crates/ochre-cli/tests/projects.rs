@@ -123,3 +123,36 @@ fn editions_link_exports_without_polluting_scope() {
     .unwrap();
     assert!(p.run(&["check"], false).contains("does not export"));
 }
+
+#[test]
+fn issue_18_imported_void_functions_enforce_contract() {
+    let p = Project::new("void_import");
+    fs::write(
+        p.0.join("ochre.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("helper.och"),
+        "fn calc() => 42\nexport fn work() -> Void {\n    calc()\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("main.och"),
+        "import \"helper\"\nsay(type_of(helper.work()))\n",
+    )
+    .unwrap();
+    assert_eq!(p.run(&["run"], true).trim(), "Void");
+
+    fs::write(
+        p.0.join("helper.och"),
+        "export fn bad() -> Void => 4\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("main.och"),
+        "import \"helper\"\nsay(helper.bad())\n",
+    )
+    .unwrap();
+    assert!(p.run(&["check"], false).contains("expects return type `Void`, found `Int`"));
+}

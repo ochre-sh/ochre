@@ -5,6 +5,27 @@ use ochre_syntax::ast::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn is_explicit_void_type(return_type: &Option<TypeExpr>) -> bool {
+    matches!(
+        return_type,
+        Some(TypeExpr {
+            kind: TypeExprKind::Named(name),
+            ..
+        }) if name == "Void"
+    )
+}
+
+fn is_void_return(return_type: &Option<TypeExpr>, expression_body: bool) -> bool {
+    match return_type {
+        Some(TypeExpr {
+            kind: TypeExprKind::Named(name),
+            ..
+        }) => name == "Void",
+        None => !expression_body,
+        _ => false,
+    }
+}
+
 enum LValueStep<'b> {
     Field(String, Span),
     Index(&'b Expr, Span),
@@ -750,7 +771,11 @@ impl<'a> FnCompiler<'a> {
                 self.chunk
                     .emit(Op::Spawn(task_fn_idx, captured.len()), expr.span);
             }
-            ExprKind::Closure { params, body, .. } => {
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+            } => {
                 let captured = self.visible_locals();
                 let mut child = FnCompiler::new(false, self.extra_fns, self.base_fn_count, self.float_sum);
                 for (name, _) in &captured {
@@ -759,7 +784,17 @@ impl<'a> FnCompiler<'a> {
                 for p in params {
                     child.alloc_local(Some(p.name.clone()));
                 }
-                child.compile_expr(body);
+                if is_explicit_void_type(return_type) {
+                    if let ExprKind::Block(b) = &body.kind {
+                        child.compile_block(b, false);
+                    } else {
+                        child.compile_expr(body);
+                        child.chunk.emit(Op::Pop, body.span);
+                    }
+                    child.chunk.emit(Op::Void, body.span);
+                } else {
+                    child.compile_expr(body);
+                }
                 child.chunk.emit(Op::Return, body.span);
                 let child_locals = child.next_local;
                 let child_chunk = child.chunk;
@@ -867,7 +902,12 @@ fn compile_with_options(
                 for p in &f.params {
                     fc.alloc_local(Some(p.name.clone()));
                 }
-                fc.compile_block(&f.body, true);
+                if is_void_return(&f.return_type, f.expression_body) {
+                    fc.compile_block(&f.body, false);
+                    fc.chunk.emit(Op::Void, f.span);
+                } else {
+                    fc.compile_block(&f.body, true);
+                }
                 fc.chunk.emit(Op::Return, f.span);
                 let idx = fn_indices[&f.name];
                 functions[idx].num_locals = fc.next_local;
@@ -879,7 +919,12 @@ fn compile_with_options(
                     for p in &m.params {
                         fc.alloc_local(Some(p.name.clone()));
                     }
-                    fc.compile_block(&m.body, true);
+                    if is_void_return(&m.return_type, m.expression_body) {
+                        fc.compile_block(&m.body, false);
+                        fc.chunk.emit(Op::Void, m.span);
+                    } else {
+                        fc.compile_block(&m.body, true);
+                    }
                     fc.chunk.emit(Op::Return, m.span);
                     let mangled = format!("{}::{}", imp.target, m.name);
                     let idx = fn_indices[&mangled];

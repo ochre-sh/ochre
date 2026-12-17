@@ -423,4 +423,20 @@ fn main() {
         assert_eq!(ok_res["outcome"], "ok");
         assert_eq!(ok_res["output"], "7\n");
     }
+
+    #[test]
+    fn issue_18_void_return_semantics_in_wasm() {
+        let bad: serde_json::Value =
+            serde_json::from_str(&run_ochre("fn f() -> Void => 4\nsay(f())")).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["phase"], "typecheck");
+        assert!(bad["error"].as_str().unwrap().contains("expects return type `Void`, found `Int`"));
+
+        let ok: serde_json::Value = serde_json::from_str(&run_ochre(
+            "fn calculate() => 42\nfn process() -> Void {\n    calculate()\n}\nsay(type_of(process()))",
+        ))
+        .unwrap();
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["output"], "Void\n");
+    }
 }

@@ -6,6 +6,13 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Fixed
+
+- **Void return semantics** (refs #18):
+  - Explicit `-> Void` expression-bodied functions, methods, and closures now reject non-`Void`, non-diverging expressions at compile time (e.g. `fn f() -> Void => 4`).
+  - Block-bodied `Void` functions, methods, and closures continue to allow discarded function/method call statements (including as the final statement) while rejecting pure non-`Void` tail expressions (`fn f() -> Void { 4 }`).
+  - VM and WASM bytecode compilation now discards tail results and explicitly returns `Void` for `Void`-returning functions, methods, and closures, ensuring VM, WASM, and native AOT agree.
+
 ## [0.1.0-alpha.8] - 2026-12-16
 
 ### Packages & Edition 2026

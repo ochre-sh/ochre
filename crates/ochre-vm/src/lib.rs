@@ -962,4 +962,44 @@ fn main() {
         let out_b = h_b.join().expect("vm_b thread should finish");
         assert_eq!(out_b.trim(), "99");
     }
+
+    #[test]
+    fn issue_18_void_functions_and_closures_never_expose_non_void_values() {
+        let src = r#"
+            fn calculate() => 42
+            fn process() -> Void {
+                calculate()
+            }
+            fn implicit_void() {
+                calculate()
+            }
+            fn early(flag: Bool) -> Void {
+                if flag {
+                    return
+                }
+                calculate()
+            }
+            struct Boxed { v: Int }
+            impl Boxed {
+                fn get(self) => self.v
+                fn touch(self) -> Void {
+                    self.get()
+                }
+            }
+            fn main() {
+                say(type_of(process()))
+                say(type_of(implicit_void()))
+                say(type_of(early(true)))
+                say(type_of(early(false)))
+                let b = Boxed { v: 7 }
+                say(type_of(b.touch()))
+                let cv = (x: Int) -> Void => { calculate() }
+                say(type_of(cv(1)))
+                let ci = (x: Int) => { x + 1 }
+                say(ci(41))
+            }
+        "#;
+        let out = run_and_capture(src);
+        assert_eq!(out, "Void\nVoid\nVoid\nVoid\nVoid\nVoid\n42\n");
+    }
 }

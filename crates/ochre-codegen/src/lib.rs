@@ -2403,4 +2403,23 @@ for i, n in 4..4 { say(i) }"#;
             "expected explicit fallthrough diagnostic, got: {err:?}"
         );
     }
+
+    #[test]
+    fn issue_18_void_discarded_call_matches_vm_and_aot() {
+        let src = r#"
+            fn calculate() => 42
+            fn process() -> Void {
+                calculate()
+            }
+            fn implicit_void() {
+                calculate()
+            }
+            fn main() {
+                process()
+                implicit_void()
+                println(calculate())
+            }
+        "#;
+        assert_vm_matches_aot("issue18_void_discard", src, "42\n");
+    }
 }
