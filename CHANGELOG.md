@@ -6,6 +6,12 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Language & Semantics
+
+- **Nested struct literals in control-flow headers**: Struct literals are now allowed inside balanced, unambiguous sub-expressions (`(...)`, `f(...)`, `[...]`, `#{...}`, `Some(...)`, `Ok(...)`, `Err(...)`) within `if`, `while`, `for`, and `match` headers (e.g. `match wrap(Item { n: 1 }) { ... }`).
+- **Empty delimiter string splitting** *(intentional compatibility change)*: Both `s.split("")` and `split(s, "")` now split a string into its Unicode scalar values without leading or trailing empty strings (`"abc".split("") == ["a", "b", "c"]`, `"".split("") == []`).
+- **Deterministic Float collection ordering**: Codified IEEE 754 total ordering (`total_cmp`) for `List<Float>` `.sort()`, `.min()`, and `.max()` (distinguishing `-0.0 < +0.0`, infinities, and NaNs) while keeping ordinary `<`/`==` comparisons IEEE 754 standard.
+
 ## [0.1.0-alpha.8] - 2026-12-16
 
 ### Packages & Edition 2026
