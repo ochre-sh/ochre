@@ -52,6 +52,11 @@ enum Commands {
     Yank { release:String },
     /// Install and verify direct dependencies
     Deps { #[arg(long)] update: bool },
+    /// Inspect or repair the local package cache
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
     /// Run a source file or the nearest project entry
     Run {
         file: Option<PathBuf>,
@@ -102,6 +107,18 @@ enum Commands {
     Repl,
 }
 
+#[derive(Subcommand)]
+enum CacheCommands {
+    /// Verify locked packages and cached files without modifying disk
+    Verify,
+    /// Repair missing or corrupted cached packages for exact locked digests
+    Repair {
+        /// Repair only from already-verified local archives without network access
+        #[arg(long)]
+        offline: bool,
+    },
+}
+
 fn main() -> ExitCode {
     use ochre_project::{packages, Project};
     let project=||Project::find(Path::new("."));
@@ -127,6 +144,12 @@ fn main() -> ExitCode {
             if dry_run {Ok(format!("{} bytes, no upload",bytes.len()))}else{packages::submit("publish",&bytes)}
         })),
         (Some(Commands::Update),_)=>report(project().and_then(|p|p.list(true).map(|deps|format!("Updated {} dependencies",deps.len())))),
+        (Some(Commands::Cache { action }), _) => match action {
+            CacheCommands::Verify => report(project().and_then(|p| p.cache_verify())),
+            CacheCommands::Repair { offline } => {
+                report(project().and_then(|p| p.cache_repair(offline)))
+            }
+        },
         (Some(Commands::Deps { update }), _) => {
             match ochre_project::Project::find(Path::new(".")).and_then(|p| p.list(update)) {
                 Ok(deps) => {

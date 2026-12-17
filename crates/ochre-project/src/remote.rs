@@ -6,7 +6,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unique_suffix() -> String {
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{seq}", std::process::id())
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(deny_unknown_fields)]
@@ -52,11 +60,20 @@ pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
         ])
         .output()
         .map_err(|e| format!("cannot launch curl: {e}"))?;
-    if !output.status.success() || !output.stdout.ends_with(b"200") {
-        return Err(format!(
-            "download failed for {url}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    let status_code = if output.stdout.len() >= 3 {
+        std::str::from_utf8(&output.stdout[output.stdout.len() - 3..]).ok()
+    } else {
+        None
+    };
+    if !output.status.success() || status_code != Some("200") {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = match (status_code, stderr.is_empty()) {
+            (Some(code), false) if code != "000" => format!("HTTP {code} ({stderr})"),
+            (Some(code), true) if code != "000" => format!("HTTP {code}"),
+            (_, false) => stderr,
+            (_, true) => format!("curl exited with {}", output.status),
+        };
+        return Err(format!("download failed for {url}: {detail}"));
     }
     let mut data = output.stdout;
     data.truncate(data.len() - 3);
@@ -93,12 +110,33 @@ fn choose(registry: &str, req: &VersionReq) -> Result<Pin, String> {
 
 pub(crate) fn save(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid target path {}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let candidate = parent.join(format!(".{file_name}.tmp-{}", unique_suffix()));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let (tmp, mut file) = match (tmp, file) {
+        (Some(t), Some(f)) => (t, f),
+        _ => return Err(format!("{}: could not allocate temporary file", path.display())),
+    };
     let result = file
         .write_all(data)
         .and_then(|_| file.sync_all())

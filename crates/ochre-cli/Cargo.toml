@@ -17,3 +17,8 @@ ochre-types.workspace = true
 ochre-vm.workspace = true
 ochre-codegen.workspace = true
 ochre-lsp.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json.workspace = true
+sha2 = "0.10"
