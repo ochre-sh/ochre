@@ -196,10 +196,15 @@ pub fn call_native(
         },
         "split" => match (args.first(), args.get(1)) {
             (Some(Value::Str(s)), Some(Value::Str(sep))) => {
-                let parts: Vec<Value> = s
-                    .split(sep.as_str())
-                    .map(|p| Value::Str(Arc::new(p.to_string())))
-                    .collect();
+                let parts: Vec<Value> = if sep.is_empty() {
+                    s.chars()
+                        .map(|c| Value::Str(Arc::new(c.to_string())))
+                        .collect()
+                } else {
+                    s.split(sep.as_str())
+                        .map(|p| Value::Str(Arc::new(p.to_string())))
+                        .collect()
+                };
                 Ok(Value::List(Arc::new(parts)))
             }
             _ => Err("`split` expects (Str, Str)".into()),

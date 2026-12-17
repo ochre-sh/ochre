@@ -129,6 +129,8 @@ fn issue_18_imported_void_functions_enforce_contract() {
     let p = Project::new("void_import");
 fn edition_2026_qualified_types_constructors_enums_and_nominal_diagnostics() {
     let p = Project::new("qualified_types");
+fn edition_2026_deterministic_dependency_first_module_init_order() {
+    let p = Project::new("mod_init_order");
     fs::write(
         p.0.join("ochre.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nentry = \"main.och\"\n",
@@ -137,6 +139,15 @@ fn edition_2026_qualified_types_constructors_enums_and_nominal_diagnostics() {
     fs::write(
         p.0.join("helper.och"),
         "fn calc() => 42\nexport fn work() -> Void {\n    calc()\n}\n",
+    fs::write(p.0.join("shared.och"), "say(\"shared\")\nexport fn tag() => \"s\"\n").unwrap();
+    fs::write(
+        p.0.join("left.och"),
+        "import \"shared\"\nsay(\"left\")\nexport fn tag() => shared.tag()\n",
+    )
+    .unwrap();
+    fs::write(
+        p.0.join("right.och"),
+        "import \"shared\"\nsay(\"right\")\nexport fn tag() => shared.tag()\n",
     )
     .unwrap();
     fs::write(
@@ -228,4 +239,9 @@ fn main() {
     .unwrap();
     let priv_err = p.run(&["check"], false);
     assert!(priv_err.contains("does not export `Hidden`"), "{priv_err}");
+        "import \"left\"\nimport \"right\"\nsay(\"main\")\nsay(left.tag() + right.tag())\n",
+    )
+    .unwrap();
+    // Diamond dependency initializes `shared` exactly once, before `left` and `right`, before `main`
+    assert_eq!(p.run(&["run"], true), "shared\nleft\nright\nmain\nss\n");
 }

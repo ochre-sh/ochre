@@ -24,6 +24,11 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 - **Namespace-qualified types, constructors, enum variants, and match patterns**: Added support for `module.Type` annotations (including inside `List<...>`, `Map<...>`, `Option` `?`, `Result` `!`, function signatures, struct fields, and enum payloads), `module.Struct { ... }` constructors, and `module.Enum.Variant` expressions and `match` patterns alongside selective `from "..." import ...` imports.
 - **Readable nominal type diagnostics**: Edition 2026 module types now display human-readable `module.Type` names in type diagnostics and runtime formatting instead of internal `#id` suffixes while preserving strict nominal identity across modules.
+### Language & Semantics
+
+- **Nested struct literals in control-flow headers**: Struct literals are now allowed inside balanced, unambiguous sub-expressions (`(...)`, `f(...)`, `[...]`, `#{...}`, `Some(...)`, `Ok(...)`, `Err(...)`) within `if`, `while`, `for`, and `match` headers (e.g. `match wrap(Item { n: 1 }) { ... }`).
+- **Empty delimiter string splitting** *(intentional compatibility change)*: Both `s.split("")` and `split(s, "")` now split a string into its Unicode scalar values without leading or trailing empty strings (`"abc".split("") == ["a", "b", "c"]`, `"".split("") == []`).
+- **Deterministic Float collection ordering**: Codified IEEE 754 total ordering (`total_cmp`) for `List<Float>` `.sort()`, `.min()`, and `.max()` (distinguishing `-0.0 < +0.0`, infinities, and NaNs) while keeping ordinary `<`/`==` comparisons IEEE 754 standard.
 
 ## [0.1.0-alpha.8] - 2026-12-16
 

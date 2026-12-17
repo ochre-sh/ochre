@@ -1001,5 +1001,77 @@ fn main() {
         "#;
         let out = run_and_capture(src);
         assert_eq!(out, "Void\nVoid\nVoid\nVoid\nVoid\nVoid\n42\n");
+    fn phase4_nested_struct_literals_split_empty_and_float_total_order() {
+        // 1. Nested struct literals in match/if/while/for headers + formatter roundtrip
+        let nested = r#"
+struct Item { n: Int }
+fn wrap(item: Item) -> Item? => Some(item)
+fn unwrap_n(xs: List<Item>) -> Int => xs[0].n
+fn main() {
+    match wrap(Item { n: 1 }) {
+        Some(item) => say(item.n),
+        None => say(0),
+    }
+    if (Item { n: 2 }).n == 2 {
+        say(2)
+    }
+    if unwrap_n([Item { n: 3 }]) == 3 {
+        say(3)
+    }
+    match Some(Item { n: 4 }) {
+        Some(it) => say(it.n),
+        None => say(0),
+    }
+}
+"#;
+        let formatted = ochre_syntax::format_source(nested).unwrap();
+        assert_eq!(run_and_capture(&formatted), "1\n2\n3\n4\n");
+
+        // 2. Empty delimiter split: Unicode scalar values, no artificial empty ends
+        let split_src = r#"
+say("abc".split(""))
+say(split("abc", ""))
+say("".split(""))
+say(split("", ""))
+say("aé🚀".split("").len())
+say("e\u{0301}".split("").len())
+"#;
+        // Note: Ochre string escapes may not include \u{...}, use literal UTF-8 combining mark
+        let _ = split_src;
+        let split_utf8 = "say(\"abc\".split(\"\"))\nsay(split(\"abc\", \"\"))\nsay(\"\".split(\"\"))\nsay(split(\"\", \"\"))\nsay(\"aé🚀\".split(\"\"))\nsay(\"e\u{0301}\".split(\"\").len())\n";
+        assert_eq!(
+            run_and_capture(split_utf8),
+            "[a, b, c]\n[a, b, c]\n[]\n[]\n[a, é, 🚀]\n2\n"
+        );
+
+        // 3. Deterministic IEEE 754 total_cmp for Float sort/min/max without changing ordinary < / ==
+        let nan_src = r#"
+let nan = 0.0 / 0.0
+let pinf = 1.0 / 0.0
+let ninf = -1.0 / 0.0
+let finite = [1.0, 0.0, -0.0, -2.5, pinf, ninf]
+let sf = finite.sort()
+say(sf[0] == ninf)
+say(sf[1] == -2.5)
+say(1.0 / sf[2] == ninf)
+say(1.0 / sf[3] == pinf)
+say(sf[4] == 1.0)
+say(sf[5] == pinf)
+say((finite.min() ?? 0.0) == ninf)
+say((finite.max() ?? 0.0) == pinf)
+// Sorting with NaN is deterministic (repeated sorts match) and places NaN at an extreme
+let with_nan = [nan, 1.0, -2.5, 0.0]
+let s1 = with_nan.sort()
+let s2 = with_nan.sort()
+say(s1.len() == 4)
+say(!is_finite(s1[0]) || !is_finite(s1[3]))
+say((!is_finite(s1[0])) == (!is_finite(s2[0])))
+say(nan == nan)
+say(-0.0 == 0.0)
+"#;
+        assert_eq!(
+            run_and_capture(nan_src),
+            "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\n"
+        );
     }
 }
