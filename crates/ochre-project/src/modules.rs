@@ -8,6 +8,35 @@ use std::{
 type Names = HashMap<String, String>;
 type Result<T> = std::result::Result<T, Diagnostic>;
 
+fn module_label(file: &Path) -> String {
+    if let Some(parent) = file.parent() {
+        if let Ok(proj) = super::Project::find(parent) {
+            if let Some(pkg_name) = proj
+                .manifest
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                let in_store = file
+                    .ancestors()
+                    .any(|p| p.file_name().and_then(|s| s.to_str()) == Some("store"));
+                let is_pkg_entry = proj
+                    .entry()
+                    .ok()
+                    .and_then(|e| e.canonicalize().ok())
+                    .is_some_and(|e| e == file);
+                if in_store || is_pkg_entry {
+                    return pkg_name.to_string();
+                }
+            }
+        }
+    }
+    file.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module")
+        .to_string()
+}
+
 pub fn edition(file: &Path) -> bool {
     super::Project::find(file.parent().unwrap_or(Path::new("."))).is_ok_and(|p| {
         p.manifest
@@ -46,6 +75,11 @@ impl Modules {
         let mut exports = Names::new();
         let mut local = vec![];
         let modern = edition(&file);
+        let label = if id == 0 {
+            String::new()
+        } else {
+            module_label(&file)
+        };
         for item in prog.items {
             if let Item::Import {
                 path,
@@ -147,7 +181,7 @@ impl Modules {
                 let actual = if id == 0 {
                     n.clone()
                 } else {
-                    format!("{n}#{id}")
+                    format!("{label}.{n}#{id}")
                 };
                 scope.bind(n, actual.clone(), span)?;
                 if public || !modern {
@@ -165,14 +199,17 @@ impl Modules {
                 Item::Struct(s) => {
                     scope.rename(&mut s.name);
                     for field in &mut s.fields {
-                        scope.ty(&mut field.ty);
+                        scope.ty(&mut field.ty)?;
+                        if let Some(default) = &mut field.default {
+                            scope.expr(default)?;
+                        }
                     }
                 }
                 Item::Enum(e) => {
                     scope.rename(&mut e.name);
                     for v in &mut e.variants {
                         for t in &mut v.fields {
-                            scope.ty(t);
+                            scope.ty(t)?;
                         }
                     }
                 }
@@ -219,25 +256,49 @@ impl Scope {
             *n = v.clone()
         }
     }
-    fn ty(&self, t: &mut TypeExpr) {
+    fn resolve_qualified(&self, module: &str, member: &str, span: Span) -> Result<String> {
+        let api = self.modules.get(module).ok_or_else(|| {
+            Diagnostic::error(
+                format!("unknown module `{module}` in `{module}.{member}`"),
+                span,
+            )
+        })?;
+        api.get(member).cloned().ok_or_else(|| {
+            Diagnostic::error(format!("`{module}` does not export `{member}`"), span)
+        })
+    }
+    fn resolve_type_name(&self, n: &mut String, span: Span) -> Result<()> {
+        if let Some((module, member)) = n.split_once('.') {
+            *n = self.resolve_qualified(module, member, span)?;
+        } else {
+            self.rename(n);
+        }
+        Ok(())
+    }
+    fn ty(&self, t: &mut TypeExpr) -> Result<()> {
         use TypeExprKind::*;
         match &mut t.kind {
             Named(n) => self.rename(n),
-            List(x) | Option(x) | Task(x) | Channel(x) => self.ty(x),
+            Qualified { module, name } => {
+                let target = self.resolve_qualified(module, name, t.span)?;
+                t.kind = Named(target);
+            }
+            List(x) | Option(x) | Task(x) | Channel(x) => self.ty(x)?,
             Map(a, b) | Result(a, b) => {
-                self.ty(a);
-                self.ty(b)
+                self.ty(a)?;
+                self.ty(b)?;
             }
         }
+        Ok(())
     }
     fn function(&self, f: &mut FnDef) -> Result<()> {
         let mut inner = self.clone();
         for p in &mut f.params {
-            self.ty(&mut p.ty);
+            self.ty(&mut p.ty)?;
             inner.shadow(&p.name)
         }
         if let Some(t) = &mut f.return_type {
-            self.ty(t)
+            self.ty(t)?;
         }
         inner.block(&mut f.body)
     }
@@ -258,7 +319,7 @@ impl Scope {
                 name, ty, value, ..
             } => {
                 if let Some(t) = ty {
-                    self.ty(t)
+                    self.ty(t)?;
                 }
                 self.expr(value)?;
                 self.shadow(name)
@@ -331,7 +392,7 @@ impl Scope {
                 }
             }
             StructLit { name, fields } => {
-                self.rename(name);
+                self.resolve_type_name(name, e.span)?;
                 for f in fields {
                     self.expr(&mut f.value)?
                 }
@@ -339,7 +400,7 @@ impl Scope {
             EnumLit {
                 enum_name, args, ..
             } => {
-                self.rename(enum_name);
+                self.resolve_type_name(enum_name, e.span)?;
                 for x in args {
                     self.expr(x)?
                 }
@@ -384,12 +445,12 @@ impl Scope {
                 let mut inner = self.clone();
                 for p in params {
                     if let std::option::Option::Some(t) = &mut p.ty {
-                        self.ty(t);
+                        self.ty(t)?;
                     }
                     inner.shadow(&p.name)
                 }
                 if let std::option::Option::Some(t) = return_type {
-                    self.ty(t)
+                    self.ty(t)?;
                 }
                 inner.expr(body)?
             }
@@ -407,7 +468,7 @@ impl Scope {
                             bindings,
                             ..
                         } => {
-                            self.rename(enum_name);
+                            self.resolve_type_name(enum_name, arm.pattern.span)?;
                             for n in bindings {
                                 inner.shadow(n)
                             }

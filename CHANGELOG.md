@@ -6,6 +6,11 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Edition 2026 Modules
+
+- **Namespace-qualified types, constructors, enum variants, and match patterns**: Added support for `module.Type` annotations (including inside `List<...>`, `Map<...>`, `Option` `?`, `Result` `!`, function signatures, struct fields, and enum payloads), `module.Struct { ... }` constructors, and `module.Enum.Variant` expressions and `match` patterns alongside selective `from "..." import ...` imports.
+- **Readable nominal type diagnostics**: Edition 2026 module types now display human-readable `module.Type` names in type diagnostics and runtime formatting instead of internal `#id` suffixes while preserving strict nominal identity across modules.
+
 ## [0.1.0-alpha.8] - 2026-12-16
 
 ### Packages & Edition 2026

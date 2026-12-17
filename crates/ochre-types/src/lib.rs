@@ -84,6 +84,15 @@ pub enum Type {
     Any,
 }
 
+pub fn display_nominal_name(name: &str) -> &str {
+    if let Some((prefix, suffix)) = name.rsplit_once('#') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    name
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -99,7 +108,7 @@ impl fmt::Display for Type {
             Type::Result(ok, err) => write!(f, "{ok}!{err}"),
             Type::Task(t) => write!(f, "Task<{t}>"),
             Type::Channel(t) => write!(f, "Channel<{t}>"),
-            Type::Struct(n) | Type::Enum(n) => write!(f, "{n}"),
+            Type::Struct(n) | Type::Enum(n) => write!(f, "{}", display_nominal_name(n)),
             Type::Fn { params, ret } => {
                 let ps: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 write!(f, "fn({}) -> {ret}", ps.join(", "))
@@ -3180,6 +3189,13 @@ impl TypeChecker {
                     }
                 }
             },
+            TypeExprKind::Qualified { module, name } => {
+                self.diagnostics.push(Diagnostic::error(
+                    format!("unknown module `{module}` in type `{module}.{name}`"),
+                    te.span,
+                ));
+                Type::Any
+            }
             TypeExprKind::List(inner) => Type::List(Box::new(self.resolve_type(inner))),
             TypeExprKind::Map(k, v) => Type::Map(
                 Box::new(self.resolve_type(k)),
