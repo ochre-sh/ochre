@@ -1186,22 +1186,29 @@ impl TypeChecker {
             if !body_flow.terminates_fn() {
                 let resolved_body = self.resolve(&body_ty);
                 if !matches!(resolved_body, Type::Void | Type::Never | Type::Error) {
+                    let is_result = matches!(resolved_body, Type::Result(_, _));
                     let allowed_discard = !f.expression_body
+                        && !is_result
                         && f.body
                             .tail
                             .as_deref()
                             .is_some_and(Self::is_discardable_void_tail);
                     if !allowed_discard {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                format!(
-                                    "function `{}` expects return type `Void`, found `{resolved_body}`",
-                                    f.name
-                                ),
-                                f.body.tail.as_ref().map(|t| t.span).unwrap_or(f.body.span),
-                            )
-                            .with_label("expected `Void`"),
-                        );
+                        let span = f.body.tail.as_ref().map(|t| t.span).unwrap_or(f.body.span);
+                        let mut diag = Diagnostic::error(
+                            format!(
+                                "function `{}` expects return type `Void`, found `{resolved_body}`",
+                                f.name
+                            ),
+                            span,
+                        )
+                        .with_label("expected `Void`");
+                        if is_result && !f.expression_body {
+                            diag = diag.with_help(
+                                "handle the `Result` with `match`, return a `Result` type, or discard it explicitly with `let _ = ...`",
+                            );
+                        }
+                        self.diagnostics.push(diag);
                     }
                 }
             }
@@ -1245,23 +1252,71 @@ impl TypeChecker {
         }
     }
 
+    /// Returns true if a block's statements already unconditionally terminate
+    /// control flow (making any trailing tail expression unreachable).
+    fn block_stmts_terminate(b: &Block) -> bool {
+        b.stmts.iter().any(|s| match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
+            StmtKind::Expr(e) => Self::expr_terminates_for_discard(e),
+            _ => false,
+        })
+    }
+
+    fn expr_terminates_for_discard(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Block(b) => {
+                Self::block_stmts_terminate(b)
+                    || b.tail
+                        .as_deref()
+                        .is_some_and(Self::expr_terminates_for_discard)
+            }
+            ExprKind::If {
+                then_branch,
+                else_branch: Some(eb),
+                ..
+            } => {
+                (Self::block_stmts_terminate(then_branch)
+                    || then_branch
+                        .tail
+                        .as_deref()
+                        .is_some_and(Self::expr_terminates_for_discard))
+                    && Self::expr_terminates_for_discard(eb)
+            }
+            ExprKind::Match { arms, .. } => {
+                !arms.is_empty()
+                    && arms
+                        .iter()
+                        .all(|a| Self::expr_terminates_for_discard(&a.body))
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true if `expr` is a valid statement-position expression whose
     /// non-Void result may be intentionally discarded as the final statement of a
-    /// block-bodied `Void` function or closure.
+    /// block-bodied `Void` function or closure. Unreachable tails after
+    /// terminating statements are ignored.
     fn is_discardable_void_tail(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Call { .. } => true,
-            ExprKind::Block(b) => b.tail.as_deref().is_none_or(Self::is_discardable_void_tail),
+            ExprKind::Block(b) => {
+                Self::block_stmts_terminate(b)
+                    || b.tail.as_deref().is_none_or(Self::is_discardable_void_tail)
+            }
             ExprKind::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                then_branch
-                    .tail
+                let then_ok = Self::block_stmts_terminate(then_branch)
+                    || then_branch
+                        .tail
+                        .as_deref()
+                        .is_none_or(Self::is_discardable_void_tail);
+                let else_ok = else_branch
                     .as_deref()
-                    .is_none_or(Self::is_discardable_void_tail)
-                    && else_branch.as_deref().is_none_or(Self::is_discardable_void_tail)
+                    .is_none_or(Self::is_discardable_void_tail);
+                then_ok && else_ok
             }
             ExprKind::Match { arms, .. } => {
                 arms.iter().all(|a| Self::is_discardable_void_tail(&a.body))
@@ -2681,8 +2736,10 @@ impl TypeChecker {
                 if !body_flow.terminates_fn() {
                     let resolved_body = self.resolve(&body_ty);
                     if !matches!(resolved_body, Type::Void | Type::Never | Type::Error) {
-                        let allowed_discard = matches!(body.kind, ExprKind::Block(_))
-                            && Self::is_discardable_void_tail(body);
+                    let is_result = matches!(resolved_body, Type::Result(_, _));
+                    let allowed_discard = matches!(body.kind, ExprKind::Block(_))
+                        && !is_result
+                        && Self::is_discardable_void_tail(body);
                         if !allowed_discard {
                             self.diagnostics.push(Diagnostic::error(
                                 format!(
@@ -4135,10 +4192,27 @@ Box { item }").is_empty());
             "struct S { x: Int }\nimpl S { fn bad(self) -> Void { self.x } }",
             "let c = (x: Int) -> Void => x + 1",
             "let c = (x: Int) -> Void => { x + 1 }",
+            "fn fail() -> Int!Str => Err(\"boom\")\nfn main() { fail() }",
+            "fn fail() -> Int!Str => Err(\"boom\")\ntest \"swallowed\" { fail() }",
+            "fn fail() -> Int!Str => Err(\"boom\")\nfn test_swallowed() { fail() }",
         ] {
             let errs = check_src(bad);
             assert!(!errs.is_empty(), "expected Void return error for:\n{bad}");
         }
+
+        // Terminating branch with unreachable value tail + explicit `let _ = fail()` must pass
+        let ok_flow = check_src(r#"
+            fn calc() => 42
+            fn fail() -> Int!Str => Err("boom")
+            fn f(flag: Bool) -> Void {
+                if flag { return; 1 } else { calc() }
+            }
+            fn main() {
+                f(true)
+                let _ = fail()
+            }
+        "#);
+        assert!(ok_flow.is_empty(), "terminating branch & explicit discard must pass: {ok_flow:?}");
 
         // 2. Valid Void functions, discarded calls, diverging expressions, inferred returns, closures
         let ok = check_src(r#"
