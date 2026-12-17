@@ -20,6 +20,10 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
   - Replaced PID-only temporary file suffixes with unique process+sequence names and serialized `ochre add`/`remove`/`deps`/`cache repair` under `.ochre/install.lock`.
   - Hardened archive path validation consistently across `ochre publish` and extraction (rejecting control characters, trailing spaces/dots, Windows reserved names, case-insensitive path collisions, and decoded archives exceeding 16 MiB).
   - Improved HTTP download failure messages to include HTTP status codes and exit status, and clarified `ochre publish --dry-run` diagnostics for local path dependencies.
+### Edition 2026 Modules
+
+- **Namespace-qualified types, constructors, enum variants, and match patterns**: Added support for `module.Type` annotations (including inside `List<...>`, `Map<...>`, `Option` `?`, `Result` `!`, function signatures, struct fields, and enum payloads), `module.Struct { ... }` constructors, and `module.Enum.Variant` expressions and `match` patterns alongside selective `from "..." import ...` imports.
+- **Readable nominal type diagnostics**: Edition 2026 module types now display human-readable `module.Type` names in type diagnostics and runtime formatting instead of internal `#id` suffixes while preserving strict nominal identity across modules.
 
 ## [0.1.0-alpha.8] - 2026-12-16
 

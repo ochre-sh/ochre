@@ -660,6 +660,7 @@ impl<'a> Formatter<'a> {
 fn fmt_type(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeExprKind::Named(n) => n.clone(),
+        TypeExprKind::Qualified { module, name } => format!("{module}.{name}"),
         TypeExprKind::List(t) => format!("List<{}>", fmt_type(t)),
         TypeExprKind::Map(k, v) => format!("Map<{}, {}>", fmt_type(k), fmt_type(v)),
         TypeExprKind::Option(t) => {

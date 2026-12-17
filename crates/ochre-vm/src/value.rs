@@ -648,6 +648,15 @@ impl Value {
     }
 }
 
+fn display_nominal_name(name: &str) -> &str {
+    if let Some((prefix, suffix)) = name.rsplit_once('#') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix;
+        }
+    }
+    name
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -684,7 +693,7 @@ impl fmt::Display for Value {
                 write!(f, "}}")
             }
             Value::Struct(s) => {
-                write!(f, "{} {{ ", s.name)?;
+                write!(f, "{} {{ ", display_nominal_name(&s.name))?;
                 for (i, (k, v)) in s.fields.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
@@ -694,7 +703,7 @@ impl fmt::Display for Value {
                 write!(f, " }}")
             }
             Value::Enum(e) => {
-                write!(f, "{}.{}", e.enum_name, e.variant)?;
+                write!(f, "{}.{}", display_nominal_name(&e.enum_name), e.variant)?;
                 if !e.fields.is_empty() {
                     write!(f, "(")?;
                     for (i, v) in e.fields.iter().enumerate() {
