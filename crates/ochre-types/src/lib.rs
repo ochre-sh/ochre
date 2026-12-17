@@ -1182,7 +1182,30 @@ impl TypeChecker {
         self.return_ctx = prev_ctx;
         self.pop_scope();
 
-        if ret_ty != Type::Void && ret_ty != Type::Any {
+        if ret_ty == Type::Void {
+            if !body_flow.terminates_fn() {
+                let resolved_body = self.resolve(&body_ty);
+                if !matches!(resolved_body, Type::Void | Type::Never | Type::Error) {
+                    let allowed_discard = !f.expression_body
+                        && f.body
+                            .tail
+                            .as_deref()
+                            .is_some_and(Self::is_discardable_void_tail);
+                    if !allowed_discard {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!(
+                                    "function `{}` expects return type `Void`, found `{resolved_body}`",
+                                    f.name
+                                ),
+                                f.body.tail.as_ref().map(|t| t.span).unwrap_or(f.body.span),
+                            )
+                            .with_label("expected `Void`"),
+                        );
+                    }
+                }
+            }
+        } else if ret_ty != Type::Any {
             if body_flow.terminates_fn() {
                 // Every reachable path terminated via `return`, `?`, or divergence.
             } else {
@@ -1219,6 +1242,31 @@ impl TypeChecker {
                     );
                 }
             }
+        }
+    }
+
+    /// Returns true if `expr` is a valid statement-position expression whose
+    /// non-Void result may be intentionally discarded as the final statement of a
+    /// block-bodied `Void` function or closure.
+    fn is_discardable_void_tail(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { .. } => true,
+            ExprKind::Block(b) => b.tail.as_deref().is_none_or(Self::is_discardable_void_tail),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch
+                    .tail
+                    .as_deref()
+                    .is_none_or(Self::is_discardable_void_tail)
+                    && else_branch.as_deref().is_none_or(Self::is_discardable_void_tail)
+            }
+            ExprKind::Match { arms, .. } => {
+                arms.iter().all(|a| Self::is_discardable_void_tail(&a.body))
+            }
+            _ => false,
         }
     }
 
@@ -2623,10 +2671,29 @@ impl TypeChecker {
                 ty: exp.clone(),
                 label: "closure".to_string(),
             });
-            let (body_ty, body_flow) = self.check_expr_flow(body, false);
+            let (body_ty, body_flow) = self.check_expr_flow(
+                body,
+                exp == Type::Void && matches!(body.kind, ExprKind::Block(_)),
+            );
             self.return_ctx = prev_ctx;
 
-            if exp != Type::Void && exp != Type::Any {
+            if exp == Type::Void {
+                if !body_flow.terminates_fn() {
+                    let resolved_body = self.resolve(&body_ty);
+                    if !matches!(resolved_body, Type::Void | Type::Never | Type::Error) {
+                        let allowed_discard = matches!(body.kind, ExprKind::Block(_))
+                            && Self::is_discardable_void_tail(body);
+                        if !allowed_discard {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "closure return type mismatch: expected `Void`, found `{resolved_body}`"
+                                ),
+                                body.span,
+                            ));
+                        }
+                    }
+                }
+            } else if exp != Type::Any {
                 if body_flow.terminates_fn() {
                     // All paths returned via explicit `return` or diverged.
                 } else if matches!(&body.kind, ExprKind::Block(b) if b.tail.is_none()) {
@@ -4050,5 +4117,88 @@ Box { item }").is_empty());
             }
         "#);
         assert!(ok.is_empty(), "valid initializer with shadowing must pass: {ok:?}");
+    }
+
+    #[test]
+    fn issue_18_void_return_semantics() {
+        // 1. Explicit Void expression bodies rejecting non-Void expressions (including calls)
+        for bad in [
+            "fn f() -> Void => 4\nsay(f())",
+            "fn calculate() => 42\nfn f() -> Void => calculate()",
+            "fn f() -> Void { 4 }",
+            "fn f() { 4 }",
+            "fn f() -> Void { let x = 1\n x + 2 }",
+            "fn f() -> Void { return 4 }",
+            "fn f(flag: Bool) -> Void { if flag { 1 } else { 2 } }",
+            "fn f(opt: Int?) -> Void { match opt { Some(v) => v, None => 0 } }",
+            "struct S { x: Int }\nimpl S { fn bad(self) -> Void => self.x }",
+            "struct S { x: Int }\nimpl S { fn bad(self) -> Void { self.x } }",
+            "let c = (x: Int) -> Void => x + 1",
+            "let c = (x: Int) -> Void => { x + 1 }",
+        ] {
+            let errs = check_src(bad);
+            assert!(!errs.is_empty(), "expected Void return error for:\n{bad}");
+        }
+
+        // 2. Valid Void functions, discarded calls, diverging expressions, inferred returns, closures
+        let ok = check_src(r#"
+            fn calculate() => 42
+            fn log_msg(s: Str) -> Void => say(s)
+            fn bail() -> Void => exit(1)
+            fn process() -> Void {
+                calculate()
+            }
+            fn implicit_void() {
+                calculate()
+            }
+            fn early_ret(flag: Bool) -> Void {
+                if flag {
+                    return
+                }
+                calculate()
+            }
+            fn branch_calls(flag: Bool) -> Void {
+                if flag {
+                    calculate()
+                } else {
+                    calculate()
+                }
+            }
+            fn match_calls(opt: Int?) -> Void {
+                match opt {
+                    Some(_) => calculate(),
+                    None => calculate(),
+                }
+            }
+            struct Counter { n: Int }
+            impl Counter {
+                fn bump(self) => self.n + 1
+                fn touch(self) -> Void {
+                    self.bump()
+                }
+                fn announce(self) -> Void => say(self.n)
+            }
+            fn main() {
+                let c_void_expr = (x: Int) -> Void => say(x)
+                let c_void_block = (x: Int) -> Void => {
+                    calculate()
+                }
+                let c_inferred_block = (x: Int) => {
+                    x + 1
+                }
+                let n: Int = c_inferred_block(5)
+                c_void_expr(n)
+                c_void_block(n)
+                process()
+                implicit_void()
+                early_ret(false)
+                branch_calls(true)
+                match_calls(Some(1))
+                let ctr = Counter { n: 3 }
+                ctr.touch()
+                ctr.announce()
+            }
+        "#);
+        assert!(ok.is_empty(), "valid Void patterns must pass: {ok:?}");
     }
 }
