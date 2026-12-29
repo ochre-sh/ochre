@@ -1,3 +1,4 @@
+mod agent;
 mod targets;
 mod verify;
 mod guide;
@@ -43,6 +44,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Preview or install project-local Ochre Agent Kit instructions
+    #[command(subcommand)]
+    Agent(agent::Agent),
     /// Read the offline language guide or look up a built-in function
     Guide(guide::Guide),
     /// Summarize the modules, imports, declarations and tests reachable from an entry
@@ -163,6 +167,7 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     match (cli.command, cli.file) {
+        (Some(Commands::Agent(command)), _) => command.run(),
         (Some(Commands::Guide(guide)), _) => guide.run(),
         (Some(Commands::Map(map)), _) => map.run(),
         (Some(Commands::Show(show)), _) => show.run(),

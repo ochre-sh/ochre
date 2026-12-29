@@ -38,8 +38,9 @@ Keep this workflow possible without a model provider, account, hosted editor or 
    - [x] Add `ochre check --target vm|native|wasm` using backend capability data. Point to unsupported operations and alternatives before building. Generate a matching compatibility table.
    - [x] Add `ochre verify` and `ochre verify --json` for formatting checks, project and dependency validation, syntax, types, tests, examples and selected targets. Report duration, pass, failure, skip and unsupported states per check. Make required failures return nonzero. Never present skipped work as verified. Keep ordinary verification free of source rewrites.
 4. **Deliver the Agent Kit.**
-   - [ ] Publish a small versioned skill and `ochre agent init` with previews and opt-in writes. Preserve user instructions. Support AGENTS.md and adapters for Codex, Claude Code, Cursor, GitHub Copilot and OpenCode. Keep the CLI useful to any tool.
-   - [ ] Provide an onboarding prompt, diagnostic catalog, machine-readable API reference, compatibility examples and a CI recipe. Keep the skill, website, installed guides and CLI protocol synchronized.
+   - [x] Embed a [versioned skill](docs/agent-kit.md) and `ochre agent init` with previews and opt-in writes. Preserve user instructions. Support AGENTS.md and adapters for Codex, Claude Code, Cursor, GitHub Copilot and OpenCode. Keep the CLI useful to any tool.
+   - [x] Provide an onboarding prompt, diagnostic catalog, machine-readable API reference, compatibility examples and a CI recipe.
+   - [ ] Publish the kit and keep the skill, website, installed guides and CLI protocol synchronized.
 5. **Measure the baseline.**
    - [ ] Start OchreBench with a CLI calculator, JSON importer, typo repair, multi-file refactor and invoice feature. Record failed attempts as well as successful runs. Profile the current VM, compiler and native backend before optimizing.
 
