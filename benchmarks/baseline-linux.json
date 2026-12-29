@@ -1,0 +1,595 @@
+{
+  "schema_version": 1,
+  "compiler": {
+    "version": "0.1.0-alpha.8",
+    "revision": "314cb549fbd1bb039a90b29837661fd54a3f9fca",
+    "target": "x86_64-unknown-linux-gnu"
+  },
+  "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.39",
+  "processor": "Intel(R) Core(TM) i5-8350U CPU @ 1.70GHz",
+  "starters": [
+    {
+      "task": "calculator",
+      "passed": false,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 7.511
+        },
+        {
+          "case": 1,
+          "status": "incorrect",
+          "expected": "5\n",
+          "actual": "invalid\n",
+          "ms": 7.079
+        },
+        {
+          "case": 2,
+          "status": "incorrect",
+          "expected": "-9\n",
+          "actual": "invalid\n",
+          "ms": 9.154
+        },
+        {
+          "case": 3,
+          "status": "incorrect",
+          "expected": "42\n",
+          "actual": "invalid\n",
+          "ms": 7.301
+        },
+        {
+          "case": 4,
+          "status": "incorrect",
+          "expected": "0\n",
+          "actual": "invalid\n",
+          "ms": 7.951
+        },
+        {
+          "case": 5,
+          "status": "pass",
+          "ms": 7.563
+        },
+        {
+          "case": 6,
+          "status": "pass",
+          "ms": 8.24
+        },
+        {
+          "case": 7,
+          "status": "pass",
+          "ms": 9.009
+        },
+        {
+          "case": 8,
+          "status": "pass",
+          "ms": 10.662
+        },
+        {
+          "case": 9,
+          "status": "pass",
+          "ms": 7.213
+        }
+      ]
+    },
+    {
+      "task": "json-import",
+      "passed": false,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 7.166
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 10.503
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 8.245
+        },
+        {
+          "case": 3,
+          "status": "incorrect",
+          "expected": "Ada:3\n",
+          "actual": "invalid\n",
+          "ms": 9.077
+        },
+        {
+          "case": 4,
+          "status": "incorrect",
+          "expected": "Zo\u00eb:-2\n",
+          "actual": "invalid\n",
+          "ms": 6.966
+        },
+        {
+          "case": 5,
+          "status": "incorrect",
+          "expected": ":0\n",
+          "actual": "invalid\n",
+          "ms": 7.274
+        },
+        {
+          "case": 6,
+          "status": "pass",
+          "ms": 7.052
+        },
+        {
+          "case": 7,
+          "status": "pass",
+          "ms": 10.524
+        },
+        {
+          "case": 8,
+          "status": "pass",
+          "ms": 8.742
+        },
+        {
+          "case": 9,
+          "status": "pass",
+          "ms": 7.233
+        },
+        {
+          "case": 10,
+          "status": "pass",
+          "ms": 6.819
+        },
+        {
+          "case": 11,
+          "status": "pass",
+          "ms": 7.126
+        },
+        {
+          "case": 12,
+          "status": "pass",
+          "ms": 7.032
+        }
+      ]
+    },
+    {
+      "task": "typo",
+      "passed": false,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "error",
+          "exit": 1,
+          "diagnostics": [
+            {
+              "code": "E0200",
+              "help": null,
+              "label": null,
+              "location": {
+                "column": 21,
+                "end_byte": 106,
+                "file": "main.och",
+                "line": 6,
+                "start_byte": 90
+              },
+              "message": "struct `User` has no field `dispay_name`",
+              "related": [],
+              "severity": "error"
+            }
+          ],
+          "ms": 7.93
+        }
+      ]
+    },
+    {
+      "task": "refactor",
+      "passed": false,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 8.989
+        },
+        {
+          "case": 1,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `cost`",
+          "ms": 7.222
+        },
+        {
+          "case": 2,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `cost`",
+          "ms": 7.265
+        },
+        {
+          "case": 3,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `cost`",
+          "ms": 7.397
+        }
+      ]
+    },
+    {
+      "task": "invoice",
+      "passed": false,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 8.468
+        },
+        {
+          "case": 1,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 8.683
+        },
+        {
+          "case": 2,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 9.058
+        },
+        {
+          "case": 3,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 7.006
+        },
+        {
+          "case": 4,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 7.553
+        },
+        {
+          "case": 5,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 7.73
+        },
+        {
+          "case": 6,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 9.243
+        },
+        {
+          "case": 7,
+          "status": "error",
+          "exit": 1,
+          "message": "Error: undefined identifier `invoice`",
+          "ms": 8.78
+        }
+      ]
+    }
+  ],
+  "references": [
+    {
+      "task": "calculator",
+      "passed": true,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 7.106
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 7.149
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 8.531
+        },
+        {
+          "case": 3,
+          "status": "pass",
+          "ms": 7.442
+        },
+        {
+          "case": 4,
+          "status": "pass",
+          "ms": 7.986
+        },
+        {
+          "case": 5,
+          "status": "pass",
+          "ms": 8.373
+        },
+        {
+          "case": 6,
+          "status": "pass",
+          "ms": 8.22
+        },
+        {
+          "case": 7,
+          "status": "pass",
+          "ms": 7.411
+        },
+        {
+          "case": 8,
+          "status": "pass",
+          "ms": 8.771
+        },
+        {
+          "case": 9,
+          "status": "pass",
+          "ms": 6.899
+        }
+      ]
+    },
+    {
+      "task": "json-import",
+      "passed": true,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 8.462
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 7.329
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 6.841
+        },
+        {
+          "case": 3,
+          "status": "pass",
+          "ms": 7.808
+        },
+        {
+          "case": 4,
+          "status": "pass",
+          "ms": 6.444
+        },
+        {
+          "case": 5,
+          "status": "pass",
+          "ms": 9.778
+        },
+        {
+          "case": 6,
+          "status": "pass",
+          "ms": 7.262
+        },
+        {
+          "case": 7,
+          "status": "pass",
+          "ms": 7.443
+        },
+        {
+          "case": 8,
+          "status": "pass",
+          "ms": 7.928
+        },
+        {
+          "case": 9,
+          "status": "pass",
+          "ms": 7.277
+        },
+        {
+          "case": 10,
+          "status": "pass",
+          "ms": 9.26
+        },
+        {
+          "case": 11,
+          "status": "pass",
+          "ms": 7.084
+        },
+        {
+          "case": 12,
+          "status": "pass",
+          "ms": 10.118
+        }
+      ]
+    },
+    {
+      "task": "typo",
+      "passed": true,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 8.06
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 6.258
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 8.856
+        },
+        {
+          "case": 3,
+          "status": "pass",
+          "ms": 6.946
+        }
+      ]
+    },
+    {
+      "task": "refactor",
+      "passed": true,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 6.63
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 7.641
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 8.558
+        },
+        {
+          "case": 3,
+          "status": "pass",
+          "ms": 8.581
+        },
+        {
+          "case": "replace-rule",
+          "status": "pass",
+          "ms": 7.205
+        }
+      ]
+    },
+    {
+      "task": "invoice",
+      "passed": true,
+      "checks": [
+        {
+          "case": "compile",
+          "status": "pass",
+          "ms": 7.993
+        },
+        {
+          "case": 1,
+          "status": "pass",
+          "ms": 8.909
+        },
+        {
+          "case": 2,
+          "status": "pass",
+          "ms": 7.941
+        },
+        {
+          "case": 3,
+          "status": "pass",
+          "ms": 7.49
+        },
+        {
+          "case": 4,
+          "status": "pass",
+          "ms": 7.855
+        },
+        {
+          "case": 5,
+          "status": "pass",
+          "ms": 8.825
+        },
+        {
+          "case": 6,
+          "status": "pass",
+          "ms": 9.003
+        },
+        {
+          "case": 7,
+          "status": "pass",
+          "ms": 7.067
+        }
+      ]
+    }
+  ],
+  "profile": {
+    "passed": true,
+    "binary_bytes": 17552,
+    "peak_rss_kib": {
+      "startup": 3724,
+      "check": 4812,
+      "vm": 5240,
+      "build": 10896,
+      "native": 1764
+    },
+    "phases": {
+      "startup": {
+        "first_ms": 6.533,
+        "samples_ms": [
+          6.761,
+          6.582,
+          6.116,
+          5.279,
+          5.796,
+          6.333,
+          7.966
+        ],
+        "median_ms": 6.333,
+        "min_ms": 5.279,
+        "max_ms": 7.966
+      },
+      "check": {
+        "first_ms": 6.653,
+        "samples_ms": [
+          7.637,
+          8.948,
+          7.125,
+          5.775,
+          7.083,
+          7.049,
+          6.06
+        ],
+        "median_ms": 7.083,
+        "min_ms": 5.775,
+        "max_ms": 8.948
+      },
+      "vm": {
+        "first_ms": 279.155,
+        "samples_ms": [
+          280.173,
+          233.587,
+          233.095,
+          225.959,
+          240.265,
+          244.637,
+          244.187
+        ],
+        "median_ms": 240.265,
+        "min_ms": 225.959,
+        "max_ms": 280.173
+      },
+      "build": {
+        "first_ms": 166.014,
+        "samples_ms": [
+          146.649,
+          134.895,
+          139.916,
+          137.323,
+          140.5,
+          136.344,
+          144.759
+        ],
+        "median_ms": 139.916,
+        "min_ms": 134.895,
+        "max_ms": 146.649
+      },
+      "native": {
+        "first_ms": 5.257,
+        "samples_ms": [
+          5.71,
+          6.103,
+          5.111,
+          4.984,
+          6.314,
+          5.578,
+          5.574
+        ],
+        "median_ms": 5.578,
+        "min_ms": 4.984,
+        "max_ms": 6.314
+      }
+    }
+  },
+  "passed": true
+}

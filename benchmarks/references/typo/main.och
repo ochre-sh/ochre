@@ -1,0 +1,7 @@
+struct User {
+    display_name: Str,
+}
+
+fn greet(user: User) -> Str {
+    return "Hello, {user.display_name}!"
+}

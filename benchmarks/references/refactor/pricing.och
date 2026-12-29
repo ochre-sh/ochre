@@ -1,0 +1,1 @@
+fn cost(units: Int) -> Int => units * 12

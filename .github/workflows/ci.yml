@@ -23,3 +23,12 @@ jobs:
           cargo run -p ochre-cli -- examples/concurrency.och
           cargo run -p ochre-cli -- examples/closures_and_methods.och
           cargo run -p ochre-cli -- test examples/json_and_tests.och
+
+      - name: Validate OchreBench controls and scoring
+        env:
+          OCHRE: target/debug/ochre
+        run: python3 -B -m unittest discover -s benchmarks
+      - name: Smoke-test embedded benchmark and comparison
+        run: |
+          target/debug/ochre bench --rounds 1 --timeout 60 --compare benchmarks/baseline-linux.json --json > "$RUNNER_TEMP/bench.json"
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["passed"] and len(r["comparison"]["phases"]) == 5' "$RUNNER_TEMP/bench.json"

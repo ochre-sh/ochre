@@ -1,0 +1,15 @@
+fn decode(raw: Str) -> Str!Str {
+    let data = as_map(json_parse(raw)?)?
+    let name = as_str(data["name"] ?? false)?
+    let count = as_int(data["count"] ?? false)?
+    return Ok("{name}:{count}")
+}
+
+fn main() {
+    let a = args()
+    if len(a) != 1 {
+        say("invalid")
+        return
+    }
+    say(decode(a[0]) ?? "invalid")
+}

@@ -1,3 +1,4 @@
+mod bench;
 mod agent;
 mod targets;
 mod verify;
@@ -44,6 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run OchreBench controls and measure this compiler (requires Python 3 and a linker)
+    Bench(bench::Bench),
     /// Preview or install project-local Ochre Agent Kit instructions
     #[command(subcommand)]
     Agent(agent::Agent),
@@ -167,6 +170,7 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     match (cli.command, cli.file) {
+        (Some(Commands::Bench(args)), _) => args.run(),
         (Some(Commands::Agent(command)), _) => command.run(),
         (Some(Commands::Guide(guide)), _) => guide.run(),
         (Some(Commands::Map(map)), _) => map.run(),

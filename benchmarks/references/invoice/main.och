@@ -1,0 +1,7 @@
+fn subtotal(cents: Int, quantity: Int) => cents * quantity
+
+fn invoice(cents: Int, quantity: Int, discount: Int) -> Int {
+    let total = subtotal(cents, quantity)
+    let net = total - total * discount / 100
+    return net + (net * 5 + 50) / 100
+}

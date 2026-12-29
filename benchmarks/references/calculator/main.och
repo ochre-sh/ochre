@@ -1,0 +1,23 @@
+fn calculate(op: Str, left: Str, right: Str) -> Str!Str {
+    let x = parse_int(left)?
+    let y = parse_int(right)?
+    if op == "add" {
+        return Ok(str(x + y))
+    }
+    if op == "sub" {
+        return Ok(str(x - y))
+    }
+    if op == "mul" {
+        return Ok(str(x * y))
+    }
+    return Err("invalid")
+}
+
+fn main() {
+    let a = args()
+    if len(a) != 3 {
+        say("invalid")
+        return
+    }
+    say(calculate(a[0], a[1], a[2]) ?? "invalid")
+}

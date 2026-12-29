@@ -1,0 +1,7 @@
+fn pickup(units: Int) -> Int {
+    return units * 12
+}
+
+fn delivery(units: Int) -> Int {
+    return units * 12 + 5
+}

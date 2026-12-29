@@ -1,0 +1,9 @@
+import "./pricing.och"
+
+fn pickup(units: Int) -> Int {
+    return cost(units)
+}
+
+fn delivery(units: Int) -> Int {
+    return cost(units) + 5
+}
