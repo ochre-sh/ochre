@@ -1386,6 +1386,7 @@ impl TypeChecker {
                             format!("type mismatch: expected `{ann_ty}`, found `{shown}`"),
                             value.span,
                         )
+                        .with_code("E0201")
                         .with_label(format!("expected `{ann_ty}`"));
                         if let Some(help) = Self::dynamic_conversion_help(&ann_ty, &shown) {
                             diag = diag.with_help(help);
@@ -1438,7 +1439,7 @@ impl TypeChecker {
                         } else {
                             let mut error = Diagnostic::error(
                                 format!("undefined variable `{name}`"), *span,
-                            ).with_label("assignment needs an existing binding");
+                            ).with_code("E0203").with_label("assignment needs an existing binding");
                             let visible = self.scopes.iter().flat_map(|scope| scope.keys());
                             error = match spelling_hint(name, visible) {
                                 Some(candidate) => error.with_help(format!("did you mean `{candidate}`?")),
@@ -1726,7 +1727,7 @@ impl TypeChecker {
                 }
                 let mut diagnostic = Diagnostic::error(
                     format!("undefined identifier `{name}`"), expr.span,
-                ).with_label("not found in this scope");
+                ).with_code("E0202").with_label("not found in this scope");
                 let visible = self.scopes.iter().flat_map(|scope| scope.keys())
                     .chain(self.functions.keys());
                 if let Some(candidate) = spelling_hint(name, visible) {

@@ -91,6 +91,8 @@ pub enum Severity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// Stable identifier when a diagnostic has a dedicated code.
+    pub code: Option<&'static str>,
     pub severity: Severity,
     pub message: String,
     pub span: Span,
@@ -102,6 +104,7 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn error(message: impl Into<String>, span: Span) -> Self {
         Self {
+            code: None,
             severity: Severity::Error,
             message: message.into(),
             span,
@@ -113,6 +116,7 @@ impl Diagnostic {
 
     pub fn warning(message: impl Into<String>, span: Span) -> Self {
         Self {
+            code: None,
             severity: Severity::Warning,
             message: message.into(),
             span,
@@ -120,6 +124,11 @@ impl Diagnostic {
             help: None,
             related: Vec::new(),
         }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
     }
 
     pub fn with_label(mut self, label: impl Into<String>) -> Self {

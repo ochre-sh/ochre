@@ -1,0 +1,170 @@
+use serde_json::{json, Value};
+use std::{fs, path::PathBuf, process::Command};
+
+fn cli() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_ochre"))
+}
+
+fn guide(args: &[&str]) -> Value {
+    let output = cli()
+        .arg("guide")
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let v: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(v["schema_version"], 1);
+    assert_eq!(v["compiler_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["ok"], true);
+    v
+}
+
+#[test]
+fn index_and_search_are_discoverable() {
+    let out = cli().arg("guide").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("ochre run main.och"));
+    for name in [
+        "basics",
+        "types",
+        "errors",
+        "collections",
+        "json",
+        "concurrency",
+        "packages",
+        "targets",
+        "testing",
+        "std",
+    ] {
+        assert!(text.contains(name));
+    }
+    assert_eq!(guide(&[]), guide(&["list"]));
+    let search = guide(&["--search", "JsOn"]);
+    assert!(search["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "json"));
+    assert_eq!(
+        search["functions"],
+        guide(&["--search", "json"])["functions"]
+    );
+    assert_eq!(search["functions"][0]["name"], "json_parse");
+}
+
+#[test]
+fn signatures_are_sorted_and_exact_lookup_is_compact() {
+    let std = guide(&["std"]);
+    let entries = std["functions"].as_array().unwrap();
+    assert!(entries
+        .windows(2)
+        .all(|pair| pair[0]["name"].as_str() < pair[1]["name"].as_str()));
+    assert_eq!(entries.len(), ochre_vm::stdlib::BUILTIN_NAMES.len());
+    for &name in ochre_vm::stdlib::BUILTIN_NAMES {
+        assert!(entries
+            .iter()
+            .any(|f| f["name"] == name && f["note"].is_string()));
+    }
+    let result = guide(&["json_parse"]);
+    assert_eq!(result["functions"].as_array().unwrap().len(), 1);
+    assert_eq!(result["functions"][0]["parameters"], json!(["Str"]));
+    assert_eq!(result["functions"][0]["returns"], "<dynamic>!Str");
+    assert_eq!(result["topics"], json!([]));
+}
+
+#[test]
+fn unknown_entries_fail_in_the_requested_format() {
+    for args in [vec!["unknown_topic"], vec!["--search", "unknown_topic"]] {
+        let output = cli()
+            .arg("guide")
+            .args(&args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["error"]["code"], "not_found");
+        let text = cli().arg("guide").args(&args).output().unwrap();
+        assert_eq!(text.status.code(), Some(1));
+        assert!(text.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&text.stderr).contains("ochre guide list"));
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn every_lesson_checks_and_runs_with_its_documented_output() {
+    let dir = Scratch(std::env::temp_dir().join(format!("ochre-guide-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    for topic in guide(&[])["topics"].as_array().unwrap() {
+        let name = topic["name"].as_str().unwrap();
+        if name == "std" {
+            continue;
+        }
+        let response = guide(&[name]);
+        let lesson = &response["topics"][0];
+        assert_eq!(lesson["name"], name);
+        assert_eq!(
+            lesson["functions"].as_array().unwrap().len(),
+            response["functions"].as_array().unwrap().len(),
+            "{name}"
+        );
+        let project = dir.0.join(name);
+        let entry = if let Some(module) = lesson.get("module") {
+            let init = cli()
+                .current_dir(&dir.0)
+                .args(["init", name])
+                .output()
+                .unwrap();
+            assert!(init.status.success(), "{init:?}");
+            fs::write(
+                project.join(module["path"].as_str().unwrap()),
+                module["source"].as_str().unwrap(),
+            )
+            .unwrap();
+            "src/main.och"
+        } else {
+            fs::create_dir(&project).unwrap();
+            "main.och"
+        };
+        fs::write(project.join(entry), lesson["example"].as_str().unwrap()).unwrap();
+        for action in ["check", "run"] {
+            let out = cli()
+                .current_dir(&project)
+                .args([action, entry])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{action} {name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if action == "run" {
+                assert_eq!(
+                    String::from_utf8(out.stdout).unwrap(),
+                    lesson["stdout"].as_str().unwrap(),
+                    "{name}"
+                );
+            }
+        }
+        if name == "testing" {
+            let out = cli()
+                .current_dir(&project)
+                .args(["test", entry])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+}

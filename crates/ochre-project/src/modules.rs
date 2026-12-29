@@ -49,6 +49,8 @@ pub fn edition(file: &Path) -> bool {
 #[derive(Default)]
 pub struct Modules {
     pub files: Vec<PathBuf>,
+    /// Source declaration and resolved destination, including repeated imports.
+    pub imports: Vec<(Span, PathBuf)>,
     pub watched: HashSet<PathBuf>,
     pub items: Vec<Item>,
     pub root_namespaces: HashMap<String, Names>,
@@ -118,6 +120,7 @@ impl Modules {
                         ));
                     }
                 }
+                self.imports.push((span, child.clone()));
                 self.watched.insert(child.clone());
                 if self.active.contains(&child) {
                     return Err(Diagnostic::error(

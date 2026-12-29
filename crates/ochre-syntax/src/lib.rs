@@ -20,6 +20,12 @@ pub fn parse(source: &str) -> (Program, Vec<Diagnostic>) {
 pub fn parse_with_file(source: &str, file_id: u32) -> (Program, Vec<Diagnostic>) {
     let (tokens, mut diags) = Lexer::with_file(source, file_id).tokenize();
     let (program, mut parse_diags) = Parser::new(tokens).parse_program();
+    for diagnostic in &mut diags {
+        diagnostic.code.get_or_insert("E0101");
+    }
+    for diagnostic in &mut parse_diags {
+        diagnostic.code.get_or_insert("E0102");
+    }
     diags.append(&mut parse_diags);
     (program, diags)
 }

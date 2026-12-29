@@ -8,6 +8,8 @@ name = "ochre"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 ochre-project = { path = "../ochre-project" }
 clap.workspace = true
 rustyline.workspace = true
@@ -20,5 +22,4 @@ ochre-lsp.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"
-serde_json.workspace = true
 sha2 = "0.10"

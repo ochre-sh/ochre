@@ -588,6 +588,7 @@ dependencies = [
  "ochre-types",
  "ochre-vm",
  "rustyline",
+ "serde",
  "serde_json",
  "sha2",
 ]

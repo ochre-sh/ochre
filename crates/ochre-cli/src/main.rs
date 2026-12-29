@@ -1,3 +1,10 @@
+mod targets;
+mod verify;
+mod guide;
+mod inspect;
+use ochre_project::modules::Modules;
+mod check_output;
+use check_output::CheckOutput;
 use clap::{Parser, Subcommand};
 use ochre_diagnostics::{
     eprint_diagnostics, eprint_diagnostics_with_sources, Diagnostic, SourceMap, Span,
@@ -36,6 +43,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Read the offline language guide or look up a built-in function
+    Guide(guide::Guide),
+    /// Summarize the modules, imports, declarations and tests reachable from an entry
+    Map(inspect::Map),
+    /// Show a declaration by name, namespace, method or map ID
+    Show(inspect::Show),
     /// Print package version, source revision and target as JSON
     BuildInfo,
     /// Add a registry package
@@ -75,7 +88,17 @@ enum Commands {
         emit_obj: bool,
     },
     /// Parse and type-check an Ochre source file without running it
-    Check { file: Option<PathBuf> },
+    Check {
+        /// Compile for a backend without running or linking
+        #[arg(long, value_enum)]
+        target: Option<targets::Target>,
+        file: Option<PathBuf>,
+        /// Emit one versioned JSON report on stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check a file or project and run its tests
+    Verify(verify::Verify),
     /// Format an Ochre source file
     Fmt {
         file: PathBuf,
@@ -88,6 +111,8 @@ enum Commands {
     },
     /// Run named test blocks and `fn test_*()` tests in a file or directory
     Test {
+        #[arg(long, hide = true)]
+        offline: bool,
         /// File or directory to search for `.och` tests (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -138,6 +163,9 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     match (cli.command, cli.file) {
+        (Some(Commands::Guide(guide)), _) => guide.run(),
+        (Some(Commands::Map(map)), _) => map.run(),
+        (Some(Commands::Show(show)), _) => show.run(),
         (Some(Commands::BuildInfo), _) => {
             println!(r#"{{"version":"{}","revision":"{}","target":"{}"}}"#,
                 env!("CARGO_PKG_VERSION"), env!("OCHRE_REVISION"), env!("OCHRE_TARGET"));
@@ -178,9 +206,13 @@ fn main() -> ExitCode {
             }),
             _,
         ) => build_file(&file, output, emit_obj),
-        (Some(Commands::Check { file }), _) => with_entry(file, check_file),
+        (Some(Commands::Verify(args)), _) => args.run(),
+        (Some(Commands::Check { file, json, target }), _) => {
+            let output = if json { CheckOutput::Json } else { CheckOutput::Text };
+            check_file(file, output, target)
+        }
         (Some(Commands::Fmt { file, write, check }), _) => fmt_file(&file, write, check),
-        (Some(Commands::Test { path }), _) => run_tests(&path),
+        (Some(Commands::Test { path, offline }), _) => run_tests(&path, offline),
         (Some(Commands::Init { name }), _) => init_project(name),
         (Some(Commands::Lsp), _) => run_lsp(),
         (Some(Commands::Upgrade), _) => run_upgrade(),
@@ -192,60 +224,71 @@ fn main() -> ExitCode {
 }
 
 fn with_entry(file: Option<PathBuf>, action: impl FnOnce(&Path) -> ExitCode) -> ExitCode {
-    if let Some(path) = file { return action(&path); }
-    match ochre_project::Project::find(Path::new(".")).and_then(|p| p.entry()) {
+    match resolve_entry(file) {
         Ok(path) => action(&path),
-        Err(message) => { eprintln!("error: {message}"); ExitCode::FAILURE }
+        Err(message) => CheckOutput::Text.failure("E0001", message),
     }
 }
 
-fn read_source(file: &Path) -> Result<(String, String), ExitCode> {
-    let name = file.display().to_string();
-    match fs::read_to_string(file) {
-        Ok(src) => Ok((name, src)),
-        Err(e) => {
-            eprintln!("error: could not read `{name}`: {e}");
-            Err(ExitCode::FAILURE)
-        }
+fn resolve_entry(file: Option<PathBuf>) -> Result<PathBuf, String> {
+    match file {
+        Some(path) => Ok(path),
+        None => ochre_project::Project::find(Path::new(".")).and_then(|p| p.entry()),
     }
+}
+
+fn read_source(file: &Path, output: CheckOutput) -> Result<(String, String), ExitCode> {
+    let name = file.display().to_string();
+    let src = fs::read_to_string(file)
+        .map_err(|e| output.failure("E0002", format!("could not read `{name}`: {e}")))?;
+    Ok((name, src))
 }
 
 /// Parse `file` and recursively merge any `import "..."` modules (with cycle detection),
 /// preserving each file's identity and source text in a `SourceMap`.
 fn load_program_with_imports(file: &Path) -> Result<(String, SourceMap, Program), ExitCode> {
-    let mut visited = HashSet::new();
-    let mut merged_items = Vec::new();
+    load_program(file, CheckOutput::Text)
+}
+
+fn load_program(file: &Path, output: CheckOutput) -> Result<(String, SourceMap, Program), ExitCode> {
+    let (name, sources, modules) = load_modules(file, output, true)?;
+    Ok((name, sources, Program { items: modules.items }))
+}
+
+fn load_modules(file: &Path, output: CheckOutput, online: bool) -> Result<(String, SourceMap, Modules), ExitCode> {
     let mut sources = SourceMap::new();
-    if ochre_project::modules::edition(file) {
-        let mut modules = ochre_project::modules::Modules::default();
-        let (name, text) = read_source(file)?;
-        if let Err(error)=modules.load(file,text,&mut sources,true,&|_|None) {
-            eprint_diagnostics_with_sources(&sources,&[error]);
-            return Err(ExitCode::FAILURE);
+    let mut modules = Modules::default();
+    let name = if ochre_project::modules::edition(file) {
+        let (name, text) = read_source(file, output)?;
+        if let Err(error) = modules.load(file, text, &mut sources, online, &|_| None) {
+            return Err(output.errors(&sources, &[error], "E0103"));
         }
-        return Ok((name,sources,Program{items:modules.items}));
-    }
-    let name = load_module_recursive(file, &mut visited, &mut sources, &mut merged_items)?;
-    Ok((name, sources, Program { items: merged_items }))
+        name
+    } else {
+        load_module_recursive(file, &mut HashSet::new(), &mut sources, &mut modules, output, online)?
+    };
+    Ok((name, sources, modules))
 }
 
 fn load_module_recursive(
     file: &Path,
     visited: &mut HashSet<PathBuf>,
     sources: &mut SourceMap,
-    out_items: &mut Vec<Item>,
+    modules: &mut Modules,
+    output: CheckOutput,
+    online: bool,
 ) -> Result<String, ExitCode> {
     let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
     if !visited.insert(canonical.clone()) {
         return Ok(file.display().to_string());
     }
 
-    let (name, src) = read_source(file)?;
+    modules.files.push(canonical);
+    let (name, src) = read_source(file, output)?;
     let file_id = sources.add_file(name.clone(), src.clone());
     let (program, diags) = parse_with_file(&src, file_id);
     if !diags.is_empty() {
-        eprint_diagnostics_with_sources(sources, &diags);
-        return Err(ExitCode::FAILURE);
+        return Err(output.errors(sources, &diags, "E0102"));
     }
 
     let base_dir = file.parent().unwrap_or_else(|| Path::new("."));
@@ -254,37 +297,53 @@ fn load_module_recursive(
     for item in program.items {
         match item {
             Item::Import { path, span, .. } => {
-                let import_path = ochre_project::resolve(base_dir, &path).and_then(|target| {
+                let import_path = ochre_project::resolve_with(base_dir, &path, online, Path::is_file).and_then(|target| {
                     if target.is_file() { Ok(target) } else {
                         Err(format!("could not read imported file `{}`", target.display()))
                     }
                 }).map_err(|message| {
                     let error = Diagnostic::error(message, span)
                         .with_help("check the path relative to the importing file or the dependency in ochre.toml");
-                    eprint_diagnostics_with_sources(sources, &[error]);
-                    ExitCode::FAILURE
+                    output.errors(sources, &[error], "E0103")
                 })?;
-                load_module_recursive(&import_path, visited, sources, out_items)?;
+                let target = fs::canonicalize(&import_path).unwrap_or_else(|_| import_path.clone());
+                modules.imports.push((span, target));
+                load_module_recursive(&import_path, visited, sources, modules, output, online)?;
             }
             other => local_items.push(other),
         }
     }
 
-    out_items.extend(local_items);
+    modules.items.extend(local_items);
     Ok(name)
 }
 
-fn check_file(file: &Path) -> ExitCode {
-    let Ok((name, sources, program)) = load_program_with_imports(file) else {
-        return ExitCode::FAILURE;
+fn check_file(file: Option<PathBuf>, output: CheckOutput, target: Option<targets::Target>) -> ExitCode {
+    let file = match resolve_entry(file) {
+        Ok(file) => file,
+        Err(message) => return output.failure("E0001", message),
     };
-    let diags = check(&program);
+    let (name, sources, modules) = match load_modules(&file, output, true) {
+        Ok(loaded) => loaded,
+        Err(status) => return status,
+    };
+    let program = Program { items: modules.items };
+    let mut checker = ochre_types::TypeChecker::new();
+    let diags = checker.check_program(&program);
     if !diags.is_empty() {
-        eprint_diagnostics_with_sources(&sources, &diags);
-        return ExitCode::FAILURE;
+        return output.errors(&sources, &diags, "E0200");
     }
-    println!("✓ `{name}` passed syntax and type checks");
-    ExitCode::SUCCESS
+    if let Some(target) = target {
+        let errors = target.check(&program, &checker, &modules.imports);
+        if !errors.is_empty() {
+            return output.errors(&sources, &errors, "E0300");
+        }
+        if matches!(output, CheckOutput::Text) {
+            println!("✓ `{name}` passed {} compatibility checks", target.name());
+            return ExitCode::SUCCESS;
+        }
+    }
+    output.success(&name)
 }
 
 fn build_file(file: &Path, output: Option<PathBuf>, emit_obj: bool) -> ExitCode {
@@ -403,7 +462,7 @@ fn run_upgrade() -> ExitCode {
 }
 
 fn fmt_file(file: &Path, write: bool, check_only: bool) -> ExitCode {
-    let Ok((name, src)) = read_source(file) else {
+    let Ok((name, src)) = read_source(file, CheckOutput::Text) else {
         return ExitCode::FAILURE;
     };
     let formatted = match format_source(&src) {
@@ -493,7 +552,11 @@ struct DiscoveredTest {
     signature_error: Option<String>,
 }
 
-fn run_tests(path: &Path) -> ExitCode {
+fn is_test(item: &Item) -> bool {
+    matches!(item, Item::Fn(f) if (f.test_label.is_some() || f.name.starts_with("test_")) && f.span.file_id == 0)
+}
+
+fn run_tests(path: &Path, offline: bool) -> ExitCode {
     let mut files = Vec::new();
     collect_och_files(path, &mut files);
     files.sort();
@@ -508,10 +571,11 @@ fn run_tests(path: &Path) -> ExitCode {
     let start_all = Instant::now();
 
     for file in files {
-        let Ok((name, sources, program)) = load_program_with_imports(&file) else {
+        let Ok((name, sources, modules)) = load_modules(&file, CheckOutput::Text, !offline) else {
             failed += 1;
             continue;
         };
+        let program = Program { items: modules.items };
         let mut checker = ochre_types::TypeChecker::new();
         let diags = checker.check_program(&program);
         if !diags.is_empty() {
@@ -527,7 +591,7 @@ fn run_tests(path: &Path) -> ExitCode {
             .items
             .iter()
             .filter_map(|item| match item {
-                Item::Fn(f) if (f.test_label.is_some() || f.name.starts_with("test_")) && f.span.file_id == 0 => {
+                Item::Fn(f) if is_test(item) => {
                     let signature_error = if !f.params.is_empty() {
                         Some(format!(
                             "test function `{}` must take 0 parameters, found {}",
@@ -943,7 +1007,7 @@ fn init_project(name: Option<String>) -> ExitCode {
         "[package]\nedition = \"2026\"\nname = \"{toml_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.och\"\n\n[dependencies]\n"
     );
     let main_och = format!(
-        "// {comment_name} — Ochre project\n\nfn main() {{\n    say(\"Hello from {ochre_name}!\")\n}}\n"
+        "// {comment_name} — Ochre project\nfn main() {{\n    say(\"Hello from {ochre_name}!\")\n}}\n"
     );
 
     let write_exclusive = |path: &Path, content: &str, created: &mut Vec<PathBuf>| -> io::Result<()> {

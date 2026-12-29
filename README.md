@@ -4,6 +4,8 @@
 
 **Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
+Alpha.9 development builds include the [offline guide](docs/guide.md), [JSON diagnostics](docs/check-json.md), [verification](docs/verify.md) and [project inspection with `ochre map` and `ochre show`](docs/inspect.md). Follow the [roadmap for humans and agents](ROADMAP.md).
+
 See the [alpha.8 syntax and migration guide](ALPHA8.md) and [package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and the public registry workflow.
 
 ## Your first script

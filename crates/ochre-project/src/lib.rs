@@ -91,10 +91,22 @@ impl Project {
     }
 
     pub fn list(&self, update: bool) -> Result<Vec<(String, PathBuf)>, String> {
+        self.list_with(true, update)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn list_offline(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        self.list_with(false, false)
+    }
+
+    fn list_with(&self, online: bool, update: bool) -> Result<Vec<(String, PathBuf)>, String> {
         let mut result = Vec::new();
         if let Some(table) = self.dependencies()? {
             let paths = if table.values().any(|v| v.get("package").is_some()) {
-                self.graph(true, update)?
+                self.graph(online, update)?
             } else {
                 Default::default()
             };
@@ -103,7 +115,7 @@ impl Project {
                     result.push((name.clone(), path.clone()));
                     continue;
                 }
-                result.push((name.clone(), self.dependency(name, true, update)?));
+                result.push((name.clone(), self.dependency(name, online, update)?));
             }
         }
         Ok(result)
