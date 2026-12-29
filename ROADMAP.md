@@ -43,7 +43,8 @@ Keep this workflow possible without a model provider, account, hosted editor or 
    - [ ] Publish the kit and keep the skill, website, installed guides and CLI protocol synchronized.
 5. **Measure the baseline.**
    - [x] Start [OchreBench](benchmarks/README.md) with a CLI calculator, JSON importer, typo repair, multi-file refactor and invoice feature. Record failed attempts as well as successful runs. Record a first VM, compiler and native baseline.
-   - [ ] Run blinded agent trials with fixed budgets and held-out cases. Expand the timing corpus and profile bottlenecks before optimizing.
+   - [x] Run a [blinded agent pilot](benchmarks/trials/pilot-01/README.md) with fixed budgets and held-out cases.
+   - [ ] Expand the timing corpus and profile bottlenecks before optimizing.
 
 **Release gate** — In a clean project with no web access and dependencies available, a human and an unfamiliar agent can each find an API, complete a small program, repair a supplied error, run verification and identify an unsupported target. Run the workspace suite, representative application fixtures, platform smoke checks and documentation examples against the same candidate. Record the compiler revision, release assets and outstanding limitations.
 

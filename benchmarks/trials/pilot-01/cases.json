@@ -1,0 +1,370 @@
+{
+  "calculator": [
+    [
+      [
+        "sub",
+        "369",
+        "-379"
+      ],
+      null,
+      "748"
+    ],
+    [
+      [
+        "mul",
+        "-4",
+        "105"
+      ],
+      null,
+      "-420"
+    ],
+    [
+      [
+        "add",
+        "375",
+        "-424"
+      ],
+      null,
+      "-49"
+    ],
+    [
+      [
+        "sub",
+        "-512",
+        "-511"
+      ],
+      null,
+      "-1"
+    ],
+    [
+      [
+        "mul",
+        "355",
+        "-460"
+      ],
+      null,
+      "-163300"
+    ],
+    [
+      [
+        "add",
+        "-522",
+        "-309"
+      ],
+      null,
+      "-831"
+    ],
+    [
+      [
+        "sub",
+        "512",
+        "-115"
+      ],
+      null,
+      "627"
+    ],
+    [
+      [
+        "mul",
+        "-394",
+        "-274"
+      ],
+      null,
+      "107956"
+    ],
+    [
+      [
+        "add",
+        "-275",
+        "-125"
+      ],
+      null,
+      "-400"
+    ],
+    [
+      [
+        "sub",
+        "416",
+        "244"
+      ],
+      null,
+      "172"
+    ],
+    [
+      [
+        "mul",
+        "-398",
+        "497"
+      ],
+      null,
+      "-197806"
+    ],
+    [
+      [
+        "add",
+        "516",
+        "337"
+      ],
+      null,
+      "853"
+    ],
+    [
+      [
+        "add",
+        "1"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "mul",
+        "3x",
+        "5"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "sum",
+        "8",
+        "1"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "sub",
+        "",
+        "7"
+      ],
+      null,
+      "invalid"
+    ]
+  ],
+  "json-import": [
+    [
+      [
+        "null"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "false"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "{\"name\": \"X\", \"count\": true}"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "{\"name\": \"Rob\", \"count\": null}"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "{\"name\": {}, \"count\": 1}"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "{\"name\": \"X\", \"count\": 2.5}"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "[{}]"
+      ],
+      null,
+      "invalid"
+    ],
+    [
+      [
+        "{\"count\": 31, \"meta\": [1, 2], \"name\": \"A \\\"quote\\\"\"}"
+      ],
+      null,
+      "A \"quote\":31"
+    ],
+    [
+      [
+        "{\"count\": -1, \"meta\": [1, 2], \"name\": \"Elorm:dev\"}"
+      ],
+      null,
+      "Elorm:dev:-1"
+    ],
+    [
+      [
+        "{\"count\": 201, \"meta\": [1, 2], \"name\": \"\\u3053\\u3093\\u306b\\u3061\\u306f\"}"
+      ],
+      null,
+      "こんにちは:201"
+    ]
+  ],
+  "typo": [
+    [
+      [],
+      "say(greet(User { display_name: \"Nana K\" }))",
+      "Hello, Nana K!"
+    ],
+    [
+      [],
+      "say(greet(User { display_name: \"123\" }))",
+      "Hello, 123!"
+    ],
+    [
+      [],
+      "say(greet(User { display_name: \"🌲\" }))",
+      "Hello, 🌲!"
+    ],
+    [
+      [],
+      "say(greet(User { display_name: \"Appiah!\" }))",
+      "Hello, Appiah!!"
+    ],
+    [
+      [],
+      "say(greet(User { display_name: \"Jane-Doe\" }))",
+      "Hello, Jane-Doe!"
+    ]
+  ],
+  "refactor": [
+    [
+      [],
+      "say(cost(227))\nsay(pickup(227))\nsay(delivery(227))",
+      "2724\n2724\n2729"
+    ],
+    [
+      [],
+      "say(cost(6))\nsay(pickup(6))\nsay(delivery(6))",
+      "72\n72\n77"
+    ],
+    [
+      [],
+      "say(cost(43))\nsay(pickup(43))\nsay(delivery(43))",
+      "516\n516\n521"
+    ],
+    [
+      [],
+      "say(cost(73))\nsay(pickup(73))\nsay(delivery(73))",
+      "876\n876\n881"
+    ]
+  ],
+  "invoice": [
+    [
+      [],
+      "say(invoice(1, 1, 50))",
+      "1"
+    ],
+    [
+      [],
+      "say(invoice(5000, 200, 99))",
+      "10500"
+    ],
+    [
+      [],
+      "say(invoice(11, 5, 37))",
+      "37"
+    ],
+    [
+      [],
+      "say(invoice(49, 1, 0))",
+      "51"
+    ],
+    [
+      [],
+      "say(invoice(50, 1, 0))",
+      "53"
+    ],
+    [
+      [],
+      "say(invoice(7744, 4, 37))",
+      "20491"
+    ],
+    [
+      [],
+      "say(invoice(4945, 30, 5))",
+      "147980"
+    ],
+    [
+      [],
+      "say(invoice(703, 0, 88))",
+      "0"
+    ],
+    [
+      [],
+      "say(invoice(7636, 1, 4))",
+      "7698"
+    ],
+    [
+      [],
+      "say(invoice(1638, 34, 24))",
+      "44442"
+    ],
+    [
+      [],
+      "say(invoice(1647, 7, 20))",
+      "9685"
+    ],
+    [
+      [],
+      "say(invoice(3111, 31, 47))",
+      "53670"
+    ],
+    [
+      [],
+      "say(invoice(1612, 37, 63))",
+      "23172"
+    ],
+    [
+      [],
+      "say(invoice(8927, 26, 24))",
+      "185218"
+    ],
+    [
+      [],
+      "say(invoice(8399, 24, 67))",
+      "69847"
+    ],
+    [
+      [],
+      "say(invoice(9744, 35, 72))",
+      "100267"
+    ],
+    [
+      [],
+      "say(invoice(1291, 23, 4))",
+      "29931"
+    ],
+    [
+      [],
+      "say(invoice(2015, 0, 54))",
+      "0"
+    ],
+    [
+      [],
+      "say(invoice(5895, 17, 12))",
+      "92600"
+    ],
+    [
+      [],
+      "say(invoice(4456, 4, 93))",
+      "1310"
+    ]
+  ]
+}

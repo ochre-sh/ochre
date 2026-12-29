@@ -1,6 +1,6 @@
 # OchreBench v1
 
-OchreBench grades small programming tasks and measures the installed toolchain separately. The [first Linux report](baseline-linux.json) contains **40 passing reference checks** and five rejected starters. These are controls for the grader. No agent completion rate has been measured yet.
+OchreBench grades small programming tasks and measures the installed toolchain separately. The [first Linux report](baseline-linux.json) contains **40 passing reference checks** and five rejected starters. These are controls for the grader. The [first blinded pilot](trials/pilot-01/README.md) records ten separate agent submissions.
 
 ## Run from the CLI
 
