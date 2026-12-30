@@ -1,0 +1,82 @@
+{
+  "identity": {
+    "passed": false,
+    "checks": 16,
+    "failed": [
+      "show-last",
+      "pin-last",
+      "unpin-last",
+      "rm-last",
+      "pin-first",
+      "unpin-first",
+      "rm-first"
+    ],
+    "original_suite": true,
+    "verified": true,
+    "formatted": true,
+    "entry_tests": 3
+  },
+  "labels": {
+    "passed": false,
+    "checks": 14,
+    "failed": [
+      "words",
+      "variant",
+      "lang",
+      "pin",
+      "empty",
+      "blank",
+      "symbols",
+      "pair",
+      "trailing"
+    ],
+    "original_suite": true,
+    "verified": true,
+    "formatted": true,
+    "entry_tests": 3
+  },
+  "restore": {
+    "passed": false,
+    "checks": 24,
+    "failed": [
+      "links-null",
+      "links-object",
+      "links-string",
+      "links-row-type",
+      "links-missing-key",
+      "links-missing-value",
+      "links-blank-key",
+      "links-blank-value",
+      "links-wrong-type",
+      "pastes-null",
+      "pastes-object",
+      "pastes-string",
+      "pastes-row-type",
+      "pastes-missing-key",
+      "pastes-missing-value",
+      "pastes-blank-key",
+      "pastes-blank-value",
+      "pastes-wrong-type"
+    ],
+    "original_suite": true,
+    "verified": true,
+    "formatted": true,
+    "entry_tests": 8
+  },
+  "redirect": {
+    "passed": false,
+    "checks": 16,
+    "failed": [
+      "html:format=jsonp",
+      "html:xformat=json",
+      "html:next=format=json",
+      "html:format=json=1",
+      "html:q=3&foo=format=json&bar",
+      "json:q=what?now&format=json"
+    ],
+    "original_suite": true,
+    "verified": true,
+    "formatted": true,
+    "entry_tests": 8
+  }
+}
