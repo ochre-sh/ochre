@@ -1,5 +1,5 @@
 //! Project inspection uses the same linked program and symbol table as the compiler.
-use crate::{load_modules, resolve_entry, CheckOutput};
+use crate::{check_output::encode, load_modules, resolve_entry, CheckOutput};
 use clap::Args;
 use ochre_diagnostics::{SourceMap, Span};
 use ochre_project::{modules::Modules, Project};
@@ -63,6 +63,7 @@ struct Symbol {
 struct Index {
     sources: SourceMap,
     modules: Vec<Module>,
+    diagnostics: Vec<serde_json::Value>,
 }
 
 fn local(name: &str) -> &str {
@@ -134,7 +135,7 @@ fn names_at_entry(graph: &Modules) -> HashMap<&str, Vec<String>> {
 
 struct Declarations<'a> {
     sources: &'a SourceMap,
-    table: &'a SymbolTable,
+    table: Option<&'a SymbolTable>,
     names: HashMap<&'a str, Vec<String>>,
 }
 
@@ -150,7 +151,7 @@ impl Declarations<'_> {
         let name = local(linked).to_owned();
         // Legacy imports merge unqualified names directly into the entry scope.
         let accessible_as = self.names.get(linked).cloned().unwrap_or_else(|| {
-            if linked.contains('#') {
+            if linked.contains('#') || (self.table.is_none() && span.file_id != 0) {
                 vec![]
             } else {
                 vec![name.clone()]
@@ -166,6 +167,24 @@ impl Declarations<'_> {
             span,
             line: 0,
         }
+    }
+
+    fn signature(&self, f: &FnDef, owner: Option<&str>, name: &str) -> String {
+        if let Some(table) = self.table {
+            return function_signature(f, owner, name, table);
+        }
+        let params = f
+            .params
+            .iter()
+            .map(|p| source(self.sources, p.span))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let result = f
+            .return_type
+            .as_ref()
+            .map(|t| format!(" -> {}", source(self.sources, t.span)))
+            .unwrap_or_default();
+        format!("fn {name}({params}){result}")
     }
 
     fn function(&self, f: &FnDef, owner: Option<&str>) -> Symbol {
@@ -184,7 +203,7 @@ impl Declarations<'_> {
         }
         if let Some(target) = owner {
             let name = format!("{}.{}", local(target), f.name);
-            let signature = function_signature(f, owner, &name, self.table);
+            let signature = self.signature(f, owner, &name);
             let mut method = self.symbol(f.span, target, "method", signature, false);
             method.id = format!("{}:method:{name}", f.span.file_id);
             method.name = name;
@@ -200,7 +219,7 @@ impl Declarations<'_> {
         } else {
             "fn"
         };
-        let signature = function_signature(f, None, name, self.table);
+        let signature = self.signature(f, None, name);
         self.symbol(f.span, &f.name, kind, signature, f.exported)
     }
 
@@ -253,7 +272,7 @@ impl Declarations<'_> {
 }
 
 impl Index {
-    fn load(path: Option<PathBuf>, json: bool) -> Result<Self, ExitCode> {
+    fn load(path: Option<PathBuf>, json: bool, recover: bool) -> Result<Self, ExitCode> {
         let output = if json {
             CheckOutput::Json
         } else {
@@ -265,14 +284,51 @@ impl Index {
         }
         .map_err(|err| output.failure("E0001", err))?;
         // Inspection never runs user code or downloads missing dependencies.
-        let (_, sources, mut graph) = load_modules(&entry, output, false)?;
-        let program = Program {
-            items: std::mem::take(&mut graph.items),
+        let captured = std::cell::RefCell::new(Vec::new());
+        let loader = if recover {
+            CheckOutput::Capture(&captured)
+        } else {
+            output
         };
-        let (table, errors) = ochre_types::analyze(&program);
-        if !errors.is_empty() {
-            return Err(output.errors(&sources, &errors, "E0200"));
-        }
+        let (sources, graph, table, diagnostics) = match load_modules(&entry, loader, false) {
+            Ok((_, sources, mut graph)) => {
+                let program = Program {
+                    items: std::mem::take(&mut graph.items),
+                };
+                let (table, errors) = ochre_types::analyze(&program);
+                if !recover && !errors.is_empty() {
+                    return Err(output.errors(&sources, &errors, "E0200"));
+                }
+                graph.items = program.items;
+                let diagnostics = encode(&sources, &errors, "E0200");
+                (
+                    sources,
+                    graph,
+                    errors.is_empty().then_some(table),
+                    diagnostics,
+                )
+            }
+            Err(code) if !recover => return Err(code),
+            Err(_) => {
+                let mut sources = SourceMap::new();
+                let mut graph = Modules::default();
+                let errors = graph.outline(&entry, &mut sources);
+                // The strict loader may report the same parse error using a
+                // relative path. Prefer the outline's complete parser output.
+                let mut diagnostics = encode(&sources, &errors, "E0103");
+                let has_parse_errors = errors
+                    .iter()
+                    .any(|d| matches!(d.code, Some("E0101" | "E0102")));
+                let mut original = captured.into_inner();
+                original.retain(|d| {
+                    !(has_parse_errors && matches!(d["code"].as_str(), Some("E0101" | "E0102")))
+                        && !diagnostics.contains(d)
+                });
+                original.append(&mut diagnostics);
+                let diagnostics = original;
+                (sources, graph, None, diagnostics)
+            }
+        };
         let mut modules: Vec<_> = graph
             .files
             .iter()
@@ -291,10 +347,10 @@ impl Index {
 
         let declarations = Declarations {
             sources: &sources,
-            table: &table,
+            table: table.as_ref(),
             names: names_at_entry(&graph),
         };
-        for item in &program.items {
+        for item in &graph.items {
             declarations.visit(item, &mut modules);
         }
         for (id, module) in modules.iter_mut().enumerate() {
@@ -310,7 +366,11 @@ impl Index {
                 symbol.line = line;
             }
         }
-        Ok(Self { sources, modules })
+        Ok(Self {
+            sources,
+            modules,
+            diagnostics,
+        })
     }
 
     fn lookup(&self, query: &str) -> Vec<&Symbol> {
@@ -333,7 +393,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 impl Map {
     pub fn run(self) -> ExitCode {
-        let mut index = match Index::load(self.path, self.json) {
+        let mut index = match Index::load(self.path, self.json, true) {
             Ok(i) => i,
             Err(code) => return code,
         };
@@ -342,12 +402,31 @@ impl Map {
                 module.symbols.retain(|s| s.exported);
             }
         }
+        let partial = !index.diagnostics.is_empty();
         if self.json {
             println!(
                 "{}",
-                json!({"schema_version":1,"compiler_version":VERSION,"ok":true,"modules":index.modules})
+                json!({"schema_version":1,"compiler_version":VERSION,"ok":!partial,
+                "partial":partial,"diagnostics":index.diagnostics,"modules":index.modules})
             );
         } else {
+            if partial {
+                eprintln!("Partial map. Signatures are unchecked.");
+                for d in &index.diagnostics {
+                    let loc = &d["location"];
+                    if let Some(file) = loc["file"].as_str() {
+                        eprint!("{file}:{}:{} ", loc["line"], loc["column"]);
+                    }
+                    eprintln!(
+                        "[{}] {}",
+                        d["code"].as_str().unwrap_or_default(),
+                        d["message"].as_str().unwrap_or_default()
+                    );
+                    if let Some(help) = d["help"].as_str() {
+                        eprintln!("help: {help}");
+                    }
+                }
+            }
             for (id, m) in index.modules.iter().enumerate() {
                 println!("[{id}] {}", m.file);
                 for import in &m.imports {
@@ -359,13 +438,17 @@ impl Map {
                 }
             }
         }
-        ExitCode::SUCCESS
+        if partial {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 }
 
 impl Show {
     pub fn run(self) -> ExitCode {
-        let index = match Index::load(self.path, self.json) {
+        let index = match Index::load(self.path, self.json, false) {
             Ok(i) => i,
             Err(code) => return code,
         };

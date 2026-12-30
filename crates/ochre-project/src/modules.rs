@@ -60,6 +60,77 @@ pub struct Modules {
     active: HashSet<PathBuf>,
 }
 impl Modules {
+    fn resolve_import(
+        &mut self,
+        file: &Path,
+        path: &str,
+        span: Span,
+        online: bool,
+        overlay: &impl Fn(&Path) -> Option<String>,
+    ) -> Result<PathBuf> {
+        let base = file.parent().unwrap();
+        let child = super::resolve_with(base, path, online, |p| {
+            self.watched.insert(p.to_owned());
+            p.is_file() || overlay(p).is_some()
+        })
+        .map_err(|e| Diagnostic::error(e, span))?;
+        let child = child.canonicalize().unwrap_or(child);
+        if let Some(root) = file
+            .ancestors()
+            .find(|p| p.parent().is_some_and(|d| d.ends_with(".ochre/store")))
+        {
+            if !path.starts_with('@') && !child.starts_with(root) {
+                return Err(Diagnostic::error(
+                    "relative import leaves the published package",
+                    span,
+                ));
+            }
+            if path.starts_with('@')
+                && (!child.starts_with(root.parent().unwrap()) || path.contains(['/', '\\']))
+            {
+                return Err(Diagnostic::error(
+                    "expected a declared registry alias",
+                    span,
+                ));
+            }
+        }
+        Ok(child)
+    }
+
+    /// Collect source declarations without linking or inferring types. Use the same
+    /// offline resolution and package boundaries as normal project loading.
+    pub fn outline(&mut self, entry: &Path, sources: &mut SourceMap) -> Vec<Diagnostic> {
+        let mut errors = Vec::new();
+        let mut pending = vec![entry.canonicalize().unwrap_or_else(|_| entry.to_owned())];
+        let mut seen = HashSet::new();
+        while let Some(file) = pending.pop() {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let id = sources.add_file(file.display().to_string(), text.clone());
+            self.files.push(file.clone());
+            let (program, diagnostics) = parse_with_file(&text, id);
+            errors.extend(diagnostics);
+            for item in program.items {
+                if let Item::Import { path, span, .. } = item {
+                    match self.resolve_import(&file, &path, span, false, &|_| None) {
+                        Ok(child) => {
+                            self.imports.push((span, child.clone()));
+                            pending.push(child);
+                        }
+                        Err(error) => errors.push(error),
+                    }
+                } else {
+                    self.items.push(item);
+                }
+            }
+        }
+        errors
+    }
+
     pub fn load(
         &mut self,
         file: &Path,
@@ -93,33 +164,7 @@ impl Modules {
                 span,
             } = item
             {
-                let base = file.parent().unwrap();
-                let child = super::resolve_with(base, &path, online, |p| {
-                    self.watched.insert(p.to_owned());
-                    p.is_file() || overlay(p).is_some()
-                })
-                .map_err(|e| Diagnostic::error(e, span))?;
-                let child = child.canonicalize().unwrap_or(child);
-                if let Some(root) = file
-                    .ancestors()
-                    .find(|p| p.parent().is_some_and(|d| d.ends_with(".ochre/store")))
-                {
-                    if !path.starts_with('@') && !child.starts_with(root) {
-                        return Err(Diagnostic::error(
-                            "relative import leaves the published package",
-                            span,
-                        ));
-                    }
-                    if path.starts_with('@')
-                        && (!child.starts_with(root.parent().unwrap())
-                            || path.contains(['/', '\\']))
-                    {
-                        return Err(Diagnostic::error(
-                            "expected a declared registry alias",
-                            span,
-                        ));
-                    }
-                }
+                let child = self.resolve_import(&file, &path, span, online, overlay)?;
                 self.imports.push((span, child.clone()));
                 self.watched.insert(child.clone());
                 if self.active.contains(&child) {

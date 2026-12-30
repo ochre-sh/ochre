@@ -73,6 +73,8 @@ For a file named `main.och` containing `say(missing)`, the report looks like thi
 | E0302 | The single-file browser playground cannot load imports |
 | E0303 | Operation unavailable in the browser runtime |
 
+The type checker reports identical diagnostics once, preserving the first occurrence. The span, including its file, and all diagnostic details must match. Identical messages at separate locations remain separate. Imported types appear with their module name, such as `model.Parcel`, without the compiler's numeric suffix. Use the diagnostic file and byte offsets to identify the source.
+
 Keep published IDs tied to their meanings. Broad categories can gain more specific codes as coverage grows. Consumers should handle unfamiliar codes without falling back to parsing messages.
 
 Run `cargo test -p ochre-cli --test check_json` to exercise this contract.

@@ -11,7 +11,7 @@ use topics::{Topic, TOPICS};
 #[derive(Args)]
 pub struct Guide {
     /// Topic, std, or built-in name. Omit for a quick start and topic index.
-    topic: Option<String>,
+    topic: Vec<String>,
     /// Find topics and built-ins by a case-insensitive substring
     #[arg(long, value_name = "TEXT", conflicts_with = "topic")]
     search: Option<String>,
@@ -69,7 +69,7 @@ fn note(name: &str) -> Option<&'static str> {
         "len" => "Accepts a string, list or map.",
         "contains" => "Search a string, list or map keys.",
         "push" => "The value must match the list element type.",
-        "map" => "The callback maps each element to a new value.",
+        "map" => "The callback maps each element to a new value. For key-value maps see `ochre guide maps`.",
         "filter" => "The predicate takes one element and returns Bool.",
         "reduce" => "Pass a list, initial accumulator and (accumulator, element) callback.",
         "send" => "The message must match the channel's element type.",
@@ -107,28 +107,69 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STD: &str =
     "Built-in functions. _ is a type placeholder. <dynamic> needs checked extraction.";
 
+// Resolve common vocabulary without shadowing exact built-ins such as map.
+const ALIASES: &[(&str, &str)] = &[
+    ("division", "arithmetic"),
+    ("integer division", "arithmetic"),
+    ("round up", "arithmetic"),
+    ("divide", "arithmetic"),
+    ("rounding", "arithmetic"),
+    ("modulo", "arithmetic"),
+    ("remainder", "arithmetic"),
+    ("/", "arithmetic"),
+    ("%", "arithmetic"),
+    ("struct", "types"),
+    ("structs", "types"),
+    ("struct defaults", "types"),
+    ("default fields", "types"),
+    ("default values", "types"),
+    ("field defaults", "types"),
+    ("defaults", "types"),
+    ("records", "types"),
+    ("set", "sets"),
+    ("membership", "sets"),
+    ("deduplication", "sets"),
+    ("hashset", "sets"),
+    ("map syntax", "collections"),
+    ("maps", "collections"),
+    ("dictionary", "collections"),
+    ("lists", "collections"),
+    ("option", "errors"),
+    ("result", "errors"),
+    ("string", "strings"),
+];
+
 impl Guide {
     pub fn run(self) -> ExitCode {
         let search = self.search.is_some();
         let query = self
             .search
-            .or(self.topic)
-            .unwrap_or_default()
+            .unwrap_or_else(|| self.topic.join(" "))
             .trim()
             .to_lowercase();
         let index = query.is_empty() || (!search && query == "list");
         let search = search && !index;
         let all_functions = !search && query == "std";
+        let normalized = query
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let alias = ALIASES
+            .iter()
+            .find(|(word, _)| *word == normalized)
+            .map(|(_, topic)| *topic);
         let topics: Vec<&Topic> = TOPICS
             .iter()
             .filter(|t| {
                 if search {
-                    [t.name, t.summary, t.detail, t.example]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query))
+                    alias == Some(t.name)
+                        || [t.name, t.summary, t.detail, t.example]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&query))
                         || t.functions.iter().any(|name| name.contains(&query))
                 } else {
-                    index || t.name == query
+                    index || t.name == query || alias == Some(t.name)
                 }
             })
             .collect();
@@ -145,13 +186,24 @@ impl Guide {
         });
 
         if topics.is_empty() && functions.is_empty() {
-            let message = format!(
+            let suggestion = ochre_types::spelling_hint(
+                &query,
+                TOPICS
+                    .iter()
+                    .map(|t| t.name)
+                    .chain(ALIASES.iter().map(|(word, _)| *word))
+                    .chain(ochre_vm::stdlib::BUILTIN_NAMES.iter().copied()),
+            );
+            let mut message = format!(
                 "No guide entry for {query:?}. Run ochre guide list or ochre guide --search TEXT."
             );
+            if let Some(name) = suggestion {
+                message.push_str(&format!(" Did you mean `ochre guide {name}`?"));
+            }
             if self.json {
                 println!(
                     "{}",
-                    json!({"schema_version":1,"compiler_version":VERSION,"ok":false,"error":{"code":"not_found","message":message}})
+                    json!({"schema_version":1,"compiler_version":VERSION,"ok":false,"error":{"code":"not_found","message":message,"suggestion":suggestion}})
                 );
             } else {
                 eprintln!("{message}");
@@ -165,7 +217,9 @@ impl Guide {
                 .map(|t| {
                     if detail {
                         let mut entry = json!(t);
-                        if t.name == "targets" { entry["compatibility"] = json!(crate::targets::table()); }
+                        if t.name == "targets" {
+                            entry["compatibility"] = json!(crate::targets::table());
+                        }
                         entry
                     } else {
                         json!({"name":t.name,"summary":t.summary})
@@ -190,7 +244,9 @@ impl Guide {
             for t in topics {
                 if detail {
                     println!("\n{}\n\n{}\n", t.summary, t.detail);
-                    if t.name == "targets" { println!("{}\n", crate::targets::table()); }
+                    if t.name == "targets" {
+                        println!("{}\n", crate::targets::table());
+                    }
                     if let Some(module) = &t.module {
                         println!("{}\n{}\n\nsrc/main.och", module.path, module.source);
                     }

@@ -19,6 +19,8 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 | `ochre guide types` | Records, annotations and inference |
 | `ochre guide errors` | Handling failure and choosing a fallback |
 | `ochre guide strings` | Prefixes, suffixes, Unicode slicing, splitting and joining |
+| `ochre guide arithmetic` | Integer division, remainder and rounding up |
+| `ochre guide sets` | Track membership and ignore repeated IDs while preserving order |
 | `ochre guide collections` | Lists, maps and higher-order operations |
 | `ochre guide json` | Parsing and checking dynamic values |
 | `ochre guide concurrency` | Tasks, channels and the CLI VM |
@@ -29,7 +31,11 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 | `ochre guide read_file` | The signature and usage note for one built-in |
 | `ochre guide --search file` | Matching topic summaries and functions |
 
-Search ignores case and matches substrings in lesson names, summaries, explanations, examples, related function names and built-in notes. Choose either an exact name or a search term. Blank input returns the index.
+Search ignores case and matches substrings in lesson names, summaries, explanations, examples, related function names and built-in notes. Blank input returns the index.
+
+Use familiar terms for direct lookup or search. For example, `ochre guide division` opens arithmetic, `ochre guide struct defaults` opens types and `ochre guide Set` shows membership with a Boolean map. Aliases accept spaces, hyphens or underscores. Use `ochre guide maps` for key-value syntax and `ochre guide map` for the callback function. In JSON, the lesson keeps its canonical name.
+
+An unknown entry still exits 1. If a unique one-edit correction exists, the message suggests a command and `error.suggestion` contains the suggested query. Otherwise that field is null.
 
 The compiler supplies the type names for free functions. The guide uses `_` for a type placeholder and `<dynamic>` for a value that needs checked extraction. These are display conventions. The checker can impose additional requirements, such as matching a channel's message type. See each function's note and use [ochre check --json](check-json.md) for actual calls. Receiver methods and project-defined symbols are outside this index.
 

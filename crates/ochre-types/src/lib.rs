@@ -243,6 +243,7 @@ pub struct SymbolTable {
 }
 
 pub struct TypeChecker {
+    exported_types: HashSet<String>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     functions: HashMap<String, (Vec<Type>, Type)>,
@@ -262,7 +263,11 @@ pub struct TypeChecker {
 }
 
 // Limit work on long identifiers and avoid guessing when two names are equally close.
-fn spelling_hint<'a, T: AsRef<str> + ?Sized + 'a>(name: &str, names: impl Iterator<Item = &'a T>) -> Option<&'a str> {
+/// Return a unique one-edit spelling correction, ignoring short or oversized inputs.
+pub fn spelling_hint<'a, T: AsRef<str> + ?Sized + 'a>(
+    name: &str,
+    names: impl Iterator<Item = &'a T>,
+) -> Option<&'a str> {
     if name.len() > 64 || name.chars().count() < 3 {
         return None;
     }
@@ -296,6 +301,7 @@ fn name_error(
 impl TypeChecker {
     pub fn new() -> Self {
         let mut checker = Self {
+            exported_types: HashSet::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
@@ -812,6 +818,12 @@ impl TypeChecker {
             Type::Result(Box::new(Type::Void), Box::new(Type::Str)),
         ));
 
+        self.exported_types = program.items.iter().filter_map(|item| match item {
+            Item::Struct(s) if s.exported => Some(s.name.clone()),
+            Item::Enum(e) if e.exported => Some(e.name.clone()),
+            _ => None,
+        }).collect();
+
         // Pass 1: register struct & enum names (rejecting duplicates, cross-kind collisions, and reserved built-in types)
         for item in &program.items {
             match item {
@@ -902,7 +914,7 @@ impl TypeChecker {
                             let found = self.check_expr(value);
                             if self.unify(&ty, &found).is_err() {
                                 self.diagnostics.push(Diagnostic::error(
-                                    format!("default for `{}.{}` expects `{ty}`, found `{found}`", s.name, f.name),
+                                    format!("default for `{}.{}` expects `{ty}`, found `{found}`", display_nominal_name(&s.name), f.name),
                                     value.span,
                                 ));
                             }
@@ -913,7 +925,7 @@ impl TypeChecker {
                                 Diagnostic::error(
                                     format!(
                                         "duplicate field `{}` in struct `{}`",
-                                        f.name, s.name
+                                        f.name, display_nominal_name(&s.name)
                                     ),
                                     f.span,
                                 )
@@ -944,7 +956,7 @@ impl TypeChecker {
                                 Diagnostic::error(
                                     format!(
                                         "duplicate variant `{}` in enum `{}`",
-                                        v.name, e.name
+                                        v.name, display_nominal_name(&e.name)
                                     ),
                                     v.span,
                                 )
@@ -1030,7 +1042,7 @@ impl TypeChecker {
                 Item::Impl(imp) => {
                     if !self.structs.contains_key(&imp.target) {
                         self.diagnostics.push(Diagnostic::error(
-                            format!("cannot implement methods for unknown struct `{}`", imp.target),
+                            format!("cannot implement methods for unknown struct `{}`", display_nominal_name(&imp.target)),
                             imp.span,
                         ));
                     }
@@ -1047,13 +1059,13 @@ impl TypeChecker {
                                 Diagnostic::error(
                                     format!(
                                         "duplicate method `{}` on struct `{}`",
-                                        m.name, imp.target
+                                        m.name, display_nominal_name(&imp.target)
                                     ),
                                     m.name_span,
                                 )
                                 .with_related(
                                     prev_span,
-                                    format!("first definition of `{}.{}` is here", imp.target, m.name),
+                                    format!("first definition of `{}.{}` is here", display_nominal_name(&imp.target), m.name),
                                 ),
                             );
                         } else {
@@ -1139,11 +1151,19 @@ impl TypeChecker {
             }
         }
 
-        std::mem::take(&mut self.diagnostics)
+        // Signature registration and body checking can visit the same annotation.
+        // Preserve emission order and distinct labels, help and related locations.
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        let mut seen = HashSet::new();
+        diagnostics.iter().filter(|d| seen.insert(*d)).cloned().collect()
     }
 
     fn infer_signature(&mut self, key: &str, span: Span) {
         if self.inferring.contains(key) {
+            let key = match key.split_once("::") {
+                Some((owner, method)) => format!("{}.{method}", display_nominal_name(owner)),
+                None => display_nominal_name(key).to_owned(),
+            };
             self.diagnostics.push(Diagnostic::error(
                 format!("recursive function `{key}` needs an explicit return type"), span,
             ).with_help("add a return type before `=>`, for example `-> Int`"));
@@ -1199,7 +1219,7 @@ impl TypeChecker {
                 if let Some(&prev_span) = seen_params.get(&p.name) {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            format!("duplicate parameter `{}` in function `{}`", p.name, f.name),
+                            format!("duplicate parameter `{}` in function `{}`", p.name, display_nominal_name(&f.name)),
                             p.span,
                         )
                         .with_related(
@@ -1216,7 +1236,7 @@ impl TypeChecker {
 
         let prev_ctx = self.return_ctx.replace(ReturnContext::Expected {
             ty: ret_ty.clone(),
-            label: format!("function `{}`", f.name),
+            label: format!("function `{}`", display_nominal_name(&f.name)),
         });
         let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
         let prev_breaks = std::mem::take(&mut self.loop_breaks);
@@ -1501,7 +1521,8 @@ impl TypeChecker {
                                         let shown_v = self.resolve(&val_ty);
                                         self.diagnostics.push(Diagnostic::error(
                                             format!(
-                                                "field `{sname}.{field}` has type `{fty}`, found `{shown_v}`"
+                                                "field `{display_sname}.{field}` has type `{fty}`, found `{shown_v}`",
+                                                display_sname = display_nominal_name(&sname),
                                             ),
                                             value.span,
                                         ));
@@ -1516,7 +1537,7 @@ impl TypeChecker {
                                     }
                                 } else {
                                     self.diagnostics.push(name_error(
-                                        format!("struct `{sname}` has no field `{field}`"),
+                                        format!("struct `{}` has no field `{field}`", display_nominal_name(&sname)),
                                         *span,
                                         "E0204", spelling_hint(field, sinfo.fields.keys()),
                                         "check the field names in the struct declaration",
@@ -1865,6 +1886,9 @@ impl TypeChecker {
                 let rt = self.resolve(&rt_raw);
                 let is_short_circuit = matches!(op, BinaryOp::And | BinaryOp::Or);
                 let res_ty = match op {
+                    // Both operands were checked above. Avoid reporting an
+                    // additional arithmetic mismatch for a failed lookup.
+                    _ if !self.diagnostics.is_empty() && (lt == Type::Error || rt == Type::Error) => Type::Error,
                     BinaryOp::Add => {
                         if lt == Type::Str && rt == Type::Str {
                             Type::Str
@@ -1967,8 +1991,9 @@ impl TypeChecker {
                             if expected_non_self != arg_tys.len() {
                                 self.diagnostics.push(Diagnostic::error(
                                     format!(
-                                        "method `{sname}.{field}` expects {expected_non_self} argument(s), found {}",
-                                        arg_tys.len()
+                                        "method `{display_sname}.{field}` expects {expected_non_self} argument(s), found {}",
+                                        arg_tys.len(),
+                                        display_sname = display_nominal_name(sname),
                                     ),
                                     expr.span,
                                 ));
@@ -1990,7 +2015,7 @@ impl TypeChecker {
                             let methods = self.methods.keys().filter(|(owner, _)| owner == sname)
                                 .map(|(_, method)| method);
                             self.diagnostics.push(name_error(
-                                format!("struct `{sname}` has no method `{field}`"),
+                                format!("struct `{}` has no method `{field}`", display_nominal_name(sname)),
                                 callee.span, "E0205", spelling_hint(field, methods),
                                 "check the methods declared for this struct",
                             ));
@@ -2074,7 +2099,7 @@ impl TypeChecker {
                                 return (fty.clone(), ControlFlow::Fallthrough);
                             }
                             self.diagnostics.push(name_error(
-                                format!("struct `{sname}` has no field `{field}`"),
+                                format!("struct `{}` has no field `{field}`", display_nominal_name(&sname)),
                                 expr.span,
                                 "E0204", spelling_hint(field, sinfo.fields.keys()),
                                 "check the field names in the struct declaration",
@@ -2130,9 +2155,10 @@ impl TypeChecker {
                 }
             }
             ExprKind::StructLit { name, fields } => {
+                let shown_name = display_nominal_name(name);
                 let Some(sinfo) = self.structs.get(name).cloned() else {
                     self.diagnostics.push(Diagnostic::error(
-                        format!("unknown struct `{name}`"),
+                        format!("unknown struct `{shown_name}`"),
                         expr.span,
                     ));
                     return (Type::Any, ControlFlow::Fallthrough);
@@ -2145,7 +2171,7 @@ impl TypeChecker {
                     if let Some(&first_span) = seen.get(fname) {
                         self.diagnostics.push(
                             Diagnostic::error(
-                                format!("duplicate field `{fname}` in struct `{name}` initializer"),
+                                format!("duplicate field `{fname}` in struct `{shown_name}` initializer"),
                                 field.name_span,
                             )
                             .with_related(
@@ -2162,14 +2188,14 @@ impl TypeChecker {
                             let shown_f = self.resolve(&fty);
                             self.diagnostics.push(Diagnostic::error(
                                 format!(
-                                    "field `{name}.{fname}` expects `{shown_e}`, found `{shown_f}`"
+                                    "field `{shown_name}.{fname}` expects `{shown_e}`, found `{shown_f}`"
                                 ),
                                 fexpr.span,
                             ));
                         }
                     } else {
                         self.diagnostics.push(name_error(
-                            format!("struct `{name}` has no field `{fname}`"),
+                            format!("struct `{shown_name}` has no field `{fname}`"),
                             field.name_span,
                             "E0204", spelling_hint(fname, sinfo.fields.keys()),
                             "check the field names in the struct declaration",
@@ -2179,7 +2205,7 @@ impl TypeChecker {
                 for req in sinfo.fields.keys() {
                     if !seen.contains_key(req) && !sinfo.defaults.contains(req) {
                         self.diagnostics.push(Diagnostic::error(
-                            format!("missing field `{req}` in struct `{name}`"),
+                            format!("missing field `{req}` in struct `{shown_name}`"),
                             expr.span,
                         ));
                     }
@@ -2193,14 +2219,14 @@ impl TypeChecker {
             } => {
                 let Some(einfo) = self.enums.get(enum_name).cloned() else {
                     self.diagnostics.push(Diagnostic::error(
-                        format!("unknown enum `{enum_name}`"),
+                        format!("unknown enum `{}`", display_nominal_name(enum_name)),
                         expr.span,
                     ));
                     return (Type::Any, ControlFlow::Fallthrough);
                 };
                 let Some(expected_tys) = einfo.variants.get(variant) else {
                     self.diagnostics.push(Diagnostic::error(
-                        format!("enum `{enum_name}` has no variant `{variant}`"),
+                        format!("enum `{}` has no variant `{variant}`", display_nominal_name(enum_name)),
                         expr.span,
                     ));
                     return (Type::Enum(enum_name.clone()), ControlFlow::Fallthrough);
@@ -2208,9 +2234,10 @@ impl TypeChecker {
                 if expected_tys.len() != args.len() {
                     self.diagnostics.push(Diagnostic::error(
                         format!(
-                            "variant `{enum_name}.{variant}` expects {} argument(s), found {}",
+                            "variant `{display_enum_name}.{variant}` expects {} argument(s), found {}",
                             expected_tys.len(),
-                            args.len()
+                            args.len(),
+                            display_enum_name = display_nominal_name(enum_name),
                         ),
                         expr.span,
                     ));
@@ -2220,7 +2247,8 @@ impl TypeChecker {
                         if !et.is_compatible(&at) {
                             self.diagnostics.push(Diagnostic::error(
                                 format!(
-                                    "variant `{enum_name}.{variant}` expects `{et}`, found `{at}`"
+                                    "variant `{display_enum_name}.{variant}` expects `{et}`, found `{at}`",
+                                    display_enum_name = display_nominal_name(enum_name),
                                 ),
                                 arg.span,
                             ));
@@ -2514,9 +2542,10 @@ impl TypeChecker {
                                     if vtys.len() != bindings.len() {
                                         self.diagnostics.push(Diagnostic::error(
                                             format!(
-                                                "variant `{enum_name}.{variant}` has {} field(s), pattern binds {}",
+                                                "variant `{display_enum_name}.{variant}` has {} field(s), pattern binds {}",
                                                 vtys.len(),
-                                                bindings.len()
+                                                bindings.len(),
+                                                display_enum_name = display_nominal_name(enum_name),
                                             ),
                                             arm.pattern.span,
                                         ));
@@ -2526,7 +2555,7 @@ impl TypeChecker {
                                     }
                                 } else {
                                     self.diagnostics.push(Diagnostic::error(
-                                        format!("enum `{enum_name}` has no variant `{variant}`"),
+                                        format!("enum `{}` has no variant `{variant}`", display_nominal_name(enum_name)),
                                         arm.pattern.span,
                                     ));
                                 }
@@ -2601,8 +2630,9 @@ impl TypeChecker {
                                     self.diagnostics.push(
                                         Diagnostic::error(
                                             format!(
-                                                "non-exhaustive `match` on enum `{ename}`: missing {}",
-                                                missing.join(", ")
+                                                "non-exhaustive `match` on enum `{display_ename}`: missing {}",
+                                                missing.join(", "),
+                                                display_ename = display_nominal_name(ename),
                                             ),
                                             expr.span,
                                         )
@@ -3367,13 +3397,18 @@ impl TypeChecker {
                     } else if self.enums.contains_key(other) {
                         Type::Enum(other.to_string())
                     } else {
+                        let local_suffix = format!("#{}", te.span.file_id);
+                        let candidates = self.structs.keys().chain(self.enums.keys())
+                            .filter(|n| !n.contains('#') || self.exported_types.contains(*n)
+                                || n.ends_with(&local_suffix))
+                            .map(|n| display_nominal_name(n).rsplit('.').next().unwrap_or(n));
+                        let hint = spelling_hint(other, ["Int", "Float", "Bool", "Str", "String", "Void"]
+                            .into_iter().chain(candidates));
                         self.diagnostics.push(name_error(
-                            format!("unknown type `{other}`"),
+                            format!("unknown type `{}`", display_nominal_name(other)),
                             te.span,
                             "E0206",
-                            spelling_hint(other, ["Int", "Float", "Bool", "Str", "String", "Void"]
-                                .into_iter().chain(self.structs.keys().chain(self.enums.keys())
-                                    .map(String::as_str).filter(|n| !n.contains('#')))),
+                            hint,
                             "check the type declaration or run `ochre guide types`",
                         ));
                         Type::Any

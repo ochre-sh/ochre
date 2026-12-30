@@ -30,12 +30,15 @@ Keep this workflow possible without a model provider, account, hosted editor or 
    - [x] Add opt-in `ochre check --json` for files and projects. Keep normal output and exit behavior.
    - [x] Return source spans, help, related locations, stable category codes and specific IDs for common binding mistakes.
    - [x] Suggest unambiguous corrections for fields, methods and type names. Forward diagnostic IDs and help to the editor and explain common argument mistakes.
+   - [x] Collapse identical type diagnostics, preserve distinct locations and show module-qualified type names without internal numeric suffixes.
    - [ ] Assign dedicated IDs to remaining diagnostics. Expose expected and actual types, safe edit ranges, applicability and matching guide topics. Test schema compatibility and parity with editor diagnostics.
 2. **Teach the installed language offline.**
    - [x] Add prefix and suffix checks and removal, first-match splitting, Unicode slicing and string joining to the VM and `ochre guide strings`.
    - [x] Implement [`ochre guide`](docs/guide.md) with basics, types, errors, collections, JSON, concurrency, packages, targets and standard library topics. Add search and JSON. Generate signatures from compiler definitions and test every runnable example against the development compiler.
+   - [x] Support guide aliases, typo suggestions and runnable lessons on division and set membership.
    - [ ] Recheck the embedded guide against the packaged release candidate and publish matching web examples.
    - [x] Implement [`ochre show SYMBOL` and `ochre map`](docs/inspect.md) for definitions, signatures, comments, examples, reachable modules, exports, imports and tests. Reuse the compiler symbol table and Edition 2026 linker used by the LSP. Support text and JSON.
+   - [x] Return partial maps with diagnostics when syntax, imports or type errors block normal inspection.
 3. **Make completion reproducible.**
    - [x] Add `ochre check --target vm|native|wasm` using backend capability data. Point to unsupported operations and alternatives before building. Generate a matching compatibility table.
    - [x] Add `ochre verify` and `ochre verify --json` for formatting checks, project and dependency validation, syntax, types, tests, examples and selected targets. Report duration, pass, failure, skip and unsupported states per check. Make required failures return nonzero. Never present skipped work as verified. Keep ordinary verification free of source rewrites.

@@ -418,6 +418,9 @@ impl Parser {
             }
             let stmt = match self.parse_stmt() {
                 Some(s) => s,
+                // Leave the closing brace for this block. Consuming it during
+                // recovery can swallow every declaration following the block.
+                None if self.at(&TokenKind::RBrace) => break,
                 None => {
                     self.synchronize();
                     continue;

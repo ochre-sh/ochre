@@ -172,3 +172,105 @@ fn text_output_lists_locations_and_reports_lookup_failures_on_stderr() {
     assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("ochre map"));
 }
+
+#[test]
+fn broken_module_keeps_reachable_declarations_without_running_or_linking() {
+    let p = Project::new("partial");
+    p.edition("");
+    p.write("main.och", "import \"broken\"\nimport \"other\"\nexit(42)");
+    p.write(
+        "broken.och",
+        "from \"model\" import Parcel\nexport fn bad() { say(1 }",
+    );
+    p.write("model.och", "export struct Parcel { weight: Int }");
+    p.write(
+        "other.och",
+        "export fn keep(x: Int) -> Int { return x }\nfn private() => 0",
+    );
+    let report = p.json(&["map", "--exports"], false);
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["diagnostics"][0]["code"], "E0102");
+    let modules = report["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 4);
+    let signatures: Vec<_> = modules
+        .iter()
+        .flat_map(|m| m["symbols"].as_array().unwrap())
+        .map(|s| s["signature"].as_str().unwrap())
+        .collect();
+    assert!(
+        signatures.contains(&"fn keep(x: Int) -> Int"),
+        "{signatures:?}"
+    );
+    assert!(signatures.iter().any(|s| s.starts_with("struct Parcel")));
+    assert!(!signatures.iter().any(|s| s.contains("private")));
+    assert_eq!(
+        p.json(&["show", "keep"], false)["diagnostics"][0]["code"],
+        "E0102"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_ochre"))
+        .current_dir(&p.0)
+        .arg("map")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("fn keep"));
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("Partial map"));
+}
+
+#[test]
+fn partial_type_map_keeps_distinct_errors_and_readable_imported_names() {
+    let p = Project::new("partial-types");
+    p.edition("");
+    p.write("model.och", "export struct Parcel { weight: Int }");
+    p.write("main.och","from \"model\" import Parcel\nfn broken(p: Parcle) => 1\nfn first(p: Parcel) => p.weigth\nfn second(p: Parcel) => p.weigth");
+    let report = p.json(&["map"], false);
+    assert_eq!(report["partial"], true);
+    let errors = report["diagnostics"].as_array().unwrap();
+    assert_eq!(
+        errors,
+        p.json(&["check"], false)["diagnostics"].as_array().unwrap()
+    );
+    assert_eq!(
+        errors.iter().filter(|d| d["code"] == "E0206").count(),
+        1,
+        "{errors:?}"
+    );
+    assert!(errors.iter().any(|d| d["help"] == "did you mean `Parcel`?"));
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|d| d["message"] == "struct `model.Parcel` has no field `weigth`")
+            .count(),
+        2
+    );
+    assert_eq!(
+        report["modules"][0]["symbols"][0]["signature"],
+        "fn broken(p: Parcle)"
+    );
+    p.write(
+        "main.och",
+        "from \"model\" import Parcel\nfn first(p: Parcel) => p.weight",
+    );
+    let ok = p.json(&["map"], true);
+    assert_eq!(ok["partial"], false);
+    assert_eq!(ok["diagnostics"], json!([]));
+}
+
+#[test]
+fn unclosed_call_keeps_the_next_declaration_and_one_diagnostic() {
+    let p = Project::new("partial-script");
+    p.write("main.och", "fn bad() { say(1 }\nfn after() => 3\n");
+    let report = p.json(&["map", "main.och"], false);
+    assert_eq!(
+        report["diagnostics"].as_array().unwrap().len(),
+        1,
+        "{report}"
+    );
+    assert!(report["modules"][0]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "after"));
+}

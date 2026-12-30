@@ -168,3 +168,26 @@ fn every_lesson_checks_and_runs_with_its_documented_output() {
         }
     }
 }
+
+#[test]
+fn everyday_words_find_lessons_and_typos_suggest_corrections() {
+    for (word, topic) in [
+        ("Set", "sets"),
+        ("integer-division", "arithmetic"),
+        ("struct_defaults", "types"),
+        ("map syntax", "collections"),
+    ] {
+        assert_eq!(guide(&[word])["topics"][0]["name"], topic);
+        assert!(guide(&["--search", word])["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == topic));
+    }
+    assert_eq!(guide(&["struct", "defaults"])["topics"][0]["name"], "types");
+    assert_eq!(guide(&["map"])["functions"][0]["name"], "map");
+    let out = cli().args(["guide", "divison", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["error"]["suggestion"], "division");
+}

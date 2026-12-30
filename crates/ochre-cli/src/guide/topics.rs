@@ -75,6 +75,39 @@ say(parts.join("?"))"#,
     },
     Topic {
         module: None,
+        name: "arithmetic",
+        summary: "Integer division, remainder and rounding up",
+        detail: "Int division with / truncates toward zero. Use % for the remainder. Use a nonzero divisor. For positive sizes and nonnegative counts, round up by adding one block when a remainder exists.",
+        example: r#"fn blocks(count: Int, size: Int) -> Int {
+    let whole = count / size
+    if count % size == 0 {
+        return whole
+    }
+    return whole + 1
+}
+say(-7 / 3)
+say(7 % 3)
+say(blocks(11, 5))"#,
+        stdout: "-2\n1\n3\n",
+        functions: &[],
+    },
+    Topic {
+        module: None,
+        name: "sets",
+        summary: "Track membership and remove duplicates with a map",
+        detail: "Use Map<Str, Bool> as a set of IDs. The empty map literal is #{}. Use contains to check for a key. Iterate the original list to keep first-seen order.",
+        example: r#"var seen: Map<Str, Bool> = #{}
+for id in ["b", "a", "b"] {
+    if !seen.contains(id) {
+        seen[id] = true
+        say(id)
+    }
+}"#,
+        stdout: "b\na\n",
+        functions: &["contains", "keys"],
+    },
+    Topic {
+        module: None,
         name: "collections",
         summary: "Transform lists and look up map entries",
         detail: "Lists and maps use copy-on-write values. Editing a copy preserves the original.\nChain methods with a leading dot. Use parentheses for callbacks with multiple parameters.",
