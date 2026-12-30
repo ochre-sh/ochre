@@ -1,0 +1,72 @@
+name: Candidate validation
+on:
+  push:
+    branches: [validation/alpha9]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7be48da9c69eb7c45fb48ddd970293080a617e72
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }} -p ochre-cli
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        run: |
+          tar -czf ochre-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release ochre
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/${{ matrix.target }}/release/ochre.exe -DestinationPath ochre-${{ matrix.target }}.zip
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ochre-${{ matrix.target }}
+          path: ochre-${{ matrix.target }}.${{ matrix.archive }}
+
+
+      - name: Check packaged CLI
+        shell: bash
+        run: |
+          set -eu
+          mkdir unpacked
+          if [[ "${{ matrix.archive }}" == zip ]]; then
+            unzip ochre-*.zip -d unpacked
+            cli="$PWD/unpacked/ochre.exe"
+          else
+            tar xzf ochre-*.tar.gz -C unpacked
+            cli="$PWD/unpacked/ochre"
+          fi
+          "$cli" build-info --json | tee identity.json
+          grep 7be48da9c69eb7c45fb48ddd970293080a617e72 identity.json
+          grep '0.1.0-alpha.9' identity.json
+          "$cli" init parcel
+          cd parcel
+          printf 'say(42)\n' > src/main.och
+          "$cli" fmt --write src/main.och
+          "$cli" run | grep -x '42'
+          "$cli" verify
