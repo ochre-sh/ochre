@@ -54,6 +54,7 @@ Keep this workflow possible without a model provider, account, hosted editor or 
    - [x] Compare [bug diagnosis from symptom reports](benchmarks/trials/pilot-04/README.md) with and without kit instructions.
    - [x] Rerun the [same diagnosis tasks](benchmarks/trials/pilot-05/README.md) after adding string operations and diagnostic hints.
    - [x] Compare [compiler recovery, ambiguous requirements and a five-module feature](benchmarks/trials/pilot-06/README.md) with and without kit instructions.
+   - [x] [Repeat the parcel comparison](benchmarks/trials/pilot-07/README.md) after improving partial maps, diagnostics and offline discovery.
    - [ ] Expand the timing corpus and profile bottlenecks before optimizing.
 
 **Release gate** — In a clean project with no web access and dependencies available, a human and an unfamiliar agent can each find an API, complete a small program, repair a supplied error, run verification and identify an unsupported target. Run the workspace suite, representative application fixtures, platform smoke checks and documentation examples against the same candidate. Record the compiler revision, release assets and outstanding limitations.
