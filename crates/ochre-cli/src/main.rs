@@ -1,3 +1,6 @@
+// Use fallible CLI output macros in every command module.
+#[macro_use]
+mod output;
 mod bench;
 mod agent;
 mod targets;
@@ -152,6 +155,11 @@ enum CacheCommands {
 }
 
 fn main() -> ExitCode {
+    let status = run_cli();
+    if output::failed() { ExitCode::FAILURE } else { status }
+}
+
+fn run_cli() -> ExitCode {
     use ochre_project::{packages, Project};
     let project=||Project::find(Path::new("."));
     let report=|r:Result<String,String>|match r {
