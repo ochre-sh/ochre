@@ -1,6 +1,6 @@
 # OchreBench v1
 
-OchreBench grades small programming tasks and measures the installed toolchain separately. The [first Linux report](baseline-linux.json) contains **40 passing reference checks** and five rejected starters. These are controls for the grader. The [first blinded pilot](trials/pilot-01/README.md) records ten separate agent submissions. The [paired Agent Kit pilot](trials/pilot-02/README.md) compares twenty fresh sessions on five harder tasks. The [repository pilot](trials/pilot-03/README.md) measures feature work and regression tests in two existing applications. The [diagnosis pilot](trials/pilot-04/README.md) uses symptom reports for four pre-existing bugs.
+OchreBench grades small programming tasks and measures the installed toolchain separately. The [first Linux report](baseline-linux.json) contains **40 passing reference checks** and five rejected starters. These are controls for the grader. The [first blinded pilot](trials/pilot-01/README.md) records ten separate agent submissions. The [paired Agent Kit pilot](trials/pilot-02/README.md) compares twenty fresh sessions on five harder tasks. The [repository pilot](trials/pilot-03/README.md) measures feature work and regression tests in two existing applications. The [diagnosis pilot](trials/pilot-04/README.md) uses symptom reports for four pre-existing bugs. The [diagnosis rerun](trials/pilot-05/README.md) compares fresh sessions on those reports after the string and diagnostic changes.
 
 ## Run from the CLI
 
