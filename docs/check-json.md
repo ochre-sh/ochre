@@ -1,6 +1,6 @@
 # Machine-readable checks · Schema 1
 
-This is an alpha.9 development feature. The workspace still reports its alpha.8 package version. Use `ochre build-info` to identify the source revision and `ochre check --help` to discover support for `--json`.
+Use `ochre build-info` to identify the source revision and `ochre check --help` to discover support for `--json`.
 
 From a checkout, run a check without installing the development build globally.
 
@@ -15,7 +15,7 @@ With a development binary on your path, use `ochre check --json main.och` for a 
 For a valid invocation, read one JSON object from standard output even when the command fails. Exit 0 means success and an empty diagnostics array. Exit 1 means a failed check. Invalid CLI arguments, help and version requests use the CLI parser's normal output outside this protocol. Treat a missing or invalid report as a tool failure.
 
 ```json
-{"schema_version":1,"compiler_version":"0.1.0-alpha.8","ok":true,"diagnostics":[]}
+{"schema_version":1,"compiler_version":"0.1.0-alpha.9","ok":true,"diagnostics":[]}
 ```
 
 For a file named `main.och` containing `say(missing)`, the report looks like this, formatted for reading.
@@ -23,7 +23,7 @@ For a file named `main.och` containing `say(missing)`, the report looks like thi
 ```json
 {
   "schema_version": 1,
-  "compiler_version": "0.1.0-alpha.8",
+  "compiler_version": "0.1.0-alpha.9",
   "ok": false,
   "diagnostics": [
     {

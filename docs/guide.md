@@ -77,7 +77,7 @@ Start with `ochre guide --json` for the index. Ask for a single function when yo
 ```json
 {
   "schema_version": 1,
-  "compiler_version": "0.1.0-alpha.8",
+  "compiler_version": "0.1.0-alpha.9",
   "ok": true,
   "topics": [],
   "functions": [
@@ -91,7 +91,7 @@ Start with `ochre guide --json` for the index. Ask for a single function when yo
 }
 ```
 
-The package version stays at alpha.8 during early development. Use `ochre build-info` for the source revision.
+Use `ochre build-info` for the source revision.
 
 - A successful invocation exits 0. With `--json`, stdout contains one schema 1 object. Index and search topics have `name` and `summary`.
 - A lesson adds `detail`, `example`, expected `stdout` and a list of related function names. Full signatures appear in the top-level `functions` array. The example is source text. The guide never evaluates it.

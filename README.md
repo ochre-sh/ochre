@@ -1,10 +1,12 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Packages:** https://packages.ochrelang.org · **Status:** `v0.1.0-alpha.8`
+> **Website & Live Playground:** https://ochrelang.org · **Packages:** https://packages.ochrelang.org · **Published:** `v0.1.0-alpha.8`
 
 **Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
-Alpha.9 development builds include the [Ochre Agent Kit](docs/agent-kit.md), [offline guide](docs/guide.md), [JSON diagnostics](docs/check-json.md), [verification](docs/verify.md) and [project inspection with `ochre map`, `ochre show` and `ochre context`](docs/inspect.md). Run [OchreBench](benchmarks/README.md) with `ochre bench` or follow the [roadmap for humans and agents](ROADMAP.md).
+The **alpha.9 release candidate** is available from this branch with `cargo build --release --locked -p ochre-cli`. Check `target/release/ochre build-info` for the source revision. The installation commands below still target the published version.
+
+The candidate includes the [Ochre Agent Kit](docs/agent-kit.md), [offline guide](docs/guide.md), [JSON diagnostics](docs/check-json.md), [verification](docs/verify.md) and [project inspection with `ochre map`, `ochre show` and `ochre context`](docs/inspect.md). Run [OchreBench](benchmarks/README.md) with `ochre bench` or follow the [roadmap for humans and agents](ROADMAP.md).
 
 See the [alpha.8 syntax and migration guide](ALPHA8.md) and [package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and the public registry workflow.
 

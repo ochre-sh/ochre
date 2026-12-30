@@ -6,6 +6,14 @@ The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased**
 
 ## [Unreleased]
 
+### Alpha.9 release candidate
+
+- Explore projects offline with `ochre map`, `ochre show` and `ochre context`. Partial maps retain reachable declarations when analysis fails. Context uses lexical caller matches and a configurable estimate of the token budget.
+- Diagnose recoverable syntax and type errors together with `ochre check --json`. Use `ochre verify` and target checks for the VM, native compiler and browser.
+- Discover runnable lessons, functions and built-in methods with `ochre guide`. Generate project instructions with `ochre agent init` and run local benchmark controls with `ochre bench`.
+- Split text once, slice Unicode scalars, check and remove prefixes and suffixes, and join lists of strings. See [string examples](docs/guide.md#working-with-strings). The native backend still supports a subset of the language.
+- Handle closed output pipes without a CLI panic and show readable module names, spelling suggestions and diagnostic codes in editor feedback.
+
 ### Fixed
 
 - **Void return semantics** (refs #18):

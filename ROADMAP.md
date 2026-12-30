@@ -4,7 +4,7 @@
 
 A person should be able to use Ochre before they know its syntax. An agent should be able to learn the installed language, modify a project, and show evidence that the result works. The person should be able to read the code, challenge the result, and take over at any point.
 
-**Status** — Alpha.8 is the release baseline. Alpha.9 development is underway. Checked items describe work on the development branch. Unchecked items, command examples and language extensions are proposals. Release gates determine the sequence. There are no promised dates or measured speedups here.
+**Status** — Alpha.8 is the release baseline. Alpha.9 is in release candidate validation. Checked items describe work on the development branch. Unchecked items, command examples and language extensions are proposals. Release gates determine the sequence. There are no promised dates or measured speedups here.
 
 ## How to judge the direction
 

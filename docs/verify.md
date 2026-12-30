@@ -1,6 +1,6 @@
 # Compatibility and verification
 
-Use a development build of Ochre from this branch. The package version stays at alpha.8 until release.
+Use the alpha.9 candidate from this branch. Check the revision with `ochre build-info`.
 
 ```sh
 ochre guide targets
