@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7be48da9c69eb7c45fb48ddd970293080a617e72
+          ref: e27229d4eba90d157bb8bc4dd91b036a3bb456a3
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -62,7 +62,7 @@ jobs:
             cli="$PWD/unpacked/ochre"
           fi
           "$cli" build-info --json | tee identity.json
-          grep 7be48da9c69eb7c45fb48ddd970293080a617e72 identity.json
+          grep e27229d4eba90d157bb8bc4dd91b036a3bb456a3 identity.json
           grep '0.1.0-alpha.9' identity.json
           "$cli" init parcel
           cd parcel
