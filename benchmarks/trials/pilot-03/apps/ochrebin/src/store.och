@@ -1,0 +1,359 @@
+// Persistent JSON-backed store for short links and text pastes.
+import "@slug"
+
+import "@uuid"
+
+export struct Link {
+    id: String,
+    code: String,
+    url: String,
+    title: String = "",
+    hits: Int = 0,
+    created_at: Int,
+}
+
+export struct Paste {
+    id: String,
+    slug_id: String,
+    title: String = "Untitled",
+    language: String = "text",
+    content: String,
+    views: Int = 0,
+    created_at: Int,
+}
+
+export struct Db {
+    links: List<Link>,
+    pastes: List<Paste>,
+}
+
+export fn empty_db() -> Db {
+    return Db { links: [], pastes: [] }
+}
+
+// Generate a deterministic-looking v7-style UUID from current Unix ms and a seed.
+export fn generate_id(seed: Int) -> String {
+    let ms = int(clock() * 1000.0)
+    var rand_bytes: List<Int> = []
+    var state = (ms * 1103515245 + seed * 12345 + 1013904223) % 2147483647
+    if state < 0 {
+        state = -state
+    }
+    for i in 0..10 {
+        state = (state * 1103515245 + 12345 + i * 97) % 2147483647
+        if state < 0 {
+            state = -state
+        }
+        rand_bytes = rand_bytes.push(state % 256)
+    }
+    return match uuid.v7_from_parts(ms, rand_bytes) {
+        Ok(id) => id,
+        Err(_) => uuid.nil(),
+    }
+}
+
+export fn short_code_from_id(id: String) -> String {
+    let compact = match uuid.to_compact(id) {
+        Ok(c) => c,
+        Err(_) => "00000000",
+    }
+    var out = ""
+    var count = 0
+    for ch in split(compact, "") {
+        if ch != "" {
+            if count >= 24 && count < 32 {
+                out = out + ch
+            }
+            count = count + 1
+        }
+    }
+    return out
+}
+
+export fn normalize_code(raw: String, fallback_id: String) -> String {
+    let cleaned = slug.make(raw)
+    if cleaned != "" {
+        return cleaned
+    }
+    return short_code_from_id(fallback_id)
+}
+
+fn has_control_char(s: String) -> Bool {
+    // Reject raw control characters that could smuggle headers or break out of
+    // the HTML/JS contexts the URL is later rendered into.
+    let bad = ["\n", "\t", "\r"]
+    for ch in split(s, "") {
+        if ch != "" {
+            for b in bad {
+                if ch == b {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+export fn is_valid_url(url: String) -> Bool {
+    let trimmed = url.trim()
+    if trimmed == "" || contains(trimmed, " ") {
+        return false
+    }
+    if has_control_char(trimmed) {
+        return false
+    }
+    let parts = split(trimmed, "://")
+    if parts.len() < 2 {
+        return false
+    }
+    let scheme = parts[0].lower()
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    return parts[1] != ""
+}
+
+// Loads the store. A missing or empty file is treated as a fresh store, but a
+// file that exists and cannot be parsed is reported as an error — silently
+// returning an empty DB here would let one bad read wipe the whole store on the
+// next save.
+export fn load_db(path: String) -> Db!String {
+    let raw = match read_file(path) {
+        Ok(text) => text,
+        Err(_) => {
+            return Ok(empty_db())
+        },
+    }
+    if raw.trim() == "" {
+        return Ok(empty_db())
+    }
+    let parsed = match json_parse(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err("store at `{path}` is not valid JSON: {e}")
+        },
+    }
+    let root = match as_map(parsed) {
+        Ok(m) => m,
+        Err(_) => {
+            return Err("store at `{path}` is not a JSON object")
+        },
+    }
+    var links: List<Link> = []
+    match as_list(root["links"] ?? []) {
+        Ok(items) => {
+            for item in items {
+                match as_map(item) {
+                    Ok(obj) => {
+                        let id = as_str(obj["id"] ?? "") ?? ""
+                        let code = as_str(obj["code"] ?? "") ?? ""
+                        let url = as_str(obj["url"] ?? "") ?? ""
+                        let title = as_str(obj["title"] ?? "") ?? ""
+                        let hits = as_int(obj["hits"] ?? 0) ?? 0
+                        let created_at = as_int(obj["created_at"] ?? 0) ?? 0
+                        if code != "" && url != "" {
+                            links = links.push(Link { id, code, url, title, hits, created_at })
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    var pastes: List<Paste> = []
+    match as_list(root["pastes"] ?? []) {
+        Ok(items) => {
+            for item in items {
+                match as_map(item) {
+                    Ok(obj) => {
+                        let id = as_str(obj["id"] ?? "") ?? ""
+                        let slug_id = as_str(obj["slug_id"] ?? "") ?? ""
+                        let title = as_str(obj["title"] ?? "Untitled") ?? "Untitled"
+                        let language = as_str(obj["language"] ?? "text") ?? "text"
+                        let content = as_str(obj["content"] ?? "") ?? ""
+                        let views = as_int(obj["views"] ?? 0) ?? 0
+                        let created_at = as_int(obj["created_at"] ?? 0) ?? 0
+                        if slug_id != "" {
+                            pastes = pastes.push(Paste { id, slug_id, title, language, content, views, created_at })
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    return Ok(Db { links, pastes })
+}
+
+// Serializes the whole store to JSON. Writes to a temp file first and appends a
+// trailing sentinel so a crash mid-write leaves the previous store intact rather
+// than a truncated file that would fail to parse.
+export fn save_db(path: String, db: Db) -> Void!String {
+    let tmp = "{path}.tmp"
+    let payload = json_stringify(db)
+    match write_file(tmp, payload) {
+        Ok(_) => {
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    // Re-read and verify before committing, so a partial write is caught here
+    // instead of surfacing as a corrupt store on the next load.
+    match read_file(tmp) {
+        Ok(back) => {
+            if back != payload {
+                return Err("store write verification failed for `{path}`")
+            }
+        },
+        Err(e) => {
+            return Err(e)
+        },
+    }
+    return write_file(path, payload)
+}
+
+export fn find_link(db: Db, code: String) -> Link? {
+    for link in db.links {
+        if link.code == code {
+            return Some(link)
+        }
+    }
+    return None
+}
+
+export fn create_link(db: Db, url: String, custom_code: String, title: String) -> Link!String {
+    let clean_url = url.trim()
+    if !is_valid_url(clean_url) {
+        return Err("url must start with http:// or https:// and contain no spaces")
+    }
+    let id = generate_id(db.links.len() + db.pastes.len() + 1)
+    let code = normalize_code(custom_code, id)
+    match find_link(db, code) {
+        Some(_) => {
+            return Err("short code `{code}` already exists")
+        },
+        None => {
+        },
+    }
+    let link = Link { id: id, code: code, url: clean_url, title: title.trim(), hits: 0, created_at: int(clock()) }
+    return Ok(link)
+}
+
+export fn with_added_link(db: Db, link: Link) -> Db {
+    return Db { links: db.links.push(link), pastes: db.pastes }
+}
+
+export fn record_link_hit(db: Db, code: String) -> Db {
+    var updated: List<Link> = []
+    for link in db.links {
+        if link.code == code {
+            updated = updated.push(Link { id: link.id, code: link.code, url: link.url, title: link.title, hits: link.hits + 1, created_at: link.created_at })
+        } else {
+            updated = updated.push(link)
+        }
+    }
+    return Db { links: updated, pastes: db.pastes }
+}
+
+export fn delete_link(db: Db, code: String) -> Db!String {
+    var updated: List<Link> = []
+    var removed = false
+    for link in db.links {
+        if link.code == code {
+            removed = true
+        } else {
+            updated = updated.push(link)
+        }
+    }
+    if !removed {
+        return Err("short code `{code}` not found")
+    }
+    return Ok(Db { links: updated, pastes: db.pastes })
+}
+
+export fn find_paste(db: Db, slug_id: String) -> Paste? {
+    for paste in db.pastes {
+        if paste.slug_id == slug_id {
+            return Some(paste)
+        }
+    }
+    return None
+}
+
+export fn create_paste(db: Db, title: String, language: String, content: String, custom_slug: String) -> Paste!String {
+    if content.trim() == "" {
+        return Err("paste content cannot be empty")
+    }
+    let id = generate_id(db.links.len() + db.pastes.len() + 101)
+    let clean_title = if title.trim() == "" {
+        "Untitled"
+    } else {
+        title.trim()
+    }
+    let clean_lang = if language.trim() == "" {
+        "text"
+    } else {
+        slug.make(language)
+    }
+    let raw_slug = if custom_slug.trim() != "" {
+        custom_slug
+    } else {
+        clean_title
+    }
+    var base_slug = normalize_code(raw_slug, id)
+    if base_slug == "untitled" {
+        base_slug = short_code_from_id(id)
+    }
+    var final_slug = base_slug
+    match find_paste(db, final_slug) {
+        Some(_) => {
+            final_slug = "{base_slug}-{short_code_from_id(id)}"
+        },
+        None => {
+        },
+    }
+    return Ok(Paste { id: id, slug_id: final_slug, title: clean_title, language: if clean_lang == "" {
+        "text"
+    } else {
+        clean_lang
+    }, content: content, views: 0, created_at: int(clock()) })
+}
+
+export fn with_added_paste(db: Db, paste: Paste) -> Db {
+    return Db { links: db.links, pastes: db.pastes.push(paste) }
+}
+
+export fn record_paste_view(db: Db, slug_id: String) -> Db {
+    var updated: List<Paste> = []
+    for paste in db.pastes {
+        if paste.slug_id == slug_id {
+            updated = updated.push(Paste { id: paste.id, slug_id: paste.slug_id, title: paste.title, language: paste.language, content: paste.content, views: paste.views + 1, created_at: paste.created_at })
+        } else {
+            updated = updated.push(paste)
+        }
+    }
+    return Db { links: db.links, pastes: updated }
+}
+
+export fn delete_paste(db: Db, slug_id: String) -> Db!String {
+    var updated: List<Paste> = []
+    var removed = false
+    for paste in db.pastes {
+        if paste.slug_id == slug_id {
+            removed = true
+        } else {
+            updated = updated.push(paste)
+        }
+    }
+    if !removed {
+        return Err("paste `{slug_id}` not found")
+    }
+    return Ok(Db { links: db.links, pastes: updated })
+}

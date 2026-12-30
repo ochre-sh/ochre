@@ -1,0 +1,198 @@
+// Ochrebin — File-backed URL Shortener & Paste JSON HTTP API
+from "routes" import route_request
+
+from "store" import empty_db, is_valid_url, create_link, with_added_link, record_link_hit, find_link, delete_link, create_paste, with_added_paste, record_paste_view, find_paste, save_db, load_db
+
+fn db_path() -> String {
+    return env("OCHREBIN_DB") ?? "ochrebin.json"
+}
+
+fn server_port() -> Int {
+    let raw = env("OCHREBIN_PORT") ?? "18780"
+    return match parse_int(raw) {
+        Ok(p) => if p >= 1 && p <= 65535 {
+            p
+        } else {
+            18780
+        },
+        Err(_) => 18780,
+    }
+}
+
+fn base_url() -> String {
+    let custom = env("OCHREBIN_BASE_URL") ?? ""
+    if custom != "" {
+        return custom
+    }
+    return "http://127.0.0.1:{server_port()}"
+}
+
+fn handle(req: Map<String, String>) -> Map<String, String> {
+    return route_request(db_path(), base_url(), req)
+}
+
+fn main() {
+    let port = server_port()
+    let path = db_path()
+    let url = base_url()
+    say("Ochrebin running at {url} (store: {path})")
+    say("Open {url} in your browser to shorten URLs!")
+    match http_serve(port, handle) {
+        Ok(_) => say("Ochrebin stopped"),
+        Err(err) => {
+            eprintln("Failed to start server: {err}")
+            exit(1)
+        },
+    }
+}
+
+test "url validation accepts http/https and rejects invalid urls" {
+    assert(is_valid_url("https://ochrelang.org/docs"))
+    assert(is_valid_url("http://127.0.0.1:8080/test"))
+    assert(!is_valid_url("ftp://example.com"))
+    assert(!is_valid_url("not a url"))
+    assert(!is_valid_url("https://example.com/has space"))
+}
+
+test "create, hit, and delete short links" {
+    var db = empty_db()
+    let link = match create_link(db, "https://ochrelang.org/docs", "Ochre Docs!", "Docs") {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(link.code == "ochre-docs")
+    assert(link.hits == 0)
+    db = with_added_link(db, link)
+    // Duplicate custom code should fail
+    match create_link(db, "https://example.com", "ochre-docs", "Dup") {
+        Ok(_) => assert(false),
+        Err(msg) => assert(contains(msg, "already exists")),
+    }
+    db = record_link_hit(db, "ochre-docs")
+    match find_link(db, "ochre-docs") {
+        Some(found) => assert(found.hits == 1),
+        None => assert(false),
+    }
+    match delete_link(db, "ochre-docs") {
+        Ok(after) => assert(after.links.len() == 0),
+        Err(_) => assert(false),
+    }
+}
+
+test "create paste with automatic slug and view tracking" {
+    var db = empty_db()
+    let paste = match create_paste(db, "Hello Ochre!", "ochre", "say(\"hi\")", "") {
+        Ok(p) => p,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(paste.slug_id == "hello-ochre")
+    assert(paste.language == "ochre")
+    db = with_added_paste(db, paste)
+    db = record_paste_view(db, "hello-ochre")
+    match find_paste(db, "hello-ochre") {
+        Some(found) => assert(found.views == 1),
+        None => assert(false),
+    }
+}
+
+test "http routes round-trip links and pastes through file store" {
+    let tmp = "/tmp/ochrebin_test_store.json"
+    let base = "http://127.0.0.1:18780"
+    let _ = save_db(tmp, empty_db())
+    let home = route_request(tmp, base, #{"method": "GET", "path": "/", "body": ""})
+    assert((home["status"] ?? "") == "200")
+    assert(contains(home["content_type"] ?? "", "text/html"))
+    let health = route_request(tmp, base, #{"method": "GET", "path": "/health", "body": ""})
+    assert((health["status"] ?? "") == "200")
+    let created_link = route_request(tmp, base, #{"method": "POST", "path": "/links", "body": json_stringify(#{"url": "https://ochrelang.org", "code": "Ochre Home", "title": "Home"})})
+    assert((created_link["status"] ?? "") == "201")
+    assert(contains(created_link["body"] ?? "", "\"short_url\":\"http://127.0.0.1:18780/go/ochre-home\""))
+    let resolved = route_request(tmp, base, #{"method": "GET", "path": "/go/ochre-home?format=json", "body": ""})
+    assert((resolved["status"] ?? "") == "200")
+    assert(contains(resolved["body"] ?? "", "\"hits\":1"))
+    let redirect = route_request(tmp, base, #{"method": "GET", "path": "/go/ochre-home", "body": ""})
+    assert((redirect["status"] ?? "") == "200")
+    assert(contains(redirect["body"] ?? "", "https://ochrelang.org"))
+    let created_paste = route_request(tmp, base, #{"method": "POST", "path": "/pastes", "body": json_stringify(#{"title": "Snippet", "language": "ochre", "content": "let x = 42"})})
+    assert((created_paste["status"] ?? "") == "201")
+    let raw_paste = route_request(tmp, base, #{"method": "GET", "path": "/pastes/snippet/raw", "body": ""})
+    assert((raw_paste["status"] ?? "") == "200")
+    assert((raw_paste["body"] ?? "") == "let x = 42")
+    let loaded = match load_db(tmp) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(loaded.links.len() == 1)
+    assert(loaded.pastes.len() == 1)
+}
+
+test "redirect page cannot be broken out of with a script-closing url" {
+    let tmp = "/tmp/ochrebin_test_xss.json"
+    let base = "http://127.0.0.1:18780"
+    let _ = save_db(tmp, empty_db())
+    let payload = "https://example.com/</script><svg/onload=alert(1)>"
+    let created = route_request(tmp, base, #{"method": "POST", "path": "/links", "body": json_stringify(#{"url": payload, "code": "xss"})})
+    assert((created["status"] ?? "") == "201")
+    let redirect = route_request(tmp, base, #{"method": "GET", "path": "/go/xss", "body": ""})
+    let html = redirect["body"] ?? ""
+    // The raw closing tag must never appear inside the inline script.
+    assert(!contains(html, "</script><svg"))
+    assert(contains(html, "\\u003c/script\\u003e"))
+}
+
+test "concurrent writes are serialized instead of clobbering each other" {
+    let tmp = "/tmp/ochrebin_test_concurrency.json"
+    let base = "http://127.0.0.1:18780"
+    let _ = save_db(tmp, empty_db())
+    var tasks = []
+    for i in 0..20 {
+        let code = "c{i}"
+        let t = spawn {
+            let _ = route_request(tmp, base, #{"method": "POST", "path": "/links", "body": json_stringify(#{"url": "https://example.com/{code}", "code": code})})
+        }
+        tasks = tasks.push(t)
+    }
+    for t in tasks {
+        join(t)
+    }
+    let loaded = match load_db(tmp) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(loaded.links.len() == 20)
+}
+
+test "a corrupt store is reported rather than silently reset" {
+    let tmp = "/tmp/ochrebin_test_corrupt.json"
+    // Deliberately not a `{`: a literal brace inside a string is parsed as an
+    // interpolation, so a JSON-looking fragment here would not compile.
+    let _ = write_file(tmp, "this is not json at all")
+    match load_db(tmp) {
+        Ok(_) => assert(false),
+        Err(_) => {
+        },
+    }
+    // A missing file is still treated as a fresh store.
+    match load_db("/tmp/ochrebin_test_missing.json") {
+        Ok(db) => assert(db.links.len() == 0),
+        Err(_) => assert(false),
+    }
+}
+
+test "urls with control characters are rejected" {
+    assert(!is_valid_url("https://example.com/\nx"))
+    assert(!is_valid_url("https://example.com/\tx"))
+    assert(is_valid_url("https://example.com/ok"))
+}

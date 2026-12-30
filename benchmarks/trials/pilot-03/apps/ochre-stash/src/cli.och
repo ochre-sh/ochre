@@ -1,0 +1,442 @@
+// CLI argument parsing, command dispatch, and terminal formatting for ochre-stash.
+from "store" import Snippet, Stash, load_stash, save_stash, add_snippet, with_added_snippet, find_snippet, delete_snippet, set_pinned, filter_snippets, search_snippets, count_tags, join_tags
+
+export struct CliResult {
+    exit_code: Int,
+    output: String,
+    is_error: Bool,
+}
+
+fn ok_out(text: String) -> CliResult {
+    return CliResult { exit_code: 0, output: text, is_error: false }
+}
+
+fn err_out(text: String) -> CliResult {
+    return CliResult { exit_code: 1, output: "error: {text}", is_error: true }
+}
+
+fn pad_right(s: String, width: Int) -> String {
+    var out = s
+    var len = s.len()
+    while len < width {
+        out = out + " "
+        len = len + 1
+    }
+    return out
+}
+
+fn repeat_str(ch: String, count: Int) -> String {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+fn first_line_preview(content: String, max_len: Int) -> String {
+    let lines = split(content, "\n")
+    let raw = if lines.len() > 0 {
+        lines[0].trim()
+    } else {
+        ""
+    }
+    if raw.len() <= max_len {
+        return raw
+    }
+    var out = ""
+    var idx = 0
+    for ch in split(raw, "") {
+        if ch != "" {
+            if idx < max_len - 1 {
+                out = out + ch
+            }
+            idx = idx + 1
+        }
+    }
+    return out + "..."
+}
+
+fn format_table(snippets: List<Snippet>) -> String {
+    if snippets.len() == 0 {
+        return "No snippets found. Add one with: ochre-stash add \"Title\" --lang bash --code \"echo hi\""
+    }
+    var slug_w = 4
+    var lang_w = 4
+    var title_w = 5
+    for s in snippets {
+        let sl = s.slug_id.len() + if s.pinned {
+            2
+        } else {
+            0
+        }
+        if sl > slug_w {
+            slug_w = sl
+        }
+        if s.language.len() > lang_w {
+            lang_w = s.language.len()
+        }
+        if s.title.len() > title_w {
+            title_w = s.title.len()
+        }
+    }
+    if title_w > 34 {
+        title_w = 34
+    }
+    var out = pad_right("SLUG", slug_w + 2) + pad_right("LANG", lang_w + 2) + pad_right("TITLE", title_w + 2) + "TAGS\n"
+    out = out + repeat_str("-", slug_w + lang_w + title_w + 18) + "\n"
+    for s in snippets {
+        let slug_col = if s.pinned {
+            "* " + s.slug_id
+        } else {
+            s.slug_id
+        }
+        let title_col = first_line_preview(s.title, title_w)
+        let tags_col = if s.tags.len() > 0 {
+            join_tags(s.tags)
+        } else {
+            "-"
+        }
+        out = out + pad_right(slug_col, slug_w + 2) + pad_right(s.language, lang_w + 2) + pad_right(title_col, title_w + 2) + tags_col + "\n"
+    }
+    out = out + "\n{snippets.len()} snippet(s) (* = pinned)"
+    return out
+}
+
+fn format_snippet_detail(s: Snippet, raw_only: Bool) -> String {
+    if raw_only {
+        return s.content
+    }
+    let pin_badge = if s.pinned {
+        " [pinned]"
+    } else {
+        ""
+    }
+    let tags_str = if s.tags.len() > 0 {
+        join_tags(s.tags)
+    } else {
+        "(none)"
+    }
+    var out = "{s.title}{pin_badge}\n"
+    out = out + "slug: {s.slug_id} | lang: {s.language} | tags: {tags_str}\n"
+    out = out + repeat_str("-", 56) + "\n"
+    out = out + s.content
+    return out
+}
+
+fn format_markdown_export(snippets: List<Snippet>) -> String {
+    var out = "# Ochre Stash Export\n\n"
+    if snippets.len() == 0 {
+        return out + "_No snippets saved._\n"
+    }
+    for s in snippets {
+        let pin = if s.pinned {
+            " [pinned]"
+        } else {
+            ""
+        }
+        out = out + "## {s.title}{pin}\n\n"
+        let tags_str = if s.tags.len() > 0 {
+            join_tags(s.tags)
+        } else {
+            "none"
+        }
+        out = out + "- **Slug:** `{s.slug_id}`\n"
+        out = out + "- **Language:** `{s.language}`\n"
+        out = out + "- **Tags:** {tags_str}\n\n"
+        let fence = repeat_str("~", 3)
+        out = out + fence + s.language + "\n" + s.content + "\n" + fence + "\n\n"
+    }
+    return out
+}
+
+export fn help_text() -> String {
+    var out = "ochre-stash — Fast terminal code snippet & note manager\n\n"
+    out = out + "USAGE:\n"
+    out = out + "  ochre-stash <command> [args] [flags]\n\n"
+    out = out + "COMMANDS:\n"
+    out = out + "  add <title> --code <text> [--lang <l>] [--tags a,b] [--pin]\n"
+    out = out + "  add <title> --file <path> [--lang <l>] [--tags a,b] [--pin]\n"
+    out = out + "  list [--tag <t>] [--lang <l>] [--pinned]\n"
+    out = out + "  show <slug> [--raw]\n"
+    out = out + "  search <query>\n"
+    out = out + "  pin <slug> / unpin <slug>\n"
+    out = out + "  rm <slug>\n"
+    out = out + "  tags\n"
+    out = out + "  export [--md | --json]\n"
+    out = out + "  help\n\n"
+    out = out + "ENV:\n"
+    out = out + "  OCHRE_STASH_FILE   Path to JSON store (default: ~/.ochre-stash.json or ./stash.json)\n"
+    return out
+}
+
+fn handle_add(store_path: String, rest: List<String>) -> CliResult {
+    var title = ""
+    var language = "text"
+    var tags = ""
+    var code = ""
+    var from_file = ""
+    var pinned = false
+    var i = 0
+    while i < rest.len() {
+        let arg = rest[i]
+        if arg == "--lang" || arg == "-l" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            language = rest[i + 1]
+            i = i + 2
+        } else if arg == "--tags" || arg == "-t" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            tags = rest[i + 1]
+            i = i + 2
+        } else if arg == "--code" || arg == "-c" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            code = rest[i + 1]
+            i = i + 2
+        } else if arg == "--file" || arg == "-f" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            from_file = rest[i + 1]
+            i = i + 2
+        } else if arg == "--pin" || arg == "-p" {
+            pinned = true
+            i = i + 1
+        } else if title == "" {
+            title = arg
+            i = i + 1
+        } else {
+            return err_out("unexpected argument: {arg}")
+        }
+    }
+    if title.trim() == "" {
+        return err_out("missing snippet title. Example: ochre-stash add \"Git undo\" --lang bash --code \"git reset --soft HEAD~1\"")
+    }
+    var content = code
+    if from_file != "" {
+        match read_file(from_file) {
+            Ok(text) => {
+                content = text
+            },
+            Err(e) => {
+                return err_out("could not read file `{from_file}`: {e}")
+            },
+        }
+    }
+    if content.trim() == "" {
+        return err_out("provide snippet content with --code \"...\" or --file <path>")
+    }
+    let stash = load_stash(store_path)
+    match add_snippet(stash, title, language, tags, content, pinned) {
+        Ok(snippet) => {
+            let updated = with_added_snippet(stash, snippet)
+            match save_stash(store_path, updated) {
+                Ok(_) => ok_out("Saved snippet `{snippet.slug_id}` ({snippet.language})"),
+                Err(e) => err_out(e),
+            }
+        },
+        Err(e) => err_out(e),
+    }
+}
+
+fn handle_list(store_path: String, rest: List<String>) -> CliResult {
+    var tag_filter = ""
+    var lang_filter = ""
+    var pinned_only = false
+    var i = 0
+    while i < rest.len() {
+        let arg = rest[i]
+        if arg == "--tag" || arg == "-t" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            tag_filter = rest[i + 1]
+            i = i + 2
+        } else if arg == "--lang" || arg == "-l" {
+            if i + 1 >= rest.len() {
+                return err_out("missing value for {arg}")
+            }
+            lang_filter = rest[i + 1]
+            i = i + 2
+        } else if arg == "--pinned" || arg == "-p" {
+            pinned_only = true
+            i = i + 1
+        } else {
+            return err_out("unknown flag for list: {arg}")
+        }
+    }
+    let stash = load_stash(store_path)
+    let matched = filter_snippets(stash, tag_filter, lang_filter, pinned_only)
+    return ok_out(format_table(matched))
+}
+
+fn handle_show(store_path: String, rest: List<String>) -> CliResult {
+    var slug_id = ""
+    var raw_only = false
+    for arg in rest {
+        if arg == "--raw" || arg == "-r" {
+            raw_only = true
+        } else if slug_id == "" {
+            slug_id = arg
+        } else {
+            return err_out("unexpected argument: {arg}")
+        }
+    }
+    if slug_id == "" {
+        return err_out("usage: ochre-stash show <slug> [--raw]")
+    }
+    let stash = load_stash(store_path)
+    return match find_snippet(stash, slug_id) {
+        Some(s) => ok_out(format_snippet_detail(s, raw_only)),
+        None => err_out("snippet `{slug_id}` not found"),
+    }
+}
+
+fn handle_search(store_path: String, rest: List<String>) -> CliResult {
+    if rest.len() == 0 {
+        return err_out("usage: ochre-stash search <query>")
+    }
+    var query = ""
+    var first = true
+    for part in rest {
+        if first {
+            query = part
+            first = false
+        } else {
+            query = query + " " + part
+        }
+    }
+    let stash = load_stash(store_path)
+    let matched = search_snippets(stash, query)
+    return ok_out(format_table(matched))
+}
+
+fn handle_pin(store_path: String, rest: List<String>, pinned: Bool) -> CliResult {
+    if rest.len() != 1 {
+        let verb = if pinned {
+            "pin"
+        } else {
+            "unpin"
+        }
+        return err_out("usage: ochre-stash {verb} <slug>")
+    }
+    let slug_id = rest[0]
+    let stash = load_stash(store_path)
+    return match set_pinned(stash, slug_id, pinned) {
+        Ok(updated) => match save_stash(store_path, updated) {
+            Ok(_) => {
+                let verb = if pinned {
+                    "Pinned"
+                } else {
+                    "Unpinned"
+                }
+                ok_out("{verb} `{slug_id}`")
+            },
+            Err(e) => err_out(e),
+        },
+        Err(e) => err_out(e),
+    }
+}
+
+fn handle_rm(store_path: String, rest: List<String>) -> CliResult {
+    if rest.len() != 1 {
+        return err_out("usage: ochre-stash rm <slug>")
+    }
+    let slug_id = rest[0]
+    let stash = load_stash(store_path)
+    return match delete_snippet(stash, slug_id) {
+        Ok(updated) => match save_stash(store_path, updated) {
+            Ok(_) => ok_out("Removed `{slug_id}`"),
+            Err(e) => err_out(e),
+        },
+        Err(e) => err_out(e),
+    }
+}
+
+fn handle_tags(store_path: String) -> CliResult {
+    let stash = load_stash(store_path)
+    let counts = count_tags(stash)
+    let ks = keys(counts)
+    if ks.len() == 0 {
+        return ok_out("No tags yet.")
+    }
+    var out = "TAGS\n----\n"
+    for k in ks {
+        let n = counts[k] ?? 0
+        out = out + "{k} ({n})\n"
+    }
+    return ok_out(out.trim())
+}
+
+fn handle_export(store_path: String, rest: List<String>) -> CliResult {
+    var as_json = false
+    for arg in rest {
+        if arg == "--json" {
+            as_json = true
+        } else if arg == "--md" || arg == "--markdown" {
+            as_json = false
+        } else {
+            return err_out("unknown flag for export: {arg}")
+        }
+    }
+    let stash = load_stash(store_path)
+    if as_json {
+        let raw = match read_file(store_path) {
+            Ok(text) => text,
+            Err(_) => json_stringify(stash),
+        }
+        return ok_out(raw)
+    }
+    let ordered = filter_snippets(stash, "", "", false)
+    return ok_out(format_markdown_export(ordered))
+}
+
+export fn run_cli(store_path: String, argv: List<String>) -> CliResult {
+    if argv.len() == 0 {
+        return ok_out(help_text())
+    }
+    let cmd = argv[0].lower()
+    var rest: List<String> = []
+    var i = 1
+    while i < argv.len() {
+        rest = rest.push(argv[i])
+        i = i + 1
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return ok_out(help_text())
+    }
+    if cmd == "add" || cmd == "new" {
+        return handle_add(store_path, rest)
+    }
+    if cmd == "list" || cmd == "ls" {
+        return handle_list(store_path, rest)
+    }
+    if cmd == "show" || cmd == "get" {
+        return handle_show(store_path, rest)
+    }
+    if cmd == "search" || cmd == "find" {
+        return handle_search(store_path, rest)
+    }
+    if cmd == "pin" {
+        return handle_pin(store_path, rest, true)
+    }
+    if cmd == "unpin" {
+        return handle_pin(store_path, rest, false)
+    }
+    if cmd == "rm" || cmd == "delete" || cmd == "del" {
+        return handle_rm(store_path, rest)
+    }
+    if cmd == "tags" {
+        return handle_tags(store_path)
+    }
+    if cmd == "export" {
+        return handle_export(store_path, rest)
+    }
+    return err_out("unknown command `{cmd}`. Run `ochre-stash help` for usage.")
+}

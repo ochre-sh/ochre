@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ochrebin — URL Shortener</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: #262b36;
+      --text: #eef1f6;
+      --muted: #98a2b3;
+      --accent: #e08e36;
+      --accent-hover: #f09e45;
+      --danger: #e55353;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 36px 20px 64px;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      margin-bottom: 24px;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.6rem;
+      letter-spacing: -0.02em;
+    }
+    h1 span { color: var(--accent); }
+    .sub {
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    input {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1016;
+      color: var(--text);
+      font-size: 0.96rem;
+      outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
+    button {
+      cursor: pointer;
+      border: 0;
+      border-radius: 8px;
+      padding: 11px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      background: var(--accent);
+      color: #15120d;
+      transition: background 0.15s ease;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.ghost {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      font-size: 0.82rem;
+    }
+    button.ghost:hover { border-color: var(--accent); color: var(--accent); }
+    button.danger {
+      background: transparent;
+      color: var(--danger);
+      border: 1px solid rgba(229, 83, 83, 0.35);
+      padding: 6px 10px;
+      font-size: 0.82rem;
+    }
+    button.danger:hover { background: rgba(229, 83, 83, 0.12); }
+    .actions {
+      margin-top: 14px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+    .result {
+      margin-top: 16px;
+      padding: 14px;
+      border-radius: 10px;
+      background: rgba(63, 185, 80, 0.08);
+      border: 1px solid rgba(63, 185, 80, 0.35);
+      display: none;
+    }
+    .result.show { display: block; }
+    .result-label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ok);
+      margin-bottom: 6px;
+    }
+    .short-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .short-url {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 1rem;
+      color: #fff;
+      word-break: break-all;
+      text-decoration: none;
+    }
+    .short-url:hover { text-decoration: underline; }
+    .err {
+      margin-top: 12px;
+      color: var(--danger);
+      font-size: 0.9rem;
+      display: none;
+    }
+    .err.show { display: block; }
+    .list-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .list-head h2 {
+      margin: 0;
+      font-size: 1.05rem;
+    }
+    .empty {
+      color: var(--muted);
+      font-size: 0.92rem;
+      padding: 10px 0;
+    }
+    .item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 0;
+      border-top: 1px solid var(--border);
+    }
+    .item:first-of-type { border-top: 0; }
+    .item-main { min-width: 0; flex: 1; }
+    .item-short {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      word-break: break-all;
+    }
+    .item-short:hover { text-decoration: underline; }
+    .item-dest {
+      color: var(--muted);
+      font-size: 0.85rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 3px;
+    }
+    .item-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .badge {
+      font-size: 0.78rem;
+      color: var(--muted);
+      background: #0d1016;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 3px 9px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1><span>Ochre</span>bin</h1>
+      <span class="sub">URL Shortener powered by Ochre</span>
+    </header>
+
+    <section class="card">
+      <form id="shorten-form">
+        <label for="url">Paste a long URL</label>
+        <input id="url" type="url" required placeholder="https://example.com/very/long/link" autofocus />
+
+        <div class="row">
+          <div>
+            <label for="code">Custom short code (optional)</label>
+            <input id="code" type="text" placeholder="e.g. my-link (leave blank for random)" />
+          </div>
+          <div>
+            <label for="title">Title (optional)</label>
+            <input id="title" type="text" placeholder="e.g. Project Docs" />
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="submit">Shorten URL</button>
+        </div>
+
+        <div id="err" class="err"></div>
+
+        <div id="result" class="result">
+          <div class="result-label">Shortened URL ready</div>
+          <div class="short-row">
+            <a id="short-link" class="short-url" href="#" target="_blank" rel="noopener"></a>
+            <div style="display:flex;gap:8px;">
+              <button type="button" id="copy-btn" class="ghost">Copy</button>
+              <a id="open-link" href="#" target="_blank" rel="noopener">
+                <button type="button" class="ghost">Open</button>
+              </a>
+            </div>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="list-head">
+        <h2>Shortened Links</h2>
+        <span id="count" class="badge">0 links</span>
+      </div>
+      <div id="links-list" class="empty">Loading...</div>
+    </section>
+  </div>
+
+  <script>
+    const origin = window.location.origin;
+    const form = document.getElementById("shorten-form");
+    const urlInput = document.getElementById("url");
+    const codeInput = document.getElementById("code");
+    const titleInput = document.getElementById("title");
+    const errEl = document.getElementById("err");
+    const resEl = document.getElementById("result");
+    const shortLinkEl = document.getElementById("short-link");
+    const openLinkEl = document.getElementById("open-link");
+    const copyBtn = document.getElementById("copy-btn");
+    const listEl = document.getElementById("links-list");
+    const countEl = document.getElementById("count");
+
+    function shortUrlFor(link) {
+      return link.short_url || `${origin}/go/${link.code}`;
+    }
+
+    function showError(msg) {
+      errEl.textContent = msg;
+      errEl.classList.add("show");
+    }
+
+    function clearError() {
+      errEl.textContent = "";
+      errEl.classList.remove("show");
+    }
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+        const prev = btn.textContent;
+        btn.textContent = "Copied!";
+        setTimeout(() => { btn.textContent = prev; }, 1200);
+      } catch {
+        window.prompt("Copy shortened URL:", text);
+      }
+    }
+
+    copyBtn.addEventListener("click", () => {
+      copyText(shortLinkEl.textContent, copyBtn);
+    });
+
+    async function loadLinks() {
+      const res = await fetch("/links");
+      const data = await res.json();
+      const links = (data.links || []).slice().reverse();
+      countEl.textContent = `${links.length} ${links.length === 1 ? "link" : "links"}`;
+
+      if (links.length === 0) {
+        listEl.className = "empty";
+        listEl.textContent = "No shortened links yet. Paste a URL above to create one.";
+        return;
+      }
+
+      listEl.className = "";
+      listEl.innerHTML = "";
+      for (const link of links) {
+        const shortUrl = shortUrlFor(link);
+        const row = document.createElement("div");
+        row.className = "item";
+
+        const main = document.createElement("div");
+        main.className = "item-main";
+
+        const a = document.createElement("a");
+        a.className = "item-short";
+        a.href = shortUrl;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = shortUrl;
+
+        const dest = document.createElement("div");
+        dest.className = "item-dest";
+        dest.textContent = link.title ? `${link.title} — ${link.url}` : link.url;
+
+        main.appendChild(a);
+        main.appendChild(dest);
+
+        const meta = document.createElement("div");
+        meta.className = "item-meta";
+
+        const hits = document.createElement("span");
+        hits.className = "badge";
+        hits.textContent = `${link.hits} ${link.hits === 1 ? "click" : "clicks"}`;
+
+        const cBtn = document.createElement("button");
+        cBtn.type = "button";
+        cBtn.className = "ghost";
+        cBtn.textContent = "Copy";
+        cBtn.addEventListener("click", () => copyText(shortUrl, cBtn));
+
+        const dBtn = document.createElement("button");
+        dBtn.type = "button";
+        dBtn.className = "danger";
+        dBtn.textContent = "Delete";
+        dBtn.addEventListener("click", async () => {
+          await fetch(`/links/${encodeURIComponent(link.code)}`, { method: "DELETE" });
+          loadLinks();
+        });
+
+        meta.appendChild(hits);
+        meta.appendChild(cBtn);
+        meta.appendChild(dBtn);
+
+        row.appendChild(main);
+        row.appendChild(meta);
+        listEl.appendChild(row);
+      }
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      clearError();
+      const payload = {
+        url: urlInput.value.trim(),
+        code: codeInput.value.trim(),
+        title: titleInput.value.trim(),
+      };
+      try {
+        const res = await fetch("/links", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showError(data.error || "Could not shorten URL.");
+          return;
+        }
+        const shortUrl = shortUrlFor(data);
+        shortLinkEl.textContent = shortUrl;
+        shortLinkEl.href = shortUrl;
+        openLinkEl.href = shortUrl;
+        resEl.classList.add("show");
+        urlInput.value = "";
+        codeInput.value = "";
+        titleInput.value = "";
+        loadLinks();
+      } catch (err) {
+        showError("Request failed: " + err.message);
+      }
+    });
+
+    loadLinks();
+  </script>
+</body>
+</html>

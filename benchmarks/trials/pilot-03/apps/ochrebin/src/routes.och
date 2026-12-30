@@ -1,0 +1,449 @@
+// HTTP router and handlers for Ochrebin (URL Shortener + Paste API).
+from "store" import Link, Paste, Db, load_db, save_db, find_link, create_link, with_added_link, record_link_hit, delete_link, find_paste, create_paste, with_added_paste, record_paste_view, delete_paste
+
+export struct LinkRequest {
+    url: String,
+    code: String,
+    title: String,
+}
+
+export struct PasteRequest {
+    title: String,
+    language: String,
+    content: String,
+    slug: String,
+}
+
+struct ServiceInfo {
+    service: String,
+    version: String,
+    endpoints: List<String>,
+}
+
+struct LinkView {
+    id: String,
+    code: String,
+    short_url: String,
+    url: String,
+    title: String,
+    hits: Int,
+    created_at: Int,
+}
+
+struct LinkListResponse {
+    links: List<LinkView>,
+    count: Int,
+}
+
+struct PasteListResponse {
+    pastes: List<Paste>,
+    count: Int,
+}
+
+struct ResolvedLink {
+    code: String,
+    short_url: String,
+    url: String,
+    title: String,
+    hits: Int,
+}
+
+fn to_link_view(base_url: String, link: Link) -> LinkView {
+    return LinkView { id: link.id, code: link.code, short_url: "{base_url}/go/{link.code}", url: link.url, title: link.title, hits: link.hits, created_at: link.created_at }
+}
+
+fn html_escape(s: String) -> String {
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// JSON-encode a string for safe embedding inside an inline <script> block.
+// json_stringify leaves `<`, `>` and `&` untouched, which is fine for JSON but
+// not for HTML: a `</script>` in the value would terminate the script element
+// and let attacker-controlled markup execute. Escaping them as \uXXXX keeps the
+// value a valid JS string literal that the HTML parser cannot break out of.
+fn script_safe_json(s: String) -> String {
+    return json_stringify(s).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+}
+
+export fn html_reply(status: Int, html: String) -> Map<String, String> {
+    return #{"status": str(status), "content_type": "text/html; charset=utf-8", "body": html}
+}
+
+fn redirect_html(url: String) -> String {
+    let safe = html_escape(url)
+    return "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={safe}\"><title>Redirecting...</title></head><body><p>Redirecting to <a href=\"{safe}\">{safe}</a>...</p><script>window.location.replace({script_safe_json(url)});</script></body></html>"
+}
+
+export fn json_reply(status: Int, payload: String) -> Map<String, String> {
+    return #{"status": str(status), "content_type": "application/json", "body": payload}
+}
+
+export fn text_reply(status: Int, body: String) -> Map<String, String> {
+    return #{"status": str(status), "content_type": "text/plain; charset=utf-8", "body": body}
+}
+
+export fn no_content_reply() -> Map<String, String> {
+    return #{"status": "204", "content_type": "text/plain; charset=utf-8", "body": ""}
+}
+
+export fn error_reply(status: Int, message: String) -> Map<String, String> {
+    return json_reply(status, json_stringify(#{"error": message}))
+}
+
+fn parse_link_request(raw: String) -> LinkRequest!String {
+    let parsed = json_parse(raw)?
+    let obj = as_map(parsed)?
+    let url = as_str(obj["url"] ?? "")?
+    let code = as_str(obj["code"] ?? "")?
+    let title = as_str(obj["title"] ?? "")?
+    return Ok(LinkRequest { url, code, title })
+}
+
+fn parse_paste_request(raw: String) -> PasteRequest!String {
+    let parsed = json_parse(raw)?
+    let obj = as_map(parsed)?
+    let title = as_str(obj["title"] ?? "")?
+    let language = as_str(obj["language"] ?? "")?
+    let content = as_str(obj["content"] ?? "")?
+    let slug_val = as_str(obj["slug"] ?? "")?
+    return Ok(PasteRequest { title: title, language: language, content: content, slug: slug_val })
+}
+
+fn path_segments(path: String) -> List<String> {
+    var out: List<String> = []
+    for part in split(path, "/") {
+        if part != "" {
+            out = out.push(part)
+        }
+    }
+    return out
+}
+
+fn index_doc() -> String {
+    return json_stringify(ServiceInfo { service: "ochrebin", version: "0.1.0", endpoints: ["GET /health", "GET /stats", "GET /links", "POST /links (url, code?, title?)", "GET /links/:code", "GET /go/:code", "DELETE /links/:code", "GET /pastes", "POST /pastes (content, title?, language?, slug?)", "GET /pastes/:slug", "GET /pastes/:slug/raw", "DELETE /pastes/:slug"] })
+}
+
+// The web UI is looked up relative to the process working directory, which
+// breaks whenever the server or test suite is run from anywhere but the package
+// root. Try an explicit override first, then the known relative locations.
+fn read_ui() -> String? {
+    let override_path = env("OCHREBIN_UI") ?? ""
+    if override_path != "" {
+        match read_file(override_path) {
+            Ok(html) => {
+                return Some(html)
+            },
+            Err(_) => {
+            },
+        }
+    }
+    let candidates = ["public/index.html", "ochrebin/public/index.html", "../ochrebin/public/index.html"]
+    for candidate in candidates {
+        match read_file(candidate) {
+            Ok(html) => {
+                return Some(html)
+            },
+            Err(_) => {
+            },
+        }
+    }
+    return None
+}
+
+fn stats_payload(db: Db) -> String {
+    var total_hits = 0
+    for link in db.links {
+        total_hits = total_hits + link.hits
+    }
+    var total_views = 0
+    for paste in db.pastes {
+        total_views = total_views + paste.views
+    }
+    return json_stringify(#{"links_count": db.links.len(), "total_link_hits": total_hits, "pastes_count": db.pastes.len(), "total_paste_views": total_views})
+}
+
+// Every request is a read-modify-write of the same JSON file, so concurrent
+// handlers would otherwise clobber each other's changes and silently discard
+// data. A single process-wide token serializes all of them.
+var request_lock = channel()
+
+send(request_lock, "token")
+
+// Handler body. Runs with the store lock held, so it must not panic: a panic
+// would return 500 without releasing the token and wedge every later request.
+// All fallible work is expressed with `match`/`??` rather than indexing.
+fn handle_locked(db_path: String, base_url: String, req: Map<String, String>) -> Map<String, String> {
+    let method = (req["method"] ?? "GET").upper()
+    let target = req["path"] ?? "/"
+    let parts = split(target, "?")
+    let path = parts[0]
+    let query = if parts.len() > 1 {
+        parts[1]
+    } else {
+        ""
+    }
+    let body = req["body"] ?? ""
+    let segs = path_segments(path)
+    // GET / — Interactive Web UI
+    if segs.len() == 0 && method == "GET" {
+        match read_ui() {
+            Some(html) => {
+                return html_reply(200, html)
+            },
+            None => {
+                return json_reply(200, index_doc())
+            },
+        }
+    }
+    // GET /api — JSON service info
+    if segs.len() == 1 && segs[0] == "api" && method == "GET" {
+        return json_reply(200, index_doc())
+    }
+    // GET /health
+    if segs.len() == 1 && segs[0] == "health" {
+        if method != "GET" {
+            return error_reply(405, "method not allowed")
+        }
+        return json_reply(200, json_stringify(#{"status": "ok"}))
+    }
+    // GET /stats
+    if segs.len() == 1 && segs[0] == "stats" {
+        if method != "GET" {
+            return error_reply(405, "method not allowed")
+        }
+        match load_db(db_path) {
+            Ok(db) => {
+                return json_reply(200, stats_payload(db))
+            },
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+    }
+    // /links
+    if segs.len() == 1 && segs[0] == "links" {
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        if method == "GET" {
+            var views: List<LinkView> = []
+            for link in db.links {
+                views = views.push(to_link_view(base_url, link))
+            }
+            return json_reply(200, json_stringify(LinkListResponse { links: views, count: views.len() }))
+        }
+        if method == "POST" {
+            let input_req = match parse_link_request(body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    return error_reply(400, "invalid JSON payload: {msg}")
+                },
+            }
+            let created = match create_link(db, input_req.url, input_req.code, input_req.title) {
+                Ok(link) => link,
+                Err(msg) => {
+                    let status = if contains(msg, "already exists") {
+                        409
+                    } else {
+                        400
+                    }
+                    return error_reply(status, msg)
+                },
+            }
+            let next_db = with_added_link(db, created)
+            match save_db(db_path, next_db) {
+                Ok(_) => {
+                },
+                Err(err) => {
+                    return error_reply(500, "failed to save store: {err}")
+                },
+            }
+            return json_reply(201, json_stringify(to_link_view(base_url, created)))
+        }
+        return error_reply(405, "method not allowed")
+    }
+    // /links/:code
+    if segs.len() == 2 && segs[0] == "links" {
+        let code = segs[1]
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        if method == "GET" {
+            return match find_link(db, code) {
+                Some(link) => json_reply(200, json_stringify(to_link_view(base_url, link))),
+                None => error_reply(404, "short code `{code}` not found"),
+            }
+        }
+        if method == "DELETE" {
+            let next_db = match delete_link(db, code) {
+                Ok(d) => d,
+                Err(msg) => {
+                    return error_reply(404, msg)
+                },
+            }
+            match save_db(db_path, next_db) {
+                Ok(_) => {
+                },
+                Err(err) => {
+                    return error_reply(500, "failed to save store: {err}")
+                },
+            }
+            return no_content_reply()
+        }
+        return error_reply(405, "method not allowed")
+    }
+    // GET /go/:code — redirects browser (or returns JSON with ?format=json) and increments hit counter
+    if segs.len() == 2 && segs[0] == "go" {
+        if method != "GET" {
+            return error_reply(405, "method not allowed")
+        }
+        let code = segs[1]
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        let found = match find_link(db, code) {
+            Some(link) => link,
+            None => {
+                return error_reply(404, "short code `{code}` not found")
+            },
+        }
+        let next_db = record_link_hit(db, code)
+        match save_db(db_path, next_db) {
+            Ok(_) => {
+            },
+            Err(err) => {
+                return error_reply(500, "failed to save store: {err}")
+            },
+        }
+        if contains(query, "format=json") {
+            return json_reply(200, json_stringify(ResolvedLink { code: found.code, short_url: "{base_url}/go/{found.code}", url: found.url, title: found.title, hits: found.hits + 1 }))
+        }
+        return html_reply(200, redirect_html(found.url))
+    }
+    // /pastes
+    if segs.len() == 1 && segs[0] == "pastes" {
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        if method == "GET" {
+            return json_reply(200, json_stringify(PasteListResponse { pastes: db.pastes, count: db.pastes.len() }))
+        }
+        if method == "POST" {
+            let input_req = match parse_paste_request(body) {
+                Ok(r) => r,
+                Err(msg) => {
+                    return error_reply(400, "invalid JSON payload: {msg}")
+                },
+            }
+            let created = match create_paste(db, input_req.title, input_req.language, input_req.content, input_req.slug) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return error_reply(400, msg)
+                },
+            }
+            let next_db = with_added_paste(db, created)
+            match save_db(db_path, next_db) {
+                Ok(_) => {
+                },
+                Err(err) => {
+                    return error_reply(500, "failed to save store: {err}")
+                },
+            }
+            return json_reply(201, json_stringify(created))
+        }
+        return error_reply(405, "method not allowed")
+    }
+    // /pastes/:slug
+    if segs.len() == 2 && segs[0] == "pastes" {
+        let slug_id = segs[1]
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        if method == "GET" {
+            let found = match find_paste(db, slug_id) {
+                Some(p) => p,
+                None => {
+                    return error_reply(404, "paste `{slug_id}` not found")
+                },
+            }
+            let next_db = record_paste_view(db, slug_id)
+            match save_db(db_path, next_db) {
+                Ok(_) => {
+                },
+                Err(err) => {
+                    return error_reply(500, "failed to save store: {err}")
+                },
+            }
+            let updated = Paste { id: found.id, slug_id: found.slug_id, title: found.title, language: found.language, content: found.content, views: found.views + 1, created_at: found.created_at }
+            return json_reply(200, json_stringify(updated))
+        }
+        if method == "DELETE" {
+            let next_db = match delete_paste(db, slug_id) {
+                Ok(d) => d,
+                Err(msg) => {
+                    return error_reply(404, msg)
+                },
+            }
+            match save_db(db_path, next_db) {
+                Ok(_) => {
+                },
+                Err(err) => {
+                    return error_reply(500, "failed to save store: {err}")
+                },
+            }
+            return no_content_reply()
+        }
+        return error_reply(405, "method not allowed")
+    }
+    // GET /pastes/:slug/raw
+    if segs.len() == 3 && segs[0] == "pastes" && segs[2] == "raw" {
+        if method != "GET" {
+            return error_reply(405, "method not allowed")
+        }
+        let slug_id = segs[1]
+        let db = match load_db(db_path) {
+            Ok(d) => d,
+            Err(e) => {
+                return error_reply(500, e)
+            },
+        }
+        let found = match find_paste(db, slug_id) {
+            Some(p) => p,
+            None => {
+                return error_reply(404, "paste `{slug_id}` not found")
+            },
+        }
+        let next_db = record_paste_view(db, slug_id)
+        match save_db(db_path, next_db) {
+            Ok(_) => {
+            },
+            Err(err) => {
+                return error_reply(500, "failed to save store: {err}")
+            },
+        }
+        return text_reply(200, found.content)
+    }
+    return error_reply(404, "route not found")
+}
+
+export fn route_request(db_path: String, base_url: String, req: Map<String, String>) -> Map<String, String> {
+    let token = recv(request_lock) ?? ""
+    let response = handle_locked(db_path, base_url, req)
+    send(request_lock, token)
+    return response
+}

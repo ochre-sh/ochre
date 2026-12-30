@@ -1,0 +1,104 @@
+// ochre-stash — Fast terminal code snippet & note manager in Ochre
+from "cli" import run_cli
+
+from "store" import empty_stash, save_stash, parse_tags, add_snippet, with_added_snippet, search_snippets, filter_snippets, delete_snippet, set_pinned
+
+fn default_store_path() -> String {
+    let custom = env("OCHRE_STASH_FILE") ?? ""
+    if custom != "" {
+        return custom
+    }
+    let home = env("HOME") ?? ""
+    if home != "" {
+        return "{home}/.ochre-stash.json"
+    }
+    return "stash.json"
+}
+
+fn main() {
+    let res = run_cli(default_store_path(), args())
+    if res.is_error {
+        eprintln(res.output)
+        exit(res.exit_code)
+    }
+    say(res.output)
+}
+
+test "parse_tags normalizes, slugifies, and deduplicates tags" {
+    let tags = parse_tags("Git, Dev Ops, git,  bash! ")
+    assert(tags.len() == 3)
+    assert(tags[0] == "git")
+    assert(tags[1] == "dev-ops")
+    assert(tags[2] == "bash")
+}
+
+test "add, deduplicate slug, pin, search, and delete snippets" {
+    var stash = empty_stash()
+    let s1 = match add_snippet(stash, "Git Undo Last Commit", "bash", "git,cli", "git reset --soft HEAD~1", false) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(s1.slug_id == "git-undo-last-commit")
+    stash = with_added_snippet(stash, s1)
+    // Duplicate title should get a unique numbered slug
+    let s2 = match add_snippet(stash, "Git Undo Last Commit", "bash", "git", "git reset --hard HEAD~1", true) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(s2.slug_id == "git-undo-last-commit-2")
+    stash = with_added_snippet(stash, s2)
+    // Pinned snippets sort first in filter_snippets
+    let ordered = filter_snippets(stash, "", "", false)
+    assert(ordered.len() == 2)
+    assert(ordered[0].slug_id == "git-undo-last-commit-2")
+    // Search matches content, title, tags, and language
+    let found = search_snippets(stash, "--soft")
+    assert(found.len() == 1)
+    assert(found[0].slug_id == "git-undo-last-commit")
+    // Pin toggle & delete
+    match set_pinned(stash, "git-undo-last-commit", true) {
+        Ok(updated) => {
+            let pinned = filter_snippets(updated, "", "", true)
+            assert(pinned.len() == 2)
+        },
+        Err(_) => assert(false),
+    }
+    match delete_snippet(stash, "git-undo-last-commit") {
+        Ok(after) => assert(after.snippets.len() == 1),
+        Err(_) => assert(false),
+    }
+}
+
+test "cli end-to-end round-trip through file store" {
+    let tmp = "/tmp/ochre_stash_cli_test.json"
+    let _ = save_stash(tmp, empty_stash())
+    let added = run_cli(tmp, ["add", "Docker Clean", "--lang", "bash", "--tags", "docker,cleanup", "--code", "docker system prune -af", "--pin"])
+    assert(added.exit_code == 0)
+    assert(contains(added.output, "docker-clean"))
+    let listed = run_cli(tmp, ["list", "--tag", "docker"])
+    assert(listed.exit_code == 0)
+    assert(contains(listed.output, "* docker-clean"))
+    let shown = run_cli(tmp, ["show", "docker-clean", "--raw"])
+    assert(shown.exit_code == 0)
+    assert(shown.output == "docker system prune -af")
+    let searched = run_cli(tmp, ["search", "prune"])
+    assert(searched.exit_code == 0)
+    assert(contains(searched.output, "Docker Clean"))
+    let tags_out = run_cli(tmp, ["tags"])
+    assert(tags_out.exit_code == 0)
+    assert(contains(tags_out.output, "docker (1)"))
+    let exported = run_cli(tmp, ["export", "--md"])
+    assert(exported.exit_code == 0)
+    assert(contains(exported.output, "## Docker Clean"))
+    assert(contains(exported.output, "docker system prune -af"))
+    let removed = run_cli(tmp, ["rm", "docker-clean"])
+    assert(removed.exit_code == 0)
+    let missing = run_cli(tmp, ["show", "docker-clean"])
+    assert(missing.exit_code == 1)
+}

@@ -1,0 +1,335 @@
+// Persistent JSON-backed store for code snippets & notes.
+import "@slug"
+
+import "@uuid"
+
+export struct Snippet {
+    id: String,
+    slug_id: String,
+    title: String,
+    language: String = "text",
+    tags: List<String>,
+    content: String,
+    pinned: Bool = false,
+    created_at: Int,
+    updated_at: Int,
+}
+
+export struct Stash {
+    snippets: List<Snippet>,
+}
+
+export fn empty_stash() -> Stash {
+    return Stash { snippets: [] }
+}
+
+// Generate a v7-style UUID from current Unix ms and a seed.
+export fn generate_id(seed: Int) -> String {
+    let ms = int(clock() * 1000.0)
+    var rand_bytes: List<Int> = []
+    var state = (ms * 1103515245 + seed * 12345 + 1013904223) % 2147483647
+    if state < 0 {
+        state = -state
+    }
+    for i in 0..10 {
+        state = (state * 1103515245 + 12345 + i * 97) % 2147483647
+        if state < 0 {
+            state = -state
+        }
+        rand_bytes = rand_bytes.push(state % 256)
+    }
+    return match uuid.v7_from_parts(ms, rand_bytes) {
+        Ok(id) => id,
+        Err(_) => uuid.nil(),
+    }
+}
+
+export fn short_code_from_id(id: String) -> String {
+    let compact = match uuid.to_compact(id) {
+        Ok(c) => c,
+        Err(_) => "00000000",
+    }
+    var out = ""
+    var count = 0
+    for ch in split(compact, "") {
+        if ch != "" {
+            if count >= 24 && count < 32 {
+                out = out + ch
+            }
+            count = count + 1
+        }
+    }
+    return out
+}
+
+export fn parse_tags(raw: String) -> List<String> {
+    var tags: List<String> = []
+    if raw.trim() == "" {
+        return tags
+    }
+    for part in split(raw, ",") {
+        let cleaned = slug.make(part.trim())
+        if cleaned != "" && !has_tag_in_list(tags, cleaned) {
+            tags = tags.push(cleaned)
+        }
+    }
+    return tags
+}
+
+export fn has_tag_in_list(tags: List<String>, target: String) -> Bool {
+    let needle = target.trim().lower()
+    for t in tags {
+        if t.lower() == needle {
+            return true
+        }
+    }
+    return false
+}
+
+export fn join_tags(tags: List<String>) -> String {
+    var out = ""
+    var first = true
+    for t in tags {
+        if first {
+            out = t
+            first = false
+        } else {
+            out = out + ", " + t
+        }
+    }
+    return out
+}
+
+export fn find_snippet(stash: Stash, slug_id: String) -> Snippet? {
+    let needle = slug_id.trim().lower()
+    for s in stash.snippets {
+        if s.slug_id.lower() == needle || s.id.lower() == needle {
+            return Some(s)
+        }
+    }
+    return None
+}
+
+export fn unique_slug(stash: Stash, raw_title: String, fallback_id: String) -> String {
+    var base = slug.make(raw_title)
+    if base == "" {
+        base = "snip-" + short_code_from_id(fallback_id)
+    }
+    match find_snippet(stash, base) {
+        None => {
+            return base
+        },
+        Some(_) => {
+        },
+    }
+    var n = 2
+    while n < 1000 {
+        let candidate = "{base}-{n}"
+        match find_snippet(stash, candidate) {
+            None => {
+                return candidate
+            },
+            Some(_) => {
+                n = n + 1
+            },
+        }
+    }
+    return "{base}-{short_code_from_id(fallback_id)}"
+}
+
+export fn add_snippet(stash: Stash, title: String, language: String, tags_raw: String, content: String, pinned: Bool) -> Snippet!String {
+    let clean_title = title.trim()
+    if clean_title == "" {
+        return Err("title cannot be empty")
+    }
+    if content.trim() == "" {
+        return Err("snippet content cannot be empty")
+    }
+    let id = generate_id(stash.snippets.len() + 1)
+    let slug_id = unique_slug(stash, clean_title, id)
+    let lang = if language.trim() == "" {
+        "text"
+    } else {
+        language.trim().lower()
+    }
+    let tags = parse_tags(tags_raw)
+    let now = int(clock())
+    return Ok(Snippet { id: id, slug_id: slug_id, title: clean_title, language: lang, tags: tags, content: content, pinned: pinned, created_at: now, updated_at: now })
+}
+
+export fn with_added_snippet(stash: Stash, snippet: Snippet) -> Stash {
+    var next = stash.snippets
+    next = next.push(snippet)
+    return Stash { snippets: next }
+}
+
+export fn delete_snippet(stash: Stash, slug_id: String) -> Stash!String {
+    let needle = slug_id.trim().lower()
+    var next: List<Snippet> = []
+    var removed = false
+    for s in stash.snippets {
+        if s.slug_id.lower() == needle || s.id.lower() == needle {
+            removed = true
+        } else {
+            next = next.push(s)
+        }
+    }
+    if !removed {
+        return Err("snippet `{slug_id}` not found")
+    }
+    return Ok(Stash { snippets: next })
+}
+
+export fn set_pinned(stash: Stash, slug_id: String, pinned: Bool) -> Stash!String {
+    let needle = slug_id.trim().lower()
+    var next: List<Snippet> = []
+    var found = false
+    let now = int(clock())
+    for s in stash.snippets {
+        if s.slug_id.lower() == needle || s.id.lower() == needle {
+            found = true
+            next = next.push(Snippet { id: s.id, slug_id: s.slug_id, title: s.title, language: s.language, tags: s.tags, content: s.content, pinned: pinned, created_at: s.created_at, updated_at: now })
+        } else {
+            next = next.push(s)
+        }
+    }
+    if !found {
+        return Err("snippet `{slug_id}` not found")
+    }
+    return Ok(Stash { snippets: next })
+}
+
+export fn filter_snippets(stash: Stash, tag_filter: String, lang_filter: String, pinned_only: Bool) -> List<Snippet> {
+    let want_tag = tag_filter.trim().lower()
+    let want_lang = lang_filter.trim().lower()
+    var pinned_list: List<Snippet> = []
+    var regular_list: List<Snippet> = []
+    for s in stash.snippets {
+        var keep = true
+        if want_tag != "" && !has_tag_in_list(s.tags, want_tag) {
+            keep = false
+        }
+        if want_lang != "" && s.language.lower() != want_lang {
+            keep = false
+        }
+        if pinned_only && !s.pinned {
+            keep = false
+        }
+        if keep {
+            if s.pinned {
+                pinned_list = pinned_list.push(s)
+            } else {
+                regular_list = regular_list.push(s)
+            }
+        }
+    }
+    var out: List<Snippet> = []
+    for s in pinned_list {
+        out = out.push(s)
+    }
+    for s in regular_list {
+        out = out.push(s)
+    }
+    return out
+}
+
+export fn search_snippets(stash: Stash, query: String) -> List<Snippet> {
+    let q = query.trim().lower()
+    if q == "" {
+        return filter_snippets(stash, "", "", false)
+    }
+    var out: List<Snippet> = []
+    for s in stash.snippets {
+        var matched = contains(s.title.lower(), q) || contains(s.slug_id.lower(), q) || contains(s.language.lower(), q) || contains(s.content.lower(), q)
+        if !matched {
+            for t in s.tags {
+                if contains(t.lower(), q) {
+                    matched = true
+                }
+            }
+        }
+        if matched {
+            out = out.push(s)
+        }
+    }
+    return out
+}
+
+export fn count_tags(stash: Stash) -> Map<String, Int> {
+    var counts: Map<String, Int> = #{}
+    for s in stash.snippets {
+        for t in s.tags {
+            let prev = counts[t] ?? 0
+            counts[t] = prev + 1
+        }
+    }
+    return counts
+}
+
+export fn load_stash(path: String) -> Stash {
+    let raw = match read_file(path) {
+        Ok(text) => text,
+        Err(_) => {
+            return empty_stash()
+        },
+    }
+    if raw.trim() == "" {
+        return empty_stash()
+    }
+    let parsed = match json_parse(raw) {
+        Ok(v) => v,
+        Err(_) => {
+            return empty_stash()
+        },
+    }
+    let root = match as_map(parsed) {
+        Ok(m) => m,
+        Err(_) => {
+            return empty_stash()
+        },
+    }
+    var snippets: List<Snippet> = []
+    match as_list(root["snippets"] ?? []) {
+        Ok(items) => {
+            for item in items {
+                match as_map(item) {
+                    Ok(obj) => {
+                        let id = as_str(obj["id"] ?? "") ?? ""
+                        let slug_id = as_str(obj["slug_id"] ?? "") ?? ""
+                        let title = as_str(obj["title"] ?? "") ?? "Untitled"
+                        let language = as_str(obj["language"] ?? "text") ?? "text"
+                        let content = as_str(obj["content"] ?? "") ?? ""
+                        let pinned = as_bool(obj["pinned"] ?? false) ?? false
+                        let created_at = as_int(obj["created_at"] ?? 0) ?? 0
+                        let updated_at = as_int(obj["updated_at"] ?? 0) ?? 0
+                        var tags: List<String> = []
+                        match as_list(obj["tags"] ?? []) {
+                            Ok(tag_items) => {
+                                for ti in tag_items {
+                                    let t = as_str(ti) ?? ""
+                                    if t != "" {
+                                        tags = tags.push(t)
+                                    }
+                                }
+                            },
+                            Err(_) => {
+                            },
+                        }
+                        if slug_id != "" {
+                            snippets = snippets.push(Snippet { id: id, slug_id: slug_id, title: title, language: language, tags: tags, content: content, pinned: pinned, created_at: created_at, updated_at: updated_at })
+                        }
+                    },
+                    Err(_) => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    return Stash { snippets: snippets }
+}
+
+export fn save_stash(path: String, stash: Stash) -> Void!String {
+    return write_file(path, json_stringify(stash))
+}
