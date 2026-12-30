@@ -1,0 +1,3 @@
+import "./worker.och"
+
+fn batch(raw: List<Str>) -> Str => ""

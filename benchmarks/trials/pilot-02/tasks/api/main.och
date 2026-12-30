@@ -1,0 +1,3 @@
+fn handle(req: Map<Str, Str>) -> Map<Str, Str> {
+    return #{"status": "501"}
+}

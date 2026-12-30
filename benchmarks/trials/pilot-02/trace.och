@@ -1,0 +1,6 @@
+fn work(n: Int) -> Int {
+    let start = append_file("events", "s{n}\n")
+    sleep(100)
+    let finish = append_file("events", "f{n}\n")
+    return n + 100
+}

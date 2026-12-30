@@ -1,0 +1,21 @@
+import "./rules.och"
+
+fn settle(left: Int, right: Int, entries: List<Str>) -> Str {
+    var a = left
+    var b = right
+    var rejected = 0
+    for line in entries {
+        let parts = split(line, ":")
+        let amount = parse_int(parts[1]) ?? 0
+        if parts[0] == "L" && allowed(a, amount) {
+            a -= amount
+            b += amount
+        } else if allowed(b, amount) {
+            b -= amount + fee(amount)
+            a += amount
+        } else {
+            rejected += 1
+        }
+    }
+    return "{a}:{b}:{rejected}"
+}

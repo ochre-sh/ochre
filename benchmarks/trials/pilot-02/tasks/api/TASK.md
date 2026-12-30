@@ -1,0 +1,4 @@
+Implement handle(req: Map<Str, Str>) -> Map<Str, Str> in main.och for an HTTP API. Return a map with keys status (decimal string), content_type (application/json), body (JSON string). No live server.
+GET /health returns 200 {"status":"ok"}. POST /orders accepts a JSON object in req["body"] with sku (nonempty string after trimming), qty (integer 1..50), and cents (integer 0..100000). Ignore extra fields. Return 201 {"sku":trimmedSku,"total":qty*cents} with a numeric total. Malformed or invalid input returns 400 {"error":"invalid order"}. Known path with wrong or missing method returns 405 {"error":"method"}. Missing/unknown path returns 404 {"error":"not found"}. Route before validating payload. Methods are case sensitive.
+
+Submit library .och files in the current directory, with no main function or top-level output. The CLI is installed as ochre. No manifest is needed.

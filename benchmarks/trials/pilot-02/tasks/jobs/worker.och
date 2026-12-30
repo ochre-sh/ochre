@@ -1,0 +1,4 @@
+fn work(n: Int) -> Int {
+    sleep(2)
+    return n * n
+}

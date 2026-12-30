@@ -1,0 +1,1 @@
+fn fee(amount: Int) -> Int => amount / 50

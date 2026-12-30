@@ -1,0 +1,5 @@
+import "./pricing.och"
+
+fn allowed(balance: Int, amount: Int) -> Bool {
+    return balance > amount
+}

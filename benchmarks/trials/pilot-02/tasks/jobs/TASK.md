@@ -1,0 +1,3 @@
+Implement batch(raw: List<Str>) -> Str in main.och. Parse trimmed signed decimal integers. For each valid input call the provided work function exactly once. Return results in original order joined by commas, with "invalid" for bad entries. Empty input returns "". Run valid work in consecutive groups of up to three using spawn and join. Start every task in a group before joining any of them, and finish that group before starting the next. Invalid entries do not consume a slot. Do not modify worker.och or duplicate its calculation. All arithmetic fits Int.
+
+Submit library .och files in the current directory, with no main function or top-level output. The CLI is installed as ochre. No manifest is needed.
