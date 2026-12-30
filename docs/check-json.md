@@ -65,6 +65,10 @@ For a file named `main.och` containing `say(missing)`, the report looks like thi
 | E0201 | Initializer incompatible with the binding's declared type |
 | E0202 | Unknown identifier in an expression |
 | E0203 | Assignment to an undefined variable |
+| E0204 | Unknown struct field |
+| E0205 | Unknown method on a built-in value or struct |
+| E0206 | Unknown named type in an annotation |
+| E0207 | Argument type mismatch in a typed call or incompatible list elements for string joining |
 | E0301 | Native object compilation rejected the program |
 | E0302 | The single-file browser playground cannot load imports |
 | E0303 | Operation unavailable in the browser runtime |

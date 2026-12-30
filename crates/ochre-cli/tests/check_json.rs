@@ -140,3 +140,70 @@ fn each_problem_retains_its_code_in_a_single_report() {
     f.write("main.och", "n = 3");
     assert_eq!(f.check(&["main.och"], false)[0]["code"], "E0203");
 }
+
+#[test]
+fn spelling_hints_are_scoped_and_unambiguous() {
+    let f = Fixture::new("member-hints");
+    for (source, code, hint) in [
+        (
+            include_str!("../../../benchmarks/starters/typo/main.och"),
+            "E0204",
+            "display_name",
+        ),
+        (r#"say("abc".start_with("a"))"#, "E0205", "starts_with"),
+        ("let x: Bol = true", "E0206", "Bool"),
+        (r#"say("abc".slice("1", 2))"#, "E0207", "parse_int"),
+        (r#"say(slice("abc", "1", 2))"#, "E0207", "parse_int"),
+        (r#"say([1, 2].join(","))"#, "E0207", "convert each element"),
+        (r#"say(join(["x"], ","))"#, "E0200", "join_strings"),
+    ] {
+        f.write("main.och", source);
+        let ds = f.check(&["main.och"], false);
+        assert_eq!(ds[0]["code"], code, "{ds}");
+        assert!(ds[0]["help"].as_str().unwrap().contains(hint), "{ds}");
+    }
+    f.write(
+        "main.och",
+        "struct Item { cat: Str, car: Str }\nfn read(i: Item) => i.cap",
+    );
+    let ds = f.check(&["main.och"], false);
+    assert_eq!(ds[0]["code"], "E0204", "{ds}");
+    assert!(!ds[0]["help"].as_str().unwrap().contains("did you mean"));
+}
+
+#[test]
+fn string_operations_preserve_nested_queries_and_unicode() {
+    let f = Fixture::new("string-ops");
+    f.write(
+        "main.och",
+        r#"
+let route = "/go/blue?next=a?b&format=json"
+let parts = route.split_once("?")
+say(parts[1])
+say(parts.join("?"))
+say(parts[0].strip_prefix("/go/") ?? "no")
+say(strip_suffix("abc", "z") ?? "absent")
+say(strip_prefix("xx", "x") ?? "no")
+say("och.och".strip_suffix(".och") ?? "no")
+say(route.starts_with("/go/"))
+say(ends_with(route, "json"))
+say(starts_with("", ""))
+say("blue".ends_with("e"))
+say("A🦀é".slice(1, 99))
+say(slice("éabc", -2, 1))
+say("abc".slice(2, 1).len())
+say(split_once("abc", "?").len())
+say("abc".split_once("").join("|"))
+say("abc?".split_once("?").join("|"))
+say(join_strings(["", "ok", ""], "/"))
+"#,
+    );
+    f.check(&["--target", "wasm", "main.och"], true);
+    let out = Command::new(env!("CARGO_BIN_EXE_ochre"))
+        .current_dir(&f.0)
+        .args(["run", "main.och"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "next=a?b&format=json\n/go/blue?next=a?b&format=json\nblue\nabsent\nx\noch\ntrue\ntrue\ntrue\ntrue\n🦀é\né\n0\n1\n|abc\nabc|\n/ok/\n");
+}

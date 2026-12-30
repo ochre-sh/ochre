@@ -9,26 +9,62 @@ impl TypeChecker {
         span: Span,
     ) -> Type {
         use Type::*;
-        let arity = match (receiver, name) {
-            (Str, "trim" | "lower" | "upper" | "len" | "is_empty") => 0,
-            (Str, "contains" | "split") => 1,
-            (Str, "replace") => 2,
-            (
-                List(_),
-                "first" | "last" | "sum" | "min" | "max" | "reverse" | "sort" | "unique" | "len"
-                | "is_empty",
-            ) => 0,
-            (List(_), "push" | "contains" | "map" | "filter" | "find" | "any" | "all") => 1,
-            (List(_), "reduce") => 2,
-            (Map(_, _), "len" | "is_empty") => 0,
-            (Map(_, _), "contains") => 1,
-            _ => {
-                self.diagnostics.push(Diagnostic::error(
-                    format!("`{receiver}` has no method `{name}`"),
-                    span,
-                ));
-                return Error;
-            }
+        let methods: &[(&str, usize)] = match receiver {
+            Str => &[
+                ("trim", 0),
+                ("lower", 0),
+                ("upper", 0),
+                ("len", 0),
+                ("is_empty", 0),
+                ("contains", 1),
+                ("split", 1),
+                ("starts_with", 1),
+                ("ends_with", 1),
+                ("strip_prefix", 1),
+                ("strip_suffix", 1),
+                ("split_once", 1),
+                ("replace", 2),
+                ("slice", 2),
+            ],
+            List(_) => &[
+                ("first", 0),
+                ("last", 0),
+                ("sum", 0),
+                ("min", 0),
+                ("max", 0),
+                ("reverse", 0),
+                ("sort", 0),
+                ("unique", 0),
+                ("len", 0),
+                ("is_empty", 0),
+                ("push", 1),
+                ("contains", 1),
+                ("map", 1),
+                ("filter", 1),
+                ("find", 1),
+                ("any", 1),
+                ("all", 1),
+                ("join", 1),
+                ("reduce", 2),
+            ],
+            Map(_, _) => &[("len", 0), ("is_empty", 0), ("contains", 1)],
+            _ => &[],
+        };
+        let Some(&(_, arity)) = methods.iter().find(|(method, _)| *method == name) else {
+            let hint = super::spelling_hint(name, methods.iter().map(|(method, _)| *method));
+            let guide = if matches!(receiver, Str) {
+                "see `ochre guide strings`"
+            } else {
+                "see `ochre guide collections`"
+            };
+            self.diagnostics.push(super::name_error(
+                format!("`{receiver}` has no method `{name}`"),
+                span,
+                "E0205",
+                hint,
+                guide,
+            ));
+            return Error;
         };
         if args.len() != arity {
             self.diagnostics.push(Diagnostic::error(
@@ -43,12 +79,13 @@ impl TypeChecker {
         match receiver {
             Str => {
                 for arg in args {
-                    self.check_method_arg(name, arg, &Str);
+                    self.check_method_arg(name, arg, if name == "slice" { &Int } else { &Str });
                 }
                 match name {
                     "len" => Int,
-                    "is_empty" | "contains" => Bool,
-                    "split" => List(Box::new(Str)),
+                    "is_empty" | "contains" | "starts_with" | "ends_with" => Bool,
+                    "strip_prefix" | "strip_suffix" => Option(Box::new(Str)),
+                    "split" | "split_once" => List(Box::new(Str)),
                     _ => Str,
                 }
             }
@@ -63,6 +100,21 @@ impl TypeChecker {
             List(elem) => match name {
                 "len" => Int,
                 "is_empty" => Bool,
+                "join" => {
+                    self.check_method_arg(name, &args[0], &Str);
+                    if self.unify(elem, &Str).is_err() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                format!("`join` expects `List<Str>`, found `{receiver}`"),
+                                span,
+                            )
+                            .with_code("E0207")
+                            .with_help("convert each element to Str before joining"),
+                        );
+                        return Error;
+                    }
+                    Str
+                }
                 "first" | "last" => Option(elem.clone()),
                 "contains" | "push" => {
                     self.check_method_arg(name, &args[0], elem);
@@ -143,9 +195,11 @@ impl TypeChecker {
     fn check_method_arg(&mut self, name: &str, arg: &Expr, expected: &Type) {
         let found = self.check_expr(arg);
         if self.unify(expected, &found).is_err() {
-            self.diagnostics.push(Diagnostic::error(
+            self.diagnostics.push(Self::argument_error(
                 format!("method `{name}` expects `{expected}`, found `{found}`"),
                 arg.span,
+                expected,
+                &self.resolve(&found),
             ));
         }
     }

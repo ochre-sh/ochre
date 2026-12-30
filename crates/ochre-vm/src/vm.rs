@@ -824,7 +824,9 @@ impl Vm {
                                 ("replace", [Value::Str(from), Value::Str(to)]) => {
                                     Value::Str(Arc::new(text.replace(from.as_str(), to.as_str())))
                                 }
-                                ("trim" | "len", []) | ("contains" | "split", [_]) => {
+                                ("trim" | "len", []) | ("contains" | "split" | "split_once"
+                                    | "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix", [_])
+                                | ("slice", [_, _]) => {
                                     args.insert(0, receiver);
                                     self.call_native_builtin(&method_name, args, span, stdout)?
                                 }
@@ -1231,6 +1233,9 @@ impl Vm {
         span: Span,
         stdout: &mut dyn Write,
     ) -> Result<Value, ExecStop> {
+        if name == "join" {
+            return self.call_native_builtin("join_strings", args, span, stdout);
+        }
         if matches!(name, "map" | "filter" | "reduce" | "push" | "contains" | "len") {
             return self.call_native_builtin(name, args, span, stdout);
         }

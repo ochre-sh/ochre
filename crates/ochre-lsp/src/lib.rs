@@ -815,7 +815,11 @@ fn check_single_doc(ws: &mut WorkspaceState, uri: &Uri) -> HashSet<Uri> {
                 range: Range::new(start, end),
                 severity: Some(severity),
                 source: Some("ochre".to_string()),
-                message: d.message,
+                code: d.code.map(|code| lsp_types::NumberOrString::String(code.into())),
+                message: match d.help {
+                    Some(help) => format!("{}\nhelp: {help}", d.message),
+                    None => d.message,
+                },
                 related_information,
                 ..Default::default()
             });
@@ -1222,6 +1226,27 @@ fn build_completions(symbols: Option<&SymbolTable>) -> Vec<CompletionItem> {
 mod tests {
     use super::*;
     use ochre_syntax::parse;
+
+    #[test]
+    fn method_diagnostic_includes_code_and_help() {
+        let mut ws = WorkspaceState::default();
+        let path = std::env::temp_dir().join("ochre-method-typo.och");
+        let uri = file_path_to_uri(&path).unwrap();
+        ws.docs.insert(uri.clone(), DocState {
+            text: r#"say("abc".start_with("a"))"#.into(),
+            version: None,
+            path: Some(path),
+            symbols: SymbolTable::default(),
+            deps: HashSet::new(),
+            namespaces: HashMap::new(),
+            imports: HashMap::new(),
+            definitions: HashMap::new(),
+        });
+        check_single_doc(&mut ws, &uri);
+        let diagnostic = &ws.diag_owners[&uri][&uri][0];
+        assert_eq!(diagnostic.code, Some(lsp_types::NumberOrString::String("E0205".into())));
+        assert!(diagnostic.message.contains("did you mean `starts_with`?"));
+    }
 
     #[test]
     fn extensionless_import_tracks_unsaved_candidates() {

@@ -262,20 +262,35 @@ pub struct TypeChecker {
 }
 
 // Limit work on long identifiers and avoid guessing when two names are equally close.
-fn spelling_hint<'a>(name: &str, names: impl Iterator<Item = &'a String>) -> Option<&'a str> {
+fn spelling_hint<'a, T: AsRef<str> + ?Sized + 'a>(name: &str, names: impl Iterator<Item = &'a T>) -> Option<&'a str> {
     if name.len() > 64 || name.chars().count() < 3 {
         return None;
     }
     let mut suggestion = None;
     for candidate in names {
+        let candidate = candidate.as_ref();
         if candidate.len() <= 64 && strsim::osa_distance(name, candidate) == 1 {
-            if suggestion.is_some_and(|other| other != candidate.as_str()) {
+            if suggestion.is_some_and(|other| other != candidate) {
                 return None;
             }
-            suggestion = Some(candidate.as_str());
+            suggestion = Some(candidate);
         }
     }
     suggestion
+}
+
+fn name_error(
+    message: String,
+    span: Span,
+    code: &'static str,
+    suggestion: Option<&str>,
+    fallback: &str,
+) -> Diagnostic {
+    let error = Diagnostic::error(message, span).with_code(code);
+    match suggestion {
+        Some(candidate) => error.with_help(format!("did you mean `{candidate}`?")),
+        None => error.with_help(fallback),
+    }
 }
 
 impl TypeChecker {
@@ -349,6 +364,19 @@ impl TypeChecker {
                 params.iter().any(|p| self.occurs(var_id, p)) || self.occurs(var_id, &ret)
             }
             _ => false,
+        }
+    }
+
+    fn argument_error(message: String, span: Span, expected: &Type, found: &Type) -> Diagnostic {
+        let error = Diagnostic::error(message, span).with_code("E0207");
+        match (expected, found) {
+            (Type::Int, Type::Str) => error.with_help(
+                "use an integer literal or call `parse_int(text)` and handle the Result",
+            ),
+            _ => match Self::dynamic_conversion_help(expected, found) {
+                Some(help) => error.with_help(help),
+                None => error,
+            },
         }
     }
 
@@ -560,6 +588,17 @@ impl TypeChecker {
                 Type::Result(Box::new(Type::Void), Box::new(Type::Str)),
             ),
         );
+        for (name, result) in [
+            ("starts_with", Type::Bool),
+            ("ends_with", Type::Bool),
+            ("strip_prefix", Type::Option(Box::new(Type::Str))),
+            ("strip_suffix", Type::Option(Box::new(Type::Str))),
+            ("split_once", Type::List(Box::new(Type::Str))),
+        ] {
+            self.functions.insert(name.into(), (vec![Type::Str, Type::Str], result));
+        }
+        self.functions.insert("slice".into(), (vec![Type::Str, Type::Int, Type::Int], Type::Str));
+        self.functions.insert("join_strings".into(), (vec![Type::List(Box::new(Type::Str)), Type::Str], Type::Str));
         self.functions.insert(
             "split".into(),
             (vec![Type::Str, Type::Str], Type::List(Box::new(Type::Str))),
@@ -1476,9 +1515,11 @@ impl TypeChecker {
                                         ));
                                     }
                                 } else {
-                                    self.diagnostics.push(Diagnostic::error(
+                                    self.diagnostics.push(name_error(
                                         format!("struct `{sname}` has no field `{field}`"),
                                         *span,
+                                        "E0204", spelling_hint(field, sinfo.fields.keys()),
+                                        "check the field names in the struct declaration",
                                     ));
                                 }
                             }
@@ -1934,16 +1975,26 @@ impl TypeChecker {
                             } else {
                                 for (p, (a, aspan)) in params.iter().skip(1).zip(arg_tys.iter()) {
                                     if !p.is_compatible(a) {
-                                        self.diagnostics.push(Diagnostic::error(
+                                        self.diagnostics.push(Self::argument_error(
                                             format!(
                                                 "method argument mismatch: expected `{p}`, found `{a}`"
                                             ),
-                                            *aspan,
+                                            *aspan, p, a,
                                         ));
                                     }
                                 }
                             }
                             return (ret, ControlFlow::Fallthrough);
+                        }
+                        if self.structs.get(sname).is_some_and(|info| !info.fields.contains_key(field)) {
+                            let methods = self.methods.keys().filter(|(owner, _)| owner == sname)
+                                .map(|(_, method)| method);
+                            self.diagnostics.push(name_error(
+                                format!("struct `{sname}` has no method `{field}`"),
+                                callee.span, "E0205", spelling_hint(field, methods),
+                                "check the methods declared for this struct",
+                            ));
+                            return (Type::Error, ControlFlow::Fallthrough);
                         }
                     }
                 }
@@ -1990,9 +2041,9 @@ impl TypeChecker {
                                 if self.unify(p, a).is_err() {
                                     let shown_p = self.resolve(p);
                                     let shown_a = self.resolve(a);
-                                    self.diagnostics.push(Diagnostic::error(
+                                    self.diagnostics.push(Self::argument_error(
                                         format!("argument type mismatch: expected `{shown_p}`, found `{shown_a}`"),
-                                        *aspan,
+                                        *aspan, &shown_p, &shown_a,
                                     ));
                                 }
                             }
@@ -2022,9 +2073,11 @@ impl TypeChecker {
                             if let Some(fty) = sinfo.fields.get(field) {
                                 return (fty.clone(), ControlFlow::Fallthrough);
                             }
-                            self.diagnostics.push(Diagnostic::error(
+                            self.diagnostics.push(name_error(
                                 format!("struct `{sname}` has no field `{field}`"),
                                 expr.span,
+                                "E0204", spelling_hint(field, sinfo.fields.keys()),
+                                "check the field names in the struct declaration",
                             ));
                         }
                         Type::Any
@@ -2115,9 +2168,11 @@ impl TypeChecker {
                             ));
                         }
                     } else {
-                        self.diagnostics.push(Diagnostic::error(
+                        self.diagnostics.push(name_error(
                             format!("struct `{name}` has no field `{fname}`"),
                             field.name_span,
+                            "E0204", spelling_hint(fname, sinfo.fields.keys()),
+                            "check the field names in the struct declaration",
                         ));
                     }
                 }
@@ -3165,6 +3220,12 @@ impl TypeChecker {
                 Type::Void
             }
             BuiltinKind::Join => {
+                if args.len() == 2 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "`join` expects one task", call_span,
+                    ).with_help("to join strings use `parts.join(separator)` or `join_strings(parts, separator)`"));
+                    return Type::Error;
+                }
                 if !check_arity(&mut self.diagnostics, "join", 1) {
                     for a in args {
                         self.check_expr(a);
@@ -3306,9 +3367,14 @@ impl TypeChecker {
                     } else if self.enums.contains_key(other) {
                         Type::Enum(other.to_string())
                     } else {
-                        self.diagnostics.push(Diagnostic::error(
+                        self.diagnostics.push(name_error(
                             format!("unknown type `{other}`"),
                             te.span,
+                            "E0206",
+                            spelling_hint(other, ["Int", "Float", "Bool", "Str", "String", "Void"]
+                                .into_iter().chain(self.structs.keys().chain(self.enums.keys())
+                                    .map(String::as_str).filter(|n| !n.contains('#')))),
+                            "check the type declaration or run `ochre guide types`",
                         ));
                         Type::Any
                     }

@@ -194,6 +194,57 @@ pub fn call_native(
             }
             None => Err("`json_stringify` expects 1 argument".into()),
         },
+        "starts_with" | "ends_with" | "strip_prefix" | "strip_suffix" | "split_once" => {
+            let [Value::Str(text), Value::Str(pattern)] = args.as_slice() else {
+                return Err(format!("`{name}` expects (Str, Str)"));
+            };
+            let pattern = pattern.as_str();
+            let string = |s: &str| Value::Str(Arc::new(s.to_owned()));
+            match name {
+                "starts_with" => Ok(Value::Bool(text.starts_with(pattern))),
+                "ends_with" => Ok(Value::Bool(text.ends_with(pattern))),
+                "split_once" => {
+                    let parts = match text.split_once(pattern) {
+                        Some((left, right)) => vec![string(left), string(right)],
+                        None => vec![Value::Str(text.clone())],
+                    };
+                    Ok(Value::List(Arc::new(parts)))
+                }
+                _ => {
+                    let rest = if name == "strip_prefix" {
+                        text.strip_prefix(pattern)
+                    } else {
+                        text.strip_suffix(pattern)
+                    };
+                    Ok(Value::Option(rest.map(|s| Box::new(string(s)))))
+                }
+            }
+        }
+        "slice" => {
+            let [Value::Str(text), Value::Int(start), Value::Int(end)] = args.as_slice() else {
+                return Err("`slice` expects (Str, Int, Int)".into());
+            };
+            let bound = |i: i64| usize::try_from(i.max(0)).unwrap_or(usize::MAX).min(text.len());
+            let start = bound(*start);
+            let count = bound(*end).saturating_sub(start);
+            Ok(Value::Str(Arc::new(text.chars().skip(start).take(count).collect())))
+        }
+        "join_strings" => {
+            let [Value::List(parts), Value::Str(separator)] = args.as_slice() else {
+                return Err("`join_strings` expects (List<Str>, Str)".into());
+            };
+            let mut text = String::new();
+            for (index, part) in parts.iter().enumerate() {
+                let Value::Str(part) = part else {
+                    return Err("`join_strings` needs a list of strings".into());
+                };
+                if index > 0 {
+                    text.push_str(separator);
+                }
+                text.push_str(part);
+            }
+            Ok(Value::Str(Arc::new(text)))
+        }
         "split" => match (args.first(), args.get(1)) {
             (Some(Value::Str(s)), Some(Value::Str(sep))) => {
                 let parts: Vec<Value> = if sep.is_empty() {
@@ -460,6 +511,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "json_parse",
     "json_stringify",
     "http_serve",
+    "starts_with",
+    "ends_with",
+    "strip_prefix",
+    "strip_suffix",
+    "split_once",
+    "slice",
+    "join_strings",
     "split",
     "trim",
     "contains",

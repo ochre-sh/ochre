@@ -29,8 +29,10 @@ Keep this workflow possible without a model provider, account, hosted editor or 
 1. **Make compiler feedback predictable.** Start with the [check protocol](docs/check-json.md).
    - [x] Add opt-in `ochre check --json` for files and projects. Keep normal output and exit behavior.
    - [x] Return source spans, help, related locations, stable category codes and specific IDs for common binding mistakes.
+   - [x] Suggest unambiguous corrections for fields, methods and type names. Forward diagnostic IDs and help to the editor and explain common argument mistakes.
    - [ ] Assign dedicated IDs to remaining diagnostics. Expose expected and actual types, safe edit ranges, applicability and matching guide topics. Test schema compatibility and parity with editor diagnostics.
 2. **Teach the installed language offline.**
+   - [x] Add prefix and suffix checks and removal, first-match splitting, Unicode slicing and string joining to the VM and `ochre guide strings`.
    - [x] Implement [`ochre guide`](docs/guide.md) with basics, types, errors, collections, JSON, concurrency, packages, targets and standard library topics. Add search and JSON. Generate signatures from compiler definitions and test every runnable example against the development compiler.
    - [ ] Recheck the embedded guide against the packaged release candidate and publish matching web examples.
    - [x] Implement [`ochre show SYMBOL` and `ochre map`](docs/inspect.md) for definitions, signatures, comments, examples, reachable modules, exports, imports and tests. Reuse the compiler symbol table and Edition 2026 linker used by the LSP. Support text and JSON.

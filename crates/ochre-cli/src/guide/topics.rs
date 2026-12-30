@@ -63,6 +63,18 @@ say(next_id("oops") ?? 0)"#,
     },
     Topic {
         module: None,
+        name: "strings",
+        summary: "Split, slice and reassemble text",
+        detail: "split_once returns one part if the separator is absent and two otherwise. An empty separator matches at the start. slice counts Unicode scalars, clamps both bounds and excludes the end. Reversed ranges are empty. Prefix and suffix removal return Option<Str>. Use parts.join(separator) or join_strings(parts, separator).",
+        example: r#"let parts = "/go/blue?q=what?now&format=json".split_once("?")
+say(parts[0].slice(4, 8))
+say(parts[1])
+say(parts.join("?"))"#,
+        stdout: "blue\nq=what?now&format=json\n/go/blue?q=what?now&format=json\n",
+        functions: &["starts_with", "ends_with", "strip_prefix", "strip_suffix", "split", "split_once", "slice", "join_strings"],
+    },
+    Topic {
+        module: None,
         name: "collections",
         summary: "Transform lists and look up map entries",
         detail: "Lists and maps use copy-on-write values. Editing a copy preserves the original.\nChain methods with a leading dot. Use parentheses for callbacks with multiple parameters.",

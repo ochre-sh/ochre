@@ -18,6 +18,7 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 | `ochre guide basics` | Bindings, functions and execution order |
 | `ochre guide types` | Records, annotations and inference |
 | `ochre guide errors` | Handling failure and choosing a fallback |
+| `ochre guide strings` | Prefixes, suffixes, Unicode slicing, splitting and joining |
 | `ochre guide collections` | Lists, maps and higher-order operations |
 | `ochre guide json` | Parsing and checking dynamic values |
 | `ochre guide concurrency` | Tasks, channels and the CLI VM |
@@ -31,6 +32,32 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 Search ignores case and matches substrings in lesson names, summaries, explanations, examples, related function names and built-in notes. Choose either an exact name or a search term. Blank input returns the index.
 
 The compiler supplies the type names for free functions. The guide uses `_` for a type placeholder and `<dynamic>` for a value that needs checked extraction. These are display conventions. The checker can impose additional requirements, such as matching a channel's message type. See each function's note and use [ochre check --json](check-json.md) for actual calls. Receiver methods and project-defined symbols are outside this index.
+
+## Working with strings
+
+Use `ochre run` for these examples. The browser shares the VM. Native compilation does not yet support these methods.
+
+```ochre
+let route = "/go/blue?next=a?b&format=json"
+let parts = route.split_once("?")
+say(parts[0].strip_prefix("/go/") ?? "unknown")
+if parts.len() == 2 {
+    say(parts[1])
+}
+say(parts.join("?"))
+```
+
+The second line of output is `next=a?b&format=json`. The last line restores the original route.
+
+| Operation | Result |
+| --- | --- |
+| `text.starts_with(prefix)`, `text.ends_with(suffix)` | Case-sensitive Boolean test |
+| `text.strip_prefix(prefix)`, `text.strip_suffix(suffix)` | Remove one match and return `Some(rest)`, or `None` if absent |
+| `text.split_once(sep)` | A list with two parts, including empty parts, or just the original text if absent. An empty separator matches at the start. |
+| `text.slice(start, end)` | Unicode scalars from start inclusive to end exclusive, counting from zero. Bounds clamp to the text. Reversed ranges return empty text. |
+| `parts.join(sep)` | Combine a list of strings with the given separator. An empty list produces empty text. |
+
+The same operations accept the receiver as the first function argument, as in `slice("A🦀é", 1, 2)`. For lists use `join_strings(parts, sep)` because `join(task)` waits for a task.
 
 ## Agent workflow
 
