@@ -52,7 +52,7 @@ jobs:
       - name: Check packaged CLI
         shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           mkdir unpacked
           if [[ "${{ matrix.archive }}" == zip ]]; then
             unzip ochre-*.zip -d unpacked
@@ -61,7 +61,7 @@ jobs:
             tar xzf ochre-*.tar.gz -C unpacked
             cli="$PWD/unpacked/ochre"
           fi
-          "$cli" build-info --json | tee identity.json
+          "$cli" build-info | tee identity.json
           grep e27229d4eba90d157bb8bc4dd91b036a3bb456a3 identity.json
           grep '0.1.0-alpha.9' identity.json
           "$cli" init parcel
