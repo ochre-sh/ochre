@@ -1,0 +1,9 @@
+from "batch" import manifest
+
+fn main() {
+    say(manifest(args()))
+}
+
+test "legacy manifest" {
+    assert(manifest([" a |2", "b|4", "oops"]) == "a:140;b:180;total:320")
+}

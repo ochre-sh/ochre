@@ -1,0 +1,14 @@
+from "model" import Parcel
+
+export fn decode(row: Str) -> Parcel? {
+    let fields = row.split("|")
+    if fields.len() != 2 {
+        return None
+    }
+    let id = fields[0].trim()
+    let weight = parse_int(fields[1].trim()) ?? 0
+    if id.is_empty() || weight < 1 || weight > 999 {
+        return None
+    }
+    return Some(Parcel { tracking: id, weight: weight })
+}

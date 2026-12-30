@@ -1,0 +1,7 @@
+from "model" import Parcel
+
+from "rates" import cents
+
+export fn label(p: Parcel) -> Str {
+    return "{p.tracking}:{cents(p)}"
+}

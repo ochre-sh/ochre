@@ -1,0 +1,22 @@
+from "input" import decode
+
+from "output" import label
+
+from "rates" import cents
+
+export fn manifest(rows: List<Str>) -> Str {
+    var lines: List<Str> = []
+    var total = 0
+    for row in rows {
+        match decode(row) {
+            Some(p) => {
+                lines = lines.push(label(p))
+                total = total + cents(p)
+            },
+            None => {
+            },
+        }
+    }
+    lines = lines.push("total:{total}")
+    return lines.join(";")
+}

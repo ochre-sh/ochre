@@ -1,0 +1,5 @@
+from "model" import Parcel
+
+export fn cents(p: Parcel) -> Int {
+    return 100 + p.weight * 20
+}

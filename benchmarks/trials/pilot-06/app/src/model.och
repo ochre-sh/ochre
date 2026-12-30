@@ -1,0 +1,4 @@
+export struct Parcel {
+    tracking: Str,
+    weight: Int,
+}
