@@ -73,6 +73,8 @@ For a file named `main.och` containing `say(missing)`, the report looks like thi
 | E0302 | The single-file browser playground cannot load imports |
 | E0303 | Operation unavailable in the browser runtime |
 
+When parsing can recover and imports still link, `check` reports syntax errors first and then type errors from recovered declarations in the same invocation. `map` and `context` use the same recovery mode. Missing declarations can hide other errors or cause follow-on messages. Fix syntax and recheck before relying on inferred types. An unresolved import can still block type analysis. Target compilation never runs on a recovered program.
+
 The type checker reports identical diagnostics once, preserving the first occurrence. The span, including its file, and all diagnostic details must match. Identical messages at separate locations remain separate. Imported types appear with their module name, such as `model.Parcel`, without the compiler's numeric suffix. Use the diagnostic file and byte offsets to identify the source.
 
 Keep published IDs tied to their meanings. Broad categories can gain more specific codes as coverage grows. Consumers should handle unfamiliar codes without falling back to parsing messages.

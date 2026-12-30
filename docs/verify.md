@@ -29,6 +29,7 @@ Run `ochre verify [PATH]` in CI with dependencies already installed. The default
 - Project mode checks the manifest entry and resolves declared dependencies offline. Single-file mode resolves imports offline and skips project-wide validation.
 - The formatter compares source in memory. Project scope covers the entry and `.och` files in `src/`, `tests/` and `examples/`. Discovery skips nested symlinks, `.ochre/` and `target/`.
 - Syntax includes loading imports. Type and target checks cover the entry and its import graph. The default target is VM. Repeat `--target` or use a comma-separated list.
+- After recoverable syntax errors, verification can still report independent type errors. The types step is skipped if recovery finds no errors to report. Syntax failures block target checks and test execution.
 - Each project example is independently loaded and type-checked. Examples are never run as demonstrations.
 - The VM test runner executes named tests and `test_*` functions in the entry and project source and test directories. **Test files can execute top-level code and have normal CLI permissions.** Use `--no-tests` for untrusted projects. Test output is captured in the report. Verification itself never reformats source.
 

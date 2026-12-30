@@ -274,3 +274,45 @@ fn unclosed_call_keeps_the_next_declaration_and_one_diagnostic() {
         .iter()
         .any(|s| s["name"] == "after"));
 }
+
+#[test]
+fn context_is_bounded_and_finds_direct_types_tests_and_callers() {
+    let p = Project::new("context");
+    p.edition("");
+    p.write("model.och", "export struct Parcel { weight: Int }");
+    p.write(
+        "main.och",
+        r#"from "model" import Parcel
+/// Charge in cents 🦀
+fn fee(p: Parcel) => p.weight * 5
+fn invoice(p: Parcel) => "total {fee(p)}"
+fn unrelated() => "fee(p)"
+test "price" { assert(fee(Parcel { weight: 2 }) == 10) }
+exit(42)"#,
+    );
+    let report = p.json(&["context", "fee"], true);
+    let text = report["context"].as_str().unwrap();
+    for word in [
+        "Charge in cents 🦀",
+        "struct Parcel",
+        "test \"price\"",
+        "invoice",
+        "model.och",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+    assert!(!text.contains("unrelated"));
+    assert_eq!(report["estimated_tokens"], text.len().div_ceil(4));
+    let id = report["symbol"].as_str().unwrap();
+    let tiny = p.json(&["context", id, "--budget", "1"], true);
+    assert_eq!(tiny["context"], "");
+    assert!(!tiny["omitted"].as_array().unwrap().is_empty());
+    assert_eq!(
+        p.json(&["context", "no_such"], false)["error"]["code"],
+        "not_found"
+    );
+    p.write("main.och", "fn fee() => missing_name\n");
+    let partial = p.json(&["context", "fee"], false);
+    assert_eq!(partial["partial"], true);
+    assert!(partial["context"].as_str().unwrap().contains("E0202"));
+}

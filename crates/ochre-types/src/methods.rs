@@ -1,15 +1,10 @@
 use super::{Diagnostic, Expr, Span, Type, TypeChecker};
 
-impl TypeChecker {
-    pub(super) fn check_value_method(
-        &mut self,
-        receiver: &Type,
-        name: &str,
-        args: &[Expr],
-        span: Span,
-    ) -> Type {
+impl Type {
+    /// Built-in method names and explicit argument counts shared with the offline guide.
+    pub fn value_methods(&self) -> &'static [(&'static str, usize)] {
         use Type::*;
-        let methods: &[(&str, usize)] = match receiver {
+        match self {
             Str => &[
                 ("trim", 0),
                 ("lower", 0),
@@ -49,7 +44,20 @@ impl TypeChecker {
             ],
             Map(_, _) => &[("len", 0), ("is_empty", 0), ("contains", 1)],
             _ => &[],
-        };
+        }
+    }
+}
+
+impl TypeChecker {
+    pub(super) fn check_value_method(
+        &mut self,
+        receiver: &Type,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Type {
+        use Type::*;
+        let methods = receiver.value_methods();
         let Some(&(_, arity)) = methods.iter().find(|(method, _)| *method == name) else {
             let hint = super::spelling_hint(name, methods.iter().map(|(method, _)| *method));
             let guide = if matches!(receiver, Str) {

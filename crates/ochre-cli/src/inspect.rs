@@ -1,6 +1,8 @@
 //! Project inspection uses the same linked program and symbol table as the compiler.
-use crate::{check_output::encode, load_modules, resolve_entry, CheckOutput};
+mod context;
+use crate::{check_output::encode, load_for_analysis, resolve_entry, CheckOutput};
 use clap::Args;
+pub use context::Context;
 use ochre_diagnostics::{SourceMap, Span};
 use ochre_project::{modules::Modules, Project};
 use ochre_syntax::ast::{FnDef, Item, Program, StmtKind};
@@ -290,45 +292,49 @@ impl Index {
         } else {
             output
         };
-        let (sources, graph, table, diagnostics) = match load_modules(&entry, loader, false) {
-            Ok((_, sources, mut graph)) => {
-                let program = Program {
-                    items: std::mem::take(&mut graph.items),
-                };
-                let (table, errors) = ochre_types::analyze(&program);
-                if !recover && !errors.is_empty() {
-                    return Err(output.errors(&sources, &errors, "E0200"));
+        let (sources, graph, table, diagnostics) =
+            match load_for_analysis(&entry, loader, false, recover) {
+                Ok((_, sources, mut graph)) => {
+                    let program = Program {
+                        items: std::mem::take(&mut graph.items),
+                    };
+                    let (table, type_errors) = ochre_types::analyze(&program);
+                    let mut errors = graph.parse_errors.take().unwrap_or_default();
+                    let independent = crate::independent_errors(type_errors, &errors);
+                    errors.extend(independent);
+                    if !recover && !errors.is_empty() {
+                        return Err(output.errors(&sources, &errors, "E0200"));
+                    }
+                    graph.items = program.items;
+                    let diagnostics = encode(&sources, &errors, "E0200");
+                    (
+                        sources,
+                        graph,
+                        errors.is_empty().then_some(table),
+                        diagnostics,
+                    )
                 }
-                graph.items = program.items;
-                let diagnostics = encode(&sources, &errors, "E0200");
-                (
-                    sources,
-                    graph,
-                    errors.is_empty().then_some(table),
-                    diagnostics,
-                )
-            }
-            Err(code) if !recover => return Err(code),
-            Err(_) => {
-                let mut sources = SourceMap::new();
-                let mut graph = Modules::default();
-                let errors = graph.outline(&entry, &mut sources);
-                // The strict loader may report the same parse error using a
-                // relative path. Prefer the outline's complete parser output.
-                let mut diagnostics = encode(&sources, &errors, "E0103");
-                let has_parse_errors = errors
-                    .iter()
-                    .any(|d| matches!(d.code, Some("E0101" | "E0102")));
-                let mut original = captured.into_inner();
-                original.retain(|d| {
-                    !(has_parse_errors && matches!(d["code"].as_str(), Some("E0101" | "E0102")))
-                        && !diagnostics.contains(d)
-                });
-                original.append(&mut diagnostics);
-                let diagnostics = original;
-                (sources, graph, None, diagnostics)
-            }
-        };
+                Err(code) if !recover => return Err(code),
+                Err(_) => {
+                    let mut sources = SourceMap::new();
+                    let mut graph = Modules::default();
+                    let errors = graph.outline(&entry, &mut sources);
+                    // The strict loader may report the same parse error using a
+                    // relative path. Prefer the outline's complete parser output.
+                    let mut diagnostics = encode(&sources, &errors, "E0103");
+                    let has_parse_errors = errors
+                        .iter()
+                        .any(|d| matches!(d.code, Some("E0101" | "E0102")));
+                    let mut original = captured.into_inner();
+                    original.retain(|d| {
+                        !(has_parse_errors && matches!(d["code"].as_str(), Some("E0101" | "E0102")))
+                            && !diagnostics.contains(d)
+                    });
+                    original.append(&mut diagnostics);
+                    let diagnostics = original;
+                    (sources, graph, None, diagnostics)
+                }
+            };
         let mut modules: Vec<_> = graph
             .files
             .iter()
@@ -371,6 +377,52 @@ impl Index {
             modules,
             diagnostics,
         })
+    }
+
+    fn select(&self, query: &str, json: bool) -> Result<&Symbol, ExitCode> {
+        let matches = self.lookup(query);
+        let [symbol] = matches.as_slice() else {
+            let (code, message) = if matches.is_empty() {
+                (
+                    "not_found",
+                    format!(
+                        "No declaration for {:?}. Run ochre map to list symbols.",
+                        query
+                    ),
+                )
+            } else {
+                (
+                    "ambiguous",
+                    format!("Multiple declarations for {:?}. Choose a map ID.", query),
+                )
+            };
+            if json {
+                let candidates: Vec<_> = matches
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "id":s.id, "file": self.modules[s.span.file_id as usize].file,
+                            "line":s.line, "signature":s.signature, "accessible_as":s.accessible_as,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    json!({"schema_version":1,"compiler_version":VERSION,"ok":false,
+                    "error":{"code":code,"message":message,"candidates":candidates}})
+                );
+            } else {
+                eprintln!("{message}");
+                for s in matches {
+                    eprintln!(
+                        "  {}  {}:{}",
+                        s.id, self.modules[s.span.file_id as usize].file, s.line
+                    );
+                }
+            }
+            return Err(ExitCode::FAILURE);
+        };
+        Ok(symbol)
     }
 
     fn lookup(&self, query: &str) -> Vec<&Symbol> {
@@ -452,50 +504,9 @@ impl Show {
             Ok(i) => i,
             Err(code) => return code,
         };
-        let matches = index.lookup(&self.symbol);
-        let [symbol] = matches.as_slice() else {
-            let (code, message) = if matches.is_empty() {
-                (
-                    "not_found",
-                    format!(
-                        "No declaration for {:?}. Run ochre map to list symbols.",
-                        self.symbol
-                    ),
-                )
-            } else {
-                (
-                    "ambiguous",
-                    format!(
-                        "Multiple declarations for {:?}. Choose a map ID.",
-                        self.symbol
-                    ),
-                )
-            };
-            if self.json {
-                let candidates: Vec<_> = matches
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "id":s.id, "file": index.modules[s.span.file_id as usize].file,
-                            "line":s.line, "signature":s.signature, "accessible_as":s.accessible_as,
-                        })
-                    })
-                    .collect();
-                println!(
-                    "{}",
-                    json!({"schema_version":1,"compiler_version":VERSION,"ok":false,
-                    "error":{"code":code,"message":message,"candidates":candidates}})
-                );
-            } else {
-                eprintln!("{message}");
-                for s in matches {
-                    eprintln!(
-                        "  {}  {}:{}",
-                        s.id, index.modules[s.span.file_id as usize].file, s.line
-                    );
-                }
-            }
-            return ExitCode::FAILURE;
+        let symbol = match index.select(&self.symbol, self.json) {
+            Ok(s) => s,
+            Err(code) => return code,
         };
         let file = &index.modules[symbol.span.file_id as usize].file;
         let span = symbol.span;

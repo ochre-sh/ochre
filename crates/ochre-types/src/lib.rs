@@ -1266,7 +1266,7 @@ impl TypeChecker {
                         let mut diag = Diagnostic::error(
                             format!(
                                 "function `{}` expects return type `Void`, found `{resolved_body}`",
-                                f.name
+                                display_nominal_name(&f.name)
                             ),
                             span,
                         )
@@ -1298,7 +1298,7 @@ impl TypeChecker {
                         Diagnostic::error(
                             format!(
                                 "missing return statement in function `{}`: expected `{ret_ty}`, not all paths return a value",
-                                f.name
+                                display_nominal_name(&f.name)
                             ),
                             f.body.span,
                         )
@@ -1309,7 +1309,7 @@ impl TypeChecker {
                         Diagnostic::error(
                             format!(
                                 "function `{}` expects return type `{ret_ty}`, found `{resolved_body}`",
-                                f.name
+                                display_nominal_name(&f.name)
                             ),
                             f.body.tail.as_ref().map(|t| t.span).unwrap_or(f.body.span),
                         )

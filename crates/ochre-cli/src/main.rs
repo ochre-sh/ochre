@@ -59,6 +59,8 @@ enum Commands {
     Map(inspect::Map),
     /// Show a declaration by name, namespace, method or map ID
     Show(inspect::Show),
+    /// Collect a declaration, related source and diagnostics within a token budget
+    Context(inspect::Context),
     /// Print package version, source revision and target as JSON
     BuildInfo,
     /// Add a registry package
@@ -183,6 +185,7 @@ fn run_cli() -> ExitCode {
         (Some(Commands::Guide(guide)), _) => guide.run(),
         (Some(Commands::Map(map)), _) => map.run(),
         (Some(Commands::Show(show)), _) => show.run(),
+        (Some(Commands::Context(context)), _) => context.run(),
         (Some(Commands::BuildInfo), _) => {
             println!(r#"{{"version":"{}","revision":"{}","target":"{}"}}"#,
                 env!("CARGO_PKG_VERSION"), env!("OCHRE_REVISION"), env!("OCHRE_TARGET"));
@@ -273,12 +276,21 @@ fn load_program(file: &Path, output: CheckOutput) -> Result<(String, SourceMap, 
 }
 
 fn load_modules(file: &Path, output: CheckOutput, online: bool) -> Result<(String, SourceMap, Modules), ExitCode> {
+    load_for_analysis(file, output, online, false)
+}
+
+fn load_for_analysis(
+    file: &Path, output: CheckOutput, online: bool, recover: bool,
+) -> Result<(String, SourceMap, Modules), ExitCode> {
     let mut sources = SourceMap::new();
     let mut modules = Modules::default();
+    modules.parse_errors = recover.then(Vec::new);
     let name = if ochre_project::modules::edition(file) {
         let (name, text) = read_source(file, output)?;
         if let Err(error) = modules.load(file, text, &mut sources, online, &|_| None) {
-            return Err(output.errors(&sources, &[error], "E0103"));
+            let mut errors = modules.parse_errors.unwrap_or_default();
+            errors.push(error);
+            return Err(output.errors(&sources, &errors, "E0103"));
         }
         name
     } else {
@@ -304,7 +316,9 @@ fn load_module_recursive(
     let (name, src) = read_source(file, output)?;
     let file_id = sources.add_file(name.clone(), src.clone());
     let (program, diags) = parse_with_file(&src, file_id);
-    if !diags.is_empty() {
+    if let Some(errors) = &mut modules.parse_errors {
+        errors.extend(diags);
+    } else if !diags.is_empty() {
         return Err(output.errors(sources, &diags, "E0102"));
     }
 
@@ -335,18 +349,36 @@ fn load_module_recursive(
     Ok(name)
 }
 
+/// A recovered block may have lost its tail expression or a return statement.
+/// Keep independent errors, but don't diagnose a region containing a syntax error twice.
+fn independent_errors(
+    mut errors: Vec<Diagnostic>,
+    syntax: &[Diagnostic],
+) -> Vec<Diagnostic> {
+    if !syntax.is_empty() {
+        errors.retain(|error| !syntax.iter().any(|parse| {
+            error.span.file_id == parse.span.file_id
+                && error.span.start <= parse.span.start
+                && parse.span.start < error.span.end
+        }));
+    }
+    errors
+}
+
 fn check_file(file: Option<PathBuf>, output: CheckOutput, target: Option<targets::Target>) -> ExitCode {
     let file = match resolve_entry(file) {
         Ok(file) => file,
         Err(message) => return output.failure("E0001", message),
     };
-    let (name, sources, modules) = match load_modules(&file, output, true) {
+    let (name, sources, modules) = match load_for_analysis(&file, output, true, true) {
         Ok(loaded) => loaded,
         Err(status) => return status,
     };
     let program = Program { items: modules.items };
     let mut checker = ochre_types::TypeChecker::new();
-    let diags = checker.check_program(&program);
+    let mut diags = modules.parse_errors.unwrap_or_default();
+    let errors = independent_errors(checker.check_program(&program), &diags);
+    diags.extend(errors);
     if !diags.is_empty() {
         return output.errors(&sources, &diags, "E0200");
     }

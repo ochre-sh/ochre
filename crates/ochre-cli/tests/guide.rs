@@ -191,3 +191,40 @@ fn everyday_words_find_lessons_and_typos_suggest_corrections() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["error"]["suggestion"], "division");
 }
+
+#[test]
+fn methods_are_discoverable_and_all_examples_run() {
+    let methods = guide(&["methods"]);
+    let entries = methods["methods"].as_array().unwrap();
+    assert_eq!(guide(&["min"])["methods"], guide(&["List.min"])["methods"]);
+    assert_eq!(guide(&["min"])["methods"][0]["arity"], 0);
+    assert_eq!(guide(&["Dict"])["topics"][0]["name"], "collections");
+    assert_eq!(guide(&["operators"])["topics"][0]["name"], "operators");
+    assert_eq!(
+        guide(&["--search", "list.min"])["methods"][0]["name"],
+        "min"
+    );
+    assert_eq!(guide(&["std"])["methods"], methods["methods"]);
+    let dir =
+        Scratch(std::env::temp_dir().join(format!("ochre-method-guide-{}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let program: String = entries
+        .iter()
+        .map(|m| format!("say({})\n", m["example"].as_str().unwrap()))
+        .collect();
+    fs::write(dir.0.join("main.och"), program).unwrap();
+    let out = cli()
+        .current_dir(&dir.0)
+        .args(["run", "main.och"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().lines().count(),
+        entries.len()
+    );
+}

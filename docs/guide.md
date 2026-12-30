@@ -19,6 +19,9 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 | `ochre guide types` | Records, annotations and inference |
 | `ochre guide errors` | Handling failure and choosing a fallback |
 | `ochre guide strings` | Prefixes, suffixes, Unicode slicing, splitting and joining |
+| `ochre guide operators` | Arithmetic, comparisons, logical operators and fallbacks |
+| `ochre guide methods` | Built-in string, list and map methods with runnable expressions |
+| `ochre guide min` or `ochre guide List.min` | The optional minimum for a list |
 | `ochre guide arithmetic` | Integer division, remainder and rounding up |
 | `ochre guide sets` | Track membership and ignore repeated IDs while preserving order |
 | `ochre guide collections` | Lists, maps and higher-order operations |
@@ -27,11 +30,13 @@ cargo run --locked -p ochre-cli -- guide json_parse --json
 | `ochre guide packages` | An Edition 2026 project with two local modules |
 | `ochre guide targets` | Differences between the VM, native compiler and browser |
 | `ochre guide testing` | Named tests and assertions |
-| `ochre guide std` | All built-in functions in alphabetical order |
+| `ochre guide std` | Built-in methods and an alphabetical function list |
 | `ochre guide read_file` | The signature and usage note for one built-in |
 | `ochre guide --search file` | Matching topic summaries and functions |
 
 Search ignores case and matches substrings in lesson names, summaries, explanations, examples, related function names and built-in notes. Blank input returns the index.
+
+Method entries have `receiver`, `name`, explicit argument count (`arity`), `example` and `note`. Read the `methods` array alongside `functions`, especially for names such as `join` that have both forms. Try `ochre guide --search List.min` or `ochre guide Dict` for dictionary syntax. A list minimum returns an optional value. For example, `[350, 300].min() ?? 0` evaluates to 300.
 
 Use familiar terms for direct lookup or search. For example, `ochre guide division` opens arithmetic, `ochre guide struct defaults` opens types and `ochre guide Set` shows membership with a Boolean map. Aliases accept spaces, hyphens or underscores. Use `ochre guide maps` for key-value syntax and `ochre guide map` for the callback function. In JSON, the lesson keeps its canonical name.
 

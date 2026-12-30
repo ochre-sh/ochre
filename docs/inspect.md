@@ -28,6 +28,19 @@ fn Vec2.scale(self: Vec2, k: Int) -> Vec2
 
 Omit PATH to use the entry from the nearest `ochre.toml`. Give a directory to look for a project from there, or give a file to choose a different root. A map covers reachable files only. Point at a separate test file to inspect tests outside the normal import graph. For built-in functions such as `json_parse`, use [ochre guide](guide.md).
 
+## Collect context for one symbol
+
+```sh
+ochre context cents benchmarks/trials/pilot-06/app --budget 2000
+ochre context cents benchmarks/trials/pilot-06/app --budget 500 --json
+```
+
+Use the same symbol names, namespace aliases and IDs as `show`. The default budget is 2,000 estimated tokens. The CLI starts with the declaration, adjacent documentation and diagnostics for its file. It then considers directly named types, tests, dependencies and possible callers. Each source excerpt includes a map ID, file and line. Where a full definition will not fit, the CLI tries its signature before moving on. A very small budget can produce an empty excerpt.
+
+The estimate is UTF-8 bytes divided by four, rounded up. It applies to stdout in text mode and the decoded `context` field in JSON mode. JSON metadata and omission notices are outside the budget. This is a deterministic estimate, independent of model tokenizers. Text mode sends the estimate and omissions to stderr. JSON includes `budget`, `estimated_tokens`, `omitted`, `symbol`, `file`, `line`, `partial` and the project-wide `diagnostic_count`.
+
+Context uses lexical matches within the same file and direct imports. It ignores comments and literal text and checks interpolated expressions. A same-named method can be a false match. Calls through function values, indirect tests and files outside the import graph can be missed. Use the result for navigation. For a broken project, expect exit 1 and inspect `partial` before using the excerpt. If a lookup fails, use the map to resolve the name.
+
 ## Inspect a broken project
 
 Run `ochre map --json` even if the last build failed. A valid map has `ok: true`, `partial: false` and an empty `diagnostics` array. On syntax, import or type errors the command exits 1. Read the JSON before deciding whether to stop.

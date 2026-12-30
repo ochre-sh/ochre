@@ -1,3 +1,4 @@
+mod methods;
 mod topics;
 
 use clap::Args;
@@ -105,7 +106,7 @@ fn builtins() -> Vec<Function> {
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STD: &str =
-    "Built-in functions. _ is a type placeholder. <dynamic> needs checked extraction.";
+    "Built-in functions and methods. _ is a type placeholder. <dynamic> needs checked extraction.";
 
 // Resolve common vocabulary without shadowing exact built-ins such as map.
 const ALIASES: &[(&str, &str)] = &[
@@ -132,6 +133,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("hashset", "sets"),
     ("map syntax", "collections"),
     ("maps", "collections"),
+    ("dict", "collections"),
+    ("operator", "operators"),
     ("dictionary", "collections"),
     ("lists", "collections"),
     ("option", "errors"),
@@ -185,12 +188,36 @@ impl Guide {
             }
         });
 
-        if topics.is_empty() && functions.is_empty() {
+        let catalog = methods::catalog();
+        let methods: Vec<_> = catalog
+            .iter()
+            .filter(|m| {
+                let qualified = format!("{}.{}", m.receiver.to_lowercase(), m.name);
+                if search {
+                    qualified.contains(&query) || m.note.to_lowercase().contains(&query)
+                } else if detail {
+                    match topics[0].name {
+                        "strings" => m.receiver == "Str",
+                        "collections" => m.receiver != "Str",
+                        _ => false,
+                    }
+                } else {
+                    all_functions
+                        || query == "methods"
+                        || query == m.name
+                        || query == qualified
+                        || query == format!(".{}", m.name)
+                }
+            })
+            .collect();
+
+        if topics.is_empty() && functions.is_empty() && methods.is_empty() {
             let suggestion = ochre_types::spelling_hint(
                 &query,
                 TOPICS
                     .iter()
                     .map(|t| t.name)
+                    .chain(catalog.iter().map(|m| m.name))
                     .chain(ALIASES.iter().map(|(word, _)| *word))
                     .chain(ochre_vm::stdlib::BUILTIN_NAMES.iter().copied()),
             );
@@ -233,7 +260,7 @@ impl Guide {
                 "{}",
                 json!({
                     "schema_version":1, "compiler_version":VERSION, "ok":true,
-                    "topics":entries, "functions":functions
+                    "topics":entries, "functions":functions, "methods":methods
                 })
             );
         } else {
@@ -257,6 +284,12 @@ impl Guide {
             }
             if index {
                 println!("  {:<14} {}\n\nTry ochre guide basics, ochre guide json_parse or ochre guide --search file.", "std", STD);
+            }
+            if !methods.is_empty() {
+                println!("\nMethods (ochre guide methods)");
+                for m in methods {
+                    println!("  {}.{}  {}\n    {}", m.receiver, m.name, m.example, m.note);
+                }
             }
             if !functions.is_empty() {
                 println!("\n{STD}");

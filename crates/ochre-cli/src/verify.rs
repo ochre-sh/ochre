@@ -1,4 +1,4 @@
-use crate::{check_output::encode, load_modules, targets::Target, CheckOutput};
+use crate::{check_output::encode, load_for_analysis, targets::Target, CheckOutput};
 use ochre_project::Project;
 use ochre_syntax::{ast::Program, format_program_with_comments, parse_with_comments};
 use serde::Serialize;
@@ -262,7 +262,7 @@ impl Verify {
         let diagnostics = RefCell::default();
         let label = path.display().to_string();
         let Ok((_, sources, modules)) =
-            load_modules(path, CheckOutput::Capture(&diagnostics), false)
+            load_for_analysis(path, CheckOutput::Capture(&diagnostics), false, true)
         else {
             r.add(
                 if example { "examples" } else { "syntax" },
@@ -277,15 +277,39 @@ impl Verify {
             }
             return;
         };
+        let syntax = modules.parse_errors.unwrap_or_default();
         if !example {
-            r.add("syntax", Pass, start, &label, vec![]);
+            r.add(
+                "syntax",
+                if syntax.is_empty() { Pass } else { Fail },
+                start,
+                &label,
+                encode(&sources, &syntax, "E0102"),
+            );
         }
         let types_start = if example { start } else { Instant::now() };
         let program = Program {
             items: modules.items,
         };
         let mut checker = ochre_types::TypeChecker::new();
-        let errors = checker.check_program(&program);
+        let mut errors = crate::independent_errors(checker.check_program(&program), &syntax);
+        if example {
+            errors.splice(..0, syntax.iter().cloned());
+        } else if !syntax.is_empty() {
+            if errors.is_empty() {
+                r.skip("types", "syntax errors prevent full checking");
+            } else {
+                r.add(
+                    "types",
+                    Fail,
+                    types_start,
+                    &label,
+                    encode(&sources, &errors, "E0200"),
+                );
+            }
+            self.skip_targets(r, "syntax errors");
+            return;
+        }
         r.add(
             if example { "examples" } else { "types" },
             if errors.is_empty() { Pass } else { Fail },

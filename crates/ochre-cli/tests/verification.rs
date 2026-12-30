@@ -127,3 +127,24 @@ fn fresh_project_verifies_on_every_target() {
     assert_eq!(step(&report, "format")["status"], "pass");
     assert_eq!(step(&report, "tests")["status"], "skip");
 }
+
+#[test]
+fn recoverable_parse_errors_expose_independent_types_but_block_execution() {
+    let p = Project::new("recover-verify");
+    p.edition("");
+    p.write("main.och", "import \"bad\"\nfn broken() -> Int { return len(\"abc\" }\nfn other() => missing_name\ntest \"no run\" { assert(false) }\n");
+    p.write("bad.och", "export fn bad(s: Str) => s.splt(\"|\")\n");
+    let check = p.json(&["check"], false);
+    let diagnostics = check["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics[0]["code"], "E0102");
+    assert_eq!(diagnostics.len(), 3, "{check}");
+    for code in ["E0202", "E0205"] {
+        assert!(diagnostics.iter().any(|d| d["code"] == code), "{check}");
+    }
+    assert_eq!(p.json(&["map"], false)["diagnostics"], check["diagnostics"]);
+    let report = p.json(&["verify"], false);
+    assert_eq!(step(&report, "syntax")["status"], "fail");
+    assert_eq!(step(&report, "types")["status"], "fail");
+    assert_eq!(step(&report, "target:vm")["status"], "skip");
+    assert_eq!(step(&report, "tests")["status"], "skip");
+}

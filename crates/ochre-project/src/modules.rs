@@ -48,6 +48,8 @@ pub fn edition(file: &Path) -> bool {
 }
 #[derive(Default)]
 pub struct Modules {
+    /// Only analysis tools opt into parser recovery. Never compile recovered items.
+    pub parse_errors: Option<Vec<Diagnostic>>,
     pub files: Vec<PathBuf>,
     /// Source declaration and resolved destination, including repeated imports.
     pub imports: Vec<(Span, PathBuf)>,
@@ -144,7 +146,9 @@ impl Modules {
         let id = sources.add_file(file.display().to_string(), src.clone());
         self.files.push(file.clone());
         let (prog, errors) = parse_with_file(&src, id);
-        if let Some(err) = errors.into_iter().next() {
+        if let Some(out) = &mut self.parse_errors {
+            out.extend(errors);
+        } else if let Some(err) = errors.into_iter().next() {
             return Err(err);
         }
         let mut scope = Scope::default();

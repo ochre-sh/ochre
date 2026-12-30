@@ -75,6 +75,18 @@ say(parts.join("?"))"#,
     },
     Topic {
         module: None,
+        name: "operators",
+        summary: "Arithmetic, comparison, logic and fallbacks",
+        detail: "Use + - * / % for numbers, + for string concatenation and == != < <= > >= for comparisons. Combine conditions with &&, || and !. Use ?? to supply a fallback and ? to propagate failure. See ochre guide arithmetic for division and ochre guide errors for Option and Result.",
+        example: r#"let cost = 7 * 50
+let capped = [cost, 300].min() ?? 0
+say(capped)
+say(capped > 0 && capped <= 300)"#,
+        stdout: "300\ntrue\n",
+        functions: &[],
+    },
+    Topic {
+        module: None,
         name: "arithmetic",
         summary: "Integer division, remainder and rounding up",
         detail: "Int division with / truncates toward zero. Use % for the remainder. Use a nonzero divisor. For positive sizes and nonnegative counts, round up by adding one block when a remainder exists.",
