@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           mkdir unpacked
           if [[ "${{ matrix.archive }}" == zip ]]; then
-            unzip ochre-*.zip -d unpacked
+            python -m zipfile -e ochre-*.zip unpacked
             cli="$PWD/unpacked/ochre.exe"
           else
             tar xzf ochre-*.tar.gz -C unpacked
