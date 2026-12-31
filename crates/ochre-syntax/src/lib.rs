@@ -62,6 +62,16 @@ mod tests {
     }
 
     #[test]
+    fn preserves_parameter_spelling_in_grouped_header_closures() {
+        for param in ["x", "(x)", "(x: Int)"] {
+            let header = format!("match ({param} => Item {{ n: 1 }})");
+            let formatted = format_source(&format!("{header} {{ _ => 0 }}")).unwrap();
+            assert!(formatted.starts_with(&header), "{formatted}");
+            assert_eq!(format_source(&formatted).unwrap(), formatted);
+        }
+    }
+
+    #[test]
     fn parses_interpolated_string_and_struct() {
         let src = r#"
             struct User { name: Str, age: Int }
@@ -487,6 +497,20 @@ fn main() {
             "println(((x: Int) => x + 1)(41))\n",
             "println((0..5))\n",
             "println(-9223372036854775808)\n",
+            // A bare struct literal's opening brace would start the control-flow body.
+            "match (Item { n: 1 }) { _ => say(1), }\n",
+            "match (data.Item { n: 1 }) { _ => say(1), }\n",
+            "if (Item { n: 1 }) == current { say(1) }\n",
+            "while ready && current != (Item { n: 2 }) { break }\n",
+            "for item in (Items { n: 3 }) { say(item) }\n",
+            "match maybe ?? (Item { n: 0 }) { _ => say(1), }\n",
+            "match x => !(Item { n: 1 } == current) { _ => 0 }\n",
+            "match (x => Item { n: 1 }) { _ => 0 }\n",
+            "match ((x) => Item { n: 1 }) { _ => 0 }\n",
+            "if (Item { n: 1 }).n > 0 { say(1) }\n",
+            "if accepts(Item { n: 1 }) { say(1) }\n",
+            "for item in [Item { n: 1 }] { say(item) }\n",
+            "match #{1: Item { n: 2 }} { _ => say(1), }\n",
         ];
         for src in cases {
             let (orig_ast, orig_diags) = parse(src);

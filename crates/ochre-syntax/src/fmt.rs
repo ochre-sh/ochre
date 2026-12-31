@@ -81,6 +81,25 @@ fn needs_parens_as_postfix_target(expr: &Expr) -> bool {
         )
 }
 
+// The parser reserves an ungrouped '{' for the body of a control-flow
+// expression. Operators share that restriction; calls, collections and
+// parenthesized postfix targets already delimit their own operands.
+fn needs_parens_in_header(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::StructLit { .. } => true,
+        ExprKind::Unary { expr, .. } | ExprKind::Closure { body: expr, .. } => {
+            needs_parens_in_header(expr)
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Coalesce { left, right } => {
+            needs_parens_in_header(left) || needs_parens_in_header(right)
+        }
+        ExprKind::Range { start, end } => {
+            needs_parens_in_header(start) || needs_parens_in_header(end)
+        }
+        _ => false,
+    }
+}
+
 struct Formatter<'a> {
     source: &'a str,
     comments: &'a [Comment],
@@ -332,7 +351,7 @@ impl<'a> Formatter<'a> {
             }
             StmtKind::While { cond, body } => {
                 self.out.push_str("while ");
-                self.fmt_expr(cond, level);
+                self.fmt_header_expr(cond, level);
                 self.out.push(' ');
                 self.fmt_block(body, level);
             }
@@ -342,13 +361,23 @@ impl<'a> Formatter<'a> {
                     self.out.push_str(&format!("{index}, "));
                 }
                 self.out.push_str(&format!("{var} in "));
-                self.fmt_expr(iter, level);
+                self.fmt_header_expr(iter, level);
                 self.out.push(' ');
                 self.fmt_block(body, level);
             }
             StmtKind::Break => self.out.push_str("break"),
             StmtKind::Continue => self.out.push_str("continue"),
             StmtKind::Expr(e) => self.fmt_expr(e, level),
+        }
+    }
+
+    fn fmt_header_expr(&mut self, expr: &Expr, level: usize) {
+        if needs_parens_in_header(expr) {
+            self.out.push('(');
+            self.fmt_expr(expr, level);
+            self.out.push(')');
+        } else {
+            self.fmt_expr(expr, level);
         }
     }
 
@@ -600,7 +629,7 @@ impl<'a> Formatter<'a> {
                 else_branch,
             } => {
                 self.out.push_str("if ");
-                self.fmt_expr(cond, level);
+                self.fmt_header_expr(cond, level);
                 self.out.push(' ');
                 self.fmt_block(then_branch, level);
                 if let Some(eb) = else_branch {
@@ -611,7 +640,7 @@ impl<'a> Formatter<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.out.push_str("match ");
-                self.fmt_expr(scrutinee, level);
+                self.fmt_header_expr(scrutinee, level);
                 self.out.push_str(" {\n");
                 for arm in arms {
                     self.emit_comments_before(arm.span.start, level + 1);
@@ -643,8 +672,13 @@ impl<'a> Formatter<'a> {
                         None => p.name.clone(),
                     })
                     .collect();
-                // A bare parameter starts at the closure's first token.
-                if params.len() == 1 && params[0].span.start == expr.span.start {
+                // Grouping the whole closure extends its span. In (x => ...),
+                // unlike ((x) => ...), the arrow still follows the parameter.
+                if params.len() == 1
+                    && (params[0].span.start == expr.span.start
+                        || self.source.get(params[0].span.end..body.span.start)
+                            .is_some_and(|gap| gap.trim_start().starts_with("=>")))
+                {
                     self.out.push_str(&ps[0]);
                 } else {
                     self.out.push_str(&format!("({})", ps.join(", ")));
