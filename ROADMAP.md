@@ -4,7 +4,7 @@
 
 A person should be able to use Ochre before they know its syntax. An agent should be able to learn the installed language, modify a project, and show evidence that the result works. The person should be able to read the code, challenge the result, and take over at any point.
 
-**Status** — Alpha.8 is the release baseline. Alpha.9 is in release candidate validation. Checked items describe work on the development branch. Unchecked items, command examples and language extensions are proposals. Release gates determine the sequence. There are no promised dates or measured speedups here.
+**Status** — Alpha.9 is the release baseline. Checked items describe work on the development branch. Unchecked items, command examples and language extensions are proposals. Release gates determine the sequence. There are no promised dates or measured speedups here.
 
 ## How to judge the direction
 
@@ -39,7 +39,7 @@ Keep this workflow possible without a model provider, account, hosted editor or 
    - [x] Support guide aliases, typo suggestions and runnable lessons on division and set membership.
    - [x] Index built-in methods with checked examples and add operator and dictionary discovery.
    - [x] Add [`ochre context`](docs/inspect.md#collect-context-for-one-symbol) with bounded source excerpts, direct lexical matches, diagnostics and omission reporting.
-   - [ ] Recheck the embedded guide against the packaged release candidate and publish matching web examples.
+   - [x] Recheck the embedded guide against the packaged release candidate and publish matching web examples.
    - [x] Implement [`ochre show SYMBOL` and `ochre map`](docs/inspect.md) for definitions, signatures, comments, examples, reachable modules, exports, imports and tests. Reuse the compiler symbol table and Edition 2026 linker used by the LSP. Support text and JSON.
    - [x] Return partial maps with diagnostics when syntax, imports or type errors block normal inspection.
 3. **Make completion reproducible.**

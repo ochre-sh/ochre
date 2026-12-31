@@ -2,11 +2,9 @@
 
 All notable changes to Ochre are documented in this file.
 
-The current official release is **v0.1.0-alpha.8**. Changes under **Unreleased** exist on the development branch only and have not been published as an official release.
+## [0.1.0-alpha.9] - 2026-12-31
 
-## [Unreleased]
-
-### Alpha.9 release candidate
+### Tools for people and coding agents
 
 - Explore projects offline with `ochre map`, `ochre show` and `ochre context`. Partial maps retain reachable declarations when analysis fails. Context uses lexical caller matches and a configurable estimate of the token budget.
 - Diagnose recoverable syntax and type errors together with `ochre check --json`. Use `ochre verify` and target checks for the VM, native compiler and browser.

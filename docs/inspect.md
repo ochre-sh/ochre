@@ -1,4 +1,4 @@
-# Project inspection · Alpha.9 development
+# Project inspection · Alpha.9
 
 Use `ochre map` to find a declaration, then `ochre show` to read it. Both commands load the entry and its imports, resolve modules and type-check in memory. They never run top-level code, start a server, run a test or fetch a missing package. Install dependencies separately if the local package store is incomplete.
 

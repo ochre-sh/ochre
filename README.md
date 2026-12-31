@@ -1,12 +1,12 @@
 # Ochre
 
-> **Website & Live Playground:** https://ochrelang.org · **Packages:** https://packages.ochrelang.org · **Published:** `v0.1.0-alpha.8`
+> **Website & Live Playground:** https://ochrelang.org · **Packages:** https://packages.ochrelang.org · **Published:** `v0.1.0-alpha.9`
 
-**Ochre** is an experimental, statically typed language for scripts and small programs. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
+**Ochre** is an experimental, statically typed language for people and coding agents. Write a program yourself, pair with an agent or [delegate a task](https://ochrelang.org/docs/learn/alpha-9#delegate-the-task) and check the result. Run it in the bytecode VM, try it in the browser, or compile a supported subset to native code.
 
-The **alpha.9 release candidate** is available from this branch with `cargo build --release --locked -p ochre-cli`. Check `target/release/ochre build-info` for the source revision. The installation commands below still target the published version.
+Install **alpha.9** using the commands below or build from source with `cargo build --release --locked -p ochre-cli`. Check the installed revision with `ochre build-info`.
 
-The candidate includes the [Ochre Agent Kit](docs/agent-kit.md), [offline guide](docs/guide.md), [JSON diagnostics](docs/check-json.md), [verification](docs/verify.md) and [project inspection with `ochre map`, `ochre show` and `ochre context`](docs/inspect.md). Run [OchreBench](benchmarks/README.md) with `ochre bench` or follow the [roadmap for humans and agents](ROADMAP.md).
+Alpha.9 includes the [Ochre Agent Kit](docs/agent-kit.md), [offline guide](docs/guide.md), [JSON diagnostics](docs/check-json.md), [verification](docs/verify.md) and [project inspection with `ochre map`, `ochre show` and `ochre context`](docs/inspect.md). Run [OchreBench](benchmarks/README.md) with `ochre bench` or follow the [roadmap for humans and agents](ROADMAP.md).
 
 See the [alpha.8 syntax and migration guide](ALPHA8.md) and [package guide](ALPHA8.md#edition-2026-packages-in-alpha8) for edition 2026 imports and the public registry workflow.
 
@@ -102,7 +102,7 @@ Both installers verify downloaded archives against `SHA256SUMS.txt` (failing clo
 curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | sh
 
 # Or pin a specific release version:
-curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.8 sh
+curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OCHRE_VERSION=v0.1.0-alpha.9 sh
 ```
 
 **Windows (PowerShell):**
@@ -110,7 +110,7 @@ curl -fsSL https://raw.githubusercontent.com/ochre-sh/ochre/main/install.sh | OC
 irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 
 # Or pin a specific release version:
-$env:OCHRE_VERSION="v0.1.0-alpha.8"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
+$env:OCHRE_VERSION="v0.1.0-alpha.9"; irm https://raw.githubusercontent.com/ochre-sh/ochre/main/install.ps1 | iex
 ```
 
 ### Option 2: Build from source (requires Rust)

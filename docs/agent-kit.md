@@ -1,6 +1,6 @@
 # Ochre Agent Kit 1.0.0
 
-The alpha.9 development CLI embeds a [portable skill](../crates/ochre-cli/skills/ochre/SKILL.md). It teaches a coding agent to find definitions, look up built-ins, interpret diagnostics and verify changes using the installed compiler. No model, credentials or network access are needed to install it.
+The alpha.9 CLI embeds a [portable skill](../crates/ochre-cli/skills/ochre/SKILL.md). It teaches a coding agent to find definitions, look up built-ins, interpret diagnostics and verify changes using the installed compiler. No model, credentials or network access are needed to install it.
 
 ## Try it
 
@@ -43,7 +43,7 @@ With `--json`, check `ok` and inspect `changes`. Each entry reports its relative
 - Use [map and show](inspect.md) for project APIs and the [diagnostic catalog](check-json.md) to interpret errors.
 - Compare `say(1)` across all three targets. For a negative example, `say(clock())` passes VM checks and produces E0303 on wasm. See [verification scope](verify.md).
 
-In a trusted checkout with the development CLI on PATH and dependencies installed, a GitHub Actions job can use these steps. Select the backends the project supports.
+In a trusted checkout with the alpha.9 CLI on PATH and dependencies installed, a GitHub Actions job can use these steps. Select the backends the project supports.
 
 ```yaml
 - name: Verify Ochre

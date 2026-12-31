@@ -1,6 +1,6 @@
-# Offline guide · Alpha.9 development
+# Offline guide · Alpha.9
 
-The development CLI carries the lessons and standard library index inside the executable. You can run the guide outside a project with no internet connection. The published alpha.8 binary does not include this command.
+The alpha.9 CLI carries the lessons and standard library index inside the executable. You can run the guide outside a project with no internet connection. The published alpha.8 binary does not include this command.
 
 From the repository root, try the development build without replacing your installed CLI.
 

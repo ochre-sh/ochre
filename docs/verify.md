@@ -1,6 +1,6 @@
 # Compatibility and verification
 
-Use the alpha.9 candidate from this branch. Check the revision with `ochre build-info`.
+Use Ochre alpha.9. Check the revision with `ochre build-info`.
 
 ```sh
 ochre guide targets
