@@ -1,7 +1,7 @@
-name: Candidate validation
+name: Intel Mac native validation
 on:
   push:
-    branches: [validation/alpha9]
+    branches: [validation/alpha9-intel]
 permissions:
   contents: read
 jobs:
@@ -10,18 +10,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - os: macos-15
-            target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: macos-15
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
